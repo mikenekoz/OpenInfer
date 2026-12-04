@@ -1,0 +1,8 @@
+/target/
+**/build/
+__pycache__/
+*.pyc
+*.so
+*.egg-info/
+.venv/
+.DS_Store

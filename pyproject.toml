@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "openinfer"
+requires-python = ">=3.10"
+dynamic = ["version"]
+
+[tool.maturin]
+manifest-path = "crates/openinfer-python/Cargo.toml"
+python-source = "python"
+module-name = "openinfer._core"

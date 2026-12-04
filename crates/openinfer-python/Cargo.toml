@@ -1,0 +1,15 @@
+[package]
+name = "openinfer-python"
+description = "OpenInfer 的 Python 绑定"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+openinfer-core.workspace = true
+pyo3 = "0.29"

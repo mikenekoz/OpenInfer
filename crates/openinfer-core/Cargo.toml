@@ -1,0 +1,9 @@
+[package]
+name = "openinfer-core"
+description = "OpenInfer 框架本体：内核机制、组装器与内置组件"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openinfer-api.workspace = true
