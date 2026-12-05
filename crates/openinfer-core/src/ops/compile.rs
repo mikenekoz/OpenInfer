@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 use super::OpError;
 
 /// The kernel ABI header, written into the cache so op sources can include it.
-const ABI_HEADER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../backends/cuda/include/openinfer/kernel_abi.h"));
+const ABI_HEADER: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../backends/cuda/include/openinfer/kernel_abi.h"));
 
 /// Bumped when the way ops are built changes, to invalidate old cache entries.
 const CACHE_FORMAT: &str = "openinfer-op-v1";
@@ -85,7 +86,8 @@ impl Compiler {
         write_if_changed(&header, ABI_HEADER).map_err(|e| fail(format!("{}: {e}", header.display())))?;
 
         let gencode = format!("arch=compute_{a},code=sm_{a}", a = self.arch);
-        let mut args: Vec<String> = vec!["-x".into(), "cu".into(), "-std=c++17".into(), "-O3".into(), "-lineinfo".into()];
+        let mut args: Vec<String> =
+            vec!["-x".into(), "cu".into(), "-std=c++17".into(), "-O3".into(), "-lineinfo".into()];
         args.extend(["-gencode".into(), gencode]);
         args.push(format!("-I{}", include.display()));
         args.push(format!("-I{}", source.parent().unwrap_or(Path::new("/")).display()));
@@ -106,7 +108,8 @@ impl Compiler {
             h.update(part.as_bytes());
             h.update([0]);
         }
-        let deps = parse_deps(&String::from_utf8_lossy(&deps.stdout)).map_err(|e| fail(format!("reading nvcc -M output: {e}")))?;
+        let deps = parse_deps(&String::from_utf8_lossy(&deps.stdout))
+            .map_err(|e| fail(format!("reading nvcc -M output: {e}")))?;
         for dep in deps {
             let bytes = std::fs::read(&dep).map_err(|e| fail(format!("{}: {e}", dep.display())))?;
             h.update(dep.as_os_str().as_encoded_bytes());
@@ -159,17 +162,21 @@ fn default_cache_dir() -> Result<PathBuf, OpError> {
     if let Ok(p) = std::env::var("XDG_CACHE_HOME") {
         return Ok(Path::new(&p).join("openinfer"));
     }
-    let home = std::env::var("HOME").map_err(|_| OpError::Toolchain("cannot find a cache directory: set OPENINFER_CACHE_DIR".into()))?;
+    let home = std::env::var("HOME")
+        .map_err(|_| OpError::Toolchain("cannot find a cache directory: set OPENINFER_CACHE_DIR".into()))?;
     Ok(Path::new(&home).join(".cache/openinfer"))
 }
 
 /// The architecture of the local GPUs, from nvidia-smi (which does not initialize CUDA in this
 /// process). All GPUs must have the same one.
 fn detect_arch() -> Result<String, OpError> {
-    let out = Command::new("nvidia-smi")
-        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
-        .output()
-        .map_err(|e| OpError::Toolchain(format!("cannot run nvidia-smi to find the GPU architecture ({e}); set OPENINFER_CUDA_ARCH")))?;
+    let out = Command::new("nvidia-smi").args(["--query-gpu=compute_cap", "--format=csv,noheader"]).output().map_err(
+        |e| {
+            OpError::Toolchain(format!(
+                "cannot run nvidia-smi to find the GPU architecture ({e}); set OPENINFER_CUDA_ARCH"
+            ))
+        },
+    )?;
     if !out.status.success() {
         return Err(OpError::Toolchain(format!(
             "nvidia-smi failed: {}; set OPENINFER_CUDA_ARCH",
@@ -203,11 +210,10 @@ const DEP_TARGET: &str = "openinfer_op";
 /// `$$`. Fails rather than returning nothing, since an empty list would make the cache key
 /// ignore the sources.
 fn parse_deps(text: &str) -> Result<Vec<PathBuf>, String> {
-    let body = text
-        .trim_start()
-        .strip_prefix(DEP_TARGET)
-        .and_then(|rest| rest.trim_start().strip_prefix(':'))
-        .ok_or_else(|| format!("expected a rule for {DEP_TARGET:?}, got {:?}", text.lines().next().unwrap_or("")))?;
+    let body =
+        text.trim_start().strip_prefix(DEP_TARGET).and_then(|rest| rest.trim_start().strip_prefix(':')).ok_or_else(
+            || format!("expected a rule for {DEP_TARGET:?}, got {:?}", text.lines().next().unwrap_or("")),
+        )?;
 
     let mut paths = Vec::new();
     let mut cur = String::new();
@@ -281,7 +287,10 @@ mod tests {
     fn deps() {
         let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
         let text = "openinfer_op : /k/rmsnorm.cu \\\n    /k/common.cuh /c/include/openinfer/kernel_abi.h\n";
-        assert_eq!(parse_deps(text).unwrap(), p(&["/k/rmsnorm.cu", "/k/common.cuh", "/c/include/openinfer/kernel_abi.h"]));
+        assert_eq!(
+            parse_deps(text).unwrap(),
+            p(&["/k/rmsnorm.cu", "/k/common.cuh", "/c/include/openinfer/kernel_abi.h"])
+        );
         // no space before the colon, CRLF continuation
         assert_eq!(parse_deps("openinfer_op:/k/a.cu \\\r\n /k/b.h").unwrap(), p(&["/k/a.cu", "/k/b.h"]));
         // escaped spaces, `$$` and `\#`

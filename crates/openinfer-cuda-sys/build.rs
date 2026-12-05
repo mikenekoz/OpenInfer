@@ -14,9 +14,8 @@ fn build_shim() {
 
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
-    let cuda = env::var("CUDA_HOME")
-        .or_else(|_| env::var("CUDA_PATH"))
-        .unwrap_or_else(|_| "/usr/local/cuda".to_owned());
+    let cuda =
+        env::var("CUDA_HOME").or_else(|_| env::var("CUDA_PATH")).unwrap_or_else(|_| "/usr/local/cuda".to_owned());
     let cuda = PathBuf::from(cuda);
 
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../backends/cuda");

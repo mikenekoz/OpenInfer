@@ -36,4 +36,3 @@ pub fn fixture(op: &str, define: Option<&str>) -> PathBuf {
     built.insert(key, out.clone());
     out
 }
-

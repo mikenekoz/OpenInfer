@@ -79,14 +79,16 @@ impl OpRegistry {
     /// name and library declared again with the same signature returns the existing definition.
     /// One library may be declared under several names (e.g. one per dtype it handles).
     pub fn register_library(&mut self, decl: OpDecl, library: &Path) -> Result<Arc<OpDef>, OpError> {
-        let path = library
-            .canonicalize()
-            .map_err(|e| OpError::Load { path: library.to_owned(), message: e.to_string() })?;
+        let path =
+            library.canonicalize().map_err(|e| OpError::Load { path: library.to_owned(), message: e.to_string() })?;
 
         let key = (path.clone(), decl.name.clone());
         if let Some(def) = self.ops.get(&key) {
             let d = &def.decl;
-            let same = d.inputs == decl.inputs && d.outputs == decl.outputs && d.attrs == decl.attrs && d.inplace == decl.inplace;
+            let same = d.inputs == decl.inputs
+                && d.outputs == decl.outputs
+                && d.attrs == decl.attrs
+                && d.inplace == decl.inplace;
             return if same { Ok(def.clone()) } else { Err(OpError::ConflictingDecl { name: decl.name, path }) };
         }
 
@@ -139,7 +141,12 @@ impl OpDef {
     pub fn check(&self, inputs: &[TensorDesc], outputs: &[TensorDesc]) -> Result<(), OpError> {
         let check = |what, declared: &[DType], got: &[TensorDesc]| {
             if declared.len() != got.len() {
-                return Err(OpError::Arity { name: self.decl.name.clone(), what, expected: declared.len(), got: got.len() });
+                return Err(OpError::Arity {
+                    name: self.decl.name.clone(),
+                    what,
+                    expected: declared.len(),
+                    got: got.len(),
+                });
             }
             for (index, (&expected, t)) in declared.iter().zip(got).enumerate() {
                 if t.dtype() != expected {
@@ -158,11 +165,8 @@ impl OpDef {
         device: u32,
         attrs: impl IntoIterator<Item = (K, AttrValue)>,
     ) -> Result<OpInstance, OpError> {
-        let attrs = self
-            .decl
-            .attrs
-            .pack(attrs)
-            .map_err(|source| OpError::Attr { name: self.decl.name.clone(), source })?;
+        let attrs =
+            self.decl.attrs.pack(attrs).map_err(|source| OpError::Attr { name: self.decl.name.clone(), source })?;
 
         crate::device::debug_assert_current(device);
         let mut state: *mut c_void = std::ptr::null_mut();
@@ -209,7 +213,9 @@ impl OpInstance {
     /// Workspace the kernel needs for inputs of at most these shapes (0 if it declares none).
     pub fn workspace_bytes(&self, max_inputs: &[TensorDesc]) -> u64 {
         match self.def.lib.workspace {
-            Some(f) => unsafe { f(max_inputs.as_ptr(), max_inputs.len() as i32, self.attrs.as_ptr(), self.attrs.len()) as u64 },
+            Some(f) => unsafe {
+                f(max_inputs.as_ptr(), max_inputs.len() as i32, self.attrs.as_ptr(), self.attrs.len()) as u64
+            },
             None => 0,
         }
     }

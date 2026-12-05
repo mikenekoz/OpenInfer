@@ -126,8 +126,12 @@ impl Expr {
                 let ((a0, a1), (b0, b1)) = (l.range(lo, hi)?, r.range(lo, hi)?);
                 let overflow = || ExprError::Overflow(self.to_string());
                 match op {
-                    BinOp::Add => Ok((a0.checked_add(b0).ok_or_else(overflow)?, a1.checked_add(b1).ok_or_else(overflow)?)),
-                    BinOp::Sub => Ok((a0.checked_sub(b1).ok_or_else(overflow)?, a1.checked_sub(b0).ok_or_else(overflow)?)),
+                    BinOp::Add => {
+                        Ok((a0.checked_add(b0).ok_or_else(overflow)?, a1.checked_add(b1).ok_or_else(overflow)?))
+                    }
+                    BinOp::Sub => {
+                        Ok((a0.checked_sub(b1).ok_or_else(overflow)?, a1.checked_sub(b0).ok_or_else(overflow)?))
+                    }
                     BinOp::Mul | BinOp::FloorDiv => {
                         if *op == BinOp::FloorDiv && b0 <= 0 && 0 <= b1 {
                             return Err(ExprError::DivByZero(self.to_string()));
@@ -275,9 +279,10 @@ impl Parser<'_> {
         let ident = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
         if ident > 0 {
             let name = &rest[..ident];
-            let sym = Sym::ALL.into_iter().find(|s| s.name() == name).ok_or_else(|| {
-                self.error(&format!("unknown symbol {name:?} (the framework defines T, B, P)"))
-            })?;
+            let sym = Sym::ALL
+                .into_iter()
+                .find(|s| s.name() == name)
+                .ok_or_else(|| self.error(&format!("unknown symbol {name:?} (the framework defines T, B, P)")))?;
             self.pos += ident;
             return Ok(Expr::Sym(sym));
         }
@@ -342,7 +347,8 @@ mod tests {
 
         // brute force: every value of a small grid lies inside the range
         let exprs = ["T-B", "T//B*B", "(T+3)//(B+1)-P", "T*B-(T//2)*P", "(T-B)*(P-3)", "T//(P-5)"];
-        let (lo, hi) = (Bindings { t: Some(1), b: Some(1), p: Some(1) }, Bindings { t: Some(9), b: Some(4), p: Some(4) });
+        let (lo, hi) =
+            (Bindings { t: Some(1), b: Some(1), p: Some(1) }, Bindings { t: Some(9), b: Some(4), p: Some(4) });
         for text in exprs {
             let e = Expr::parse(text).unwrap();
             let (l, h) = e.range(&lo, &hi).unwrap();

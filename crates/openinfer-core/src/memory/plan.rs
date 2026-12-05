@@ -160,7 +160,8 @@ impl ActivationPlan {
         for (id, slot) in self.tensors.iter().enumerate() {
             let Some(slot) = slot else { continue };
             let numel: i64 = shapes[id].iter().product();
-            let bytes = graph.tensors()[id].dtype.storage_bytes(numel as u64).ok_or(PlanError::TooLarge { id, numel })?;
+            let bytes =
+                graph.tensors()[id].dtype.storage_bytes(numel as u64).ok_or(PlanError::TooLarge { id, numel })?;
             if bytes > slot.capacity {
                 return Err(PlanError::DoesNotFit { id, bytes, capacity: slot.capacity });
             }

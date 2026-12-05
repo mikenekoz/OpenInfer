@@ -56,12 +56,22 @@ pub struct TensorInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TensorKind {
-    Input { name: String },
-    Weight { name: String },
+    Input {
+        name: String,
+    },
+    Weight {
+        name: String,
+    },
     /// Written by node `producer`.
-    Activation { producer: usize },
+    Activation {
+        producer: usize,
+    },
     /// Elements `offset + sum(i_k * strides[k])` of tensor `of` (in elements).
-    View { of: TensorId, offset: Expr, strides: Vec<Expr> },
+    View {
+        of: TensorId,
+        offset: Expr,
+        strides: Vec<Expr>,
+    },
 }
 
 /// One kernel call.
@@ -170,9 +180,10 @@ impl Graph {
                     return Err(err(format!("negative offset {offset} or strides {strides:?}")));
                 }
                 if !shape.contains(&0) {
-                    let last = shape.iter().zip(&strides).try_fold(offset, |acc, (&d, &s)| {
-                        (d - 1).checked_mul(s).and_then(|x| acc.checked_add(x))
-                    });
+                    let last = shape
+                        .iter()
+                        .zip(&strides)
+                        .try_fold(offset, |acc, (&d, &s)| (d - 1).checked_mul(s).and_then(|x| acc.checked_add(x)));
                     match last {
                         Some(last) if last < base_numel => {}
                         _ => {
@@ -348,7 +359,9 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
                 )));
             }
             if !outs.insert(o) || !ins.insert(i) {
-                return Err(err(format!("inplace pair (output {o}, input {i}) reuses an output or input of another pair")));
+                return Err(err(format!(
+                    "inplace pair (output {o}, input {i}) reuses an output or input of another pair"
+                )));
             }
         }
         ops.push(OpDecl {
@@ -437,7 +450,8 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
                 return Err(err(format!("{} {what}s, the op declares {}", ids.len(), declared.len())));
             }
             for (i, (&id, &want)) in ids.iter().zip(declared.iter()).enumerate() {
-                let t = tensors.get(id).ok_or_else(|| err(format!("{what} {i} is tensor {id}, which does not exist")))?;
+                let t =
+                    tensors.get(id).ok_or_else(|| err(format!("{what} {i} is tensor {id}, which does not exist")))?;
                 if t.dtype != want {
                     return Err(err(format!("{what} {i} is tensor {id} of dtype {}, the op declares {want}", t.dtype)));
                 }
@@ -460,7 +474,11 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
         let attrs: Vec<(String, AttrValue)> = n
             .attrs
             .iter()
-            .map(|(k, v)| attr_value(v).map(|v| (k.clone(), v)).ok_or_else(|| err(format!("attrs value {k:?} is not a number, bool or list"))))
+            .map(|(k, v)| {
+                attr_value(v)
+                    .map(|v| (k.clone(), v))
+                    .ok_or_else(|| err(format!("attrs value {k:?} is not a number, bool or list")))
+            })
             .collect::<Result<_, _>>()?;
         decl.attrs.pack(attrs.iter().cloned()).map_err(|e| err(e.to_string()))?;
         nodes.push(Node { op: n.op, inputs: n.inputs, outputs: n.outputs, attrs });

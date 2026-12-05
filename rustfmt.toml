@@ -1,0 +1,4 @@
+# Checked before every commit: cargo fmt --all --check
+max_width = 120
+# Use the full width before breaking calls, struct literals and chains
+use_small_heuristics = "Max"

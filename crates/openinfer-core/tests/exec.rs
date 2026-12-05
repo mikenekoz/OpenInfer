@@ -160,7 +160,8 @@ fn ops_must_match_the_graph() {
     let cfg = || ExecConfig { max: t(8), input_slots: 1 };
     let err = Executor::new(g.clone(), vec![affine, add], &arena, &host, cfg()).err().unwrap();
     assert!(err.to_string().contains("do not match"), "{err}");
-    let err = Executor::new(g, vec![], &Arc::clone(&arena), &host, ExecConfig { input_slots: 0, ..cfg() }).err().unwrap();
+    let err =
+        Executor::new(g, vec![], &Arc::clone(&arena), &host, ExecConfig { input_slots: 0, ..cfg() }).err().unwrap();
     assert!(err.to_string().contains("input_slots"), "{err}");
 }
 

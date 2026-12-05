@@ -143,7 +143,10 @@ impl Executor {
         let max_shapes = graph.max_shapes(&cfg.max)?;
         let max_bytes = |id: TensorId| -> Result<u64, ExecError> {
             let numel: i64 = max_shapes[id].iter().product();
-            tensors[id].dtype.storage_bytes(numel as u64).ok_or_else(|| ExecError::Config(format!("tensor {id} is too large")))
+            tensors[id]
+                .dtype
+                .storage_bytes(numel as u64)
+                .ok_or_else(|| ExecError::Config(format!("tensor {id} is too large")))
         };
 
         // ops and their workspaces (asked with the largest input shapes; kernels read only
@@ -165,11 +168,8 @@ impl Executor {
         // regions
         let activations = if plan.size > 0 { Some(arena.carve(plan.size, MemTag::Activations)?) } else { None };
         let act_base = activations.as_ref().map_or(0, DeviceRegion::ptr);
-        let workspaces = plan
-            .workspaces
-            .iter()
-            .map(|s| s.and_then(|s| activations.as_ref()?.slice(s.offset, s.capacity)))
-            .collect();
+        let workspaces =
+            plan.workspaces.iter().map(|s| s.and_then(|s| activations.as_ref()?.slice(s.offset, s.capacity))).collect();
 
         let mut loc = Vec::with_capacity(tensors.len());
         let mut weights = HashMap::new();
@@ -299,7 +299,10 @@ impl Executor {
                 let strides: Vec<i64> = strides.iter().map(|s| s.eval(step)).collect::<Result<_, _>>().map_err(bad)?;
                 let bits = offset as u64 * t.dtype.bits() as u64;
                 if !bits.is_multiple_of(8) {
-                    return Err(ExecError::Config(format!("view {id} starts inside a byte (packed dtype {})", t.dtype)));
+                    return Err(ExecError::Config(format!(
+                        "view {id} starts inside a byte (packed dtype {})",
+                        t.dtype
+                    )));
                 }
                 // Graph::shapes checked the view stays inside its root tensor
                 unsafe { TensorDesc::from_raw_strided(base + bits / 8, shape, &strides, t.dtype)? }
@@ -309,7 +312,8 @@ impl Executor {
 
     fn launch(&mut self, slot: usize, step: &Bindings, shapes: &[Vec<i64>]) -> Result<(), ExecError> {
         let host_in = self.host_inputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.input_slot_bytes;
-        let host_out = self.host_outputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.output_slot_bytes;
+        let host_out =
+            self.host_outputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.output_slot_bytes;
         for e in &self.inputs {
             let d = self.desc(e.id, slot, step, shapes)?;
             // empty tensors may sit at address 0 (no region was carved): never copy them
@@ -319,15 +323,20 @@ impl Executor {
             }
         }
         for (i, node) in self.graph.nodes().iter().enumerate() {
-            let ins: Vec<TensorDesc> = node.inputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
-            let mut outs: Vec<TensorDesc> = node.outputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
+            let ins: Vec<TensorDesc> =
+                node.inputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
+            let mut outs: Vec<TensorDesc> =
+                node.outputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
             // addresses come from the plan, shapes were checked against it in begin
             unsafe { self.instances[i].launch(&ins, &mut outs, self.workspaces[i].as_ref(), &self.stream)? };
         }
         for e in &self.outputs {
             let d = self.desc(e.id, slot, step, shapes)?;
             if !is_contiguous(&d) {
-                return Err(ExecError::Output { name: e.name.clone(), message: "is a strided view; return a contiguous tensor".into() });
+                return Err(ExecError::Output {
+                    name: e.name.clone(),
+                    message: "is a strided view; return a contiguous tensor".into(),
+                });
             }
             if d.storage_bytes() > 0 {
                 unsafe { self.stream.copy_async(host_out + e.offset, d.data(), d.storage_bytes())? };
@@ -358,7 +367,10 @@ impl StepInputs<'_> {
         let i = self.find(name)?;
         let dtype = self.exec.graph.tensors()[self.exec.inputs[i].id].dtype;
         if T::DTYPE != dtype {
-            return Err(ExecError::Input { name: name.into(), message: format!("is {dtype}, got {} values", T::DTYPE) });
+            return Err(ExecError::Input {
+                name: name.into(),
+                message: format!("is {dtype}, got {} values", T::DTYPE),
+            });
         }
         // SAFETY: Element types are plain data
         let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
@@ -396,7 +408,8 @@ impl StepInputs<'_> {
 
     /// Copy the inputs to the device and launch the step. Does not wait for it.
     pub fn submit(self) -> Result<Ticket, ExecError> {
-        let missing: Vec<&str> = self.exec.inputs.iter().zip(&self.set).filter(|(_, s)| !**s).map(|(e, _)| e.name.as_str()).collect();
+        let missing: Vec<&str> =
+            self.exec.inputs.iter().zip(&self.set).filter(|(_, s)| !**s).map(|(e, _)| e.name.as_str()).collect();
         if !missing.is_empty() {
             return Err(ExecError::Input { name: missing.join(", "), message: "not set".into() });
         }
@@ -431,7 +444,8 @@ impl StepOutputs<'_> {
     pub fn bytes(&self, name: &str) -> Result<&[u8], ExecError> {
         let e = self.entry(name)?;
         let t = &self.exec.graph.tensors()[e.id];
-        let len = t.dtype.storage_bytes(self.shapes[e.id].iter().product::<i64>() as u64).expect("checked by Graph::shapes");
+        let len =
+            t.dtype.storage_bytes(self.shapes[e.id].iter().product::<i64>() as u64).expect("checked by Graph::shapes");
         if len == 0 {
             return Ok(&[]);
         }
@@ -507,11 +521,19 @@ fn align_up(x: u64) -> u64 {
 }
 
 fn carve_dev(arena: &Arc<DeviceArena>, bytes: u64, tag: MemTag) -> Result<Option<DeviceRegion>, ArenaError> {
-    if bytes == 0 { Ok(None) } else { arena.carve(bytes, tag).map(Some) }
+    if bytes == 0 {
+        Ok(None)
+    } else {
+        arena.carve(bytes, tag).map(Some)
+    }
 }
 
 fn carve_host(arena: &Arc<HostArena>, bytes: u64) -> Result<Option<HostRegion>, ArenaError> {
-    if bytes == 0 { Ok(None) } else { arena.carve(bytes, MemTag::Staging).map(Some) }
+    if bytes == 0 {
+        Ok(None)
+    } else {
+        arena.carve(bytes, MemTag::Staging).map(Some)
+    }
 }
 
 /// Row-major with no gaps (strides of size-1 dimensions do not matter). An empty tensor has
@@ -529,4 +551,3 @@ fn is_contiguous(d: &TensorDesc) -> bool {
     }
     true
 }
-

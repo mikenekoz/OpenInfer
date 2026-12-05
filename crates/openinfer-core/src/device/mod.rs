@@ -5,8 +5,8 @@
 //! once at startup and never switches devices afterwards. Objects bound to the device thread
 //! ([`Stream`], [`Event`], op instances) are `!Send`, so the compiler keeps them there.
 
-pub mod backend;
 mod arena;
+pub mod backend;
 mod stream;
 
 pub use arena::{ArenaError, DeviceArena, HostArena};

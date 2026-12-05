@@ -32,7 +32,9 @@ impl G {
         self.tensor(json!({"kind": "weight", "name": name, "shape": [H], "dtype": "bf16"}))
     }
     fn view(&mut self, of: usize, offset: Value, shape: Value, strides: Value) -> usize {
-        self.tensor(json!({"kind": "view", "of": of, "offset": offset, "shape": shape, "strides": strides, "dtype": "bf16"}))
+        self.tensor(
+            json!({"kind": "view", "of": of, "offset": offset, "shape": shape, "strides": strides, "dtype": "bf16"}),
+        )
     }
     /// A node writing one new activation.
     fn call(&mut self, op: usize, inputs: &[usize], shape: Value) -> usize {
@@ -51,7 +53,8 @@ impl G {
             {"name": "argmax", "source": "/k/argmax.cu", "inputs": ["bf16"], "outputs": ["i32"], "attrs": []},
             {"name": "add_copy", "source": "/k/add.cu", "inputs": ["bf16", "bf16"], "outputs": ["bf16"], "attrs": []},
         ]);
-        let g = json!({"version": 1, "ops": ops, "tensors": self.tensors, "nodes": self.nodes, "outputs": self.outputs});
+        let g =
+            json!({"version": 1, "ops": ops, "tensors": self.tensors, "nodes": self.nodes, "outputs": self.outputs});
         Graph::from_json(&g.to_string()).unwrap()
     }
 }
@@ -121,8 +124,8 @@ fn views_and_outputs_extend_lifetimes() {
 
     let plan = plan_activations(&graph, &t_max(100), &[]).unwrap();
     assert_eq!(plan.tensors[last_row], None); // views use their root's slot
-    // n1 is read (through the view) by the last node and n3 is a graph output, so n1, n2 and
-    // n3 are all alive at time 3
+                                              // n1 is read (through the view) by the last node and n3 is a graph output, so n1, n2 and
+                                              // n3 are all alive at time 3
     assert_disjoint(&plan, &[(n1, 1, 4), (n2, 2, 3), (n3, 3, 5), (ids, 4, 5)]);
     assert_eq!(plan.size, 3 * 128 * 100); // ids fits where n2 was
 }

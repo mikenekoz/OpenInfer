@@ -55,9 +55,7 @@ mod imp {
             return Ok(());
         }
         // SAFETY: cudaGetErrorString returns a static string
-        let message = unsafe { CStr::from_ptr(sys::oirt_error_string(code)) }
-            .to_string_lossy()
-            .into_owned();
+        let message = unsafe { CStr::from_ptr(sys::oirt_error_string(code)) }.to_string_lossy().into_owned();
         Err(BackendError { call, code, message })
     }
 
@@ -69,9 +67,7 @@ mod imp {
 
     pub fn device_info(ordinal: u32) -> Result<DeviceInfo> {
         let mut info = std::mem::MaybeUninit::<sys::oirt_device_info_t>::uninit();
-        check("cudaGetDeviceProperties", unsafe {
-            sys::oirt_device_info(ordinal as i32, info.as_mut_ptr())
-        })?;
+        check("cudaGetDeviceProperties", unsafe { sys::oirt_device_info(ordinal as i32, info.as_mut_ptr()) })?;
         let info = unsafe { info.assume_init() };
         let name = unsafe { CStr::from_ptr(info.name.as_ptr()) }.to_string_lossy().into_owned();
         Ok(DeviceInfo {

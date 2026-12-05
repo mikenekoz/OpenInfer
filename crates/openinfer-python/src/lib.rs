@@ -54,7 +54,8 @@ fn plan_memory(
     p: Option<i64>,
 ) -> PyResult<(u64, u64, Vec<Option<(u64, u64)>>, Vec<(usize, usize, usize)>)> {
     let graph = parse(json)?;
-    let plan = plan_activations(&graph, &Bindings { t, b, p }, &[]).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let plan =
+        plan_activations(&graph, &Bindings { t, b, p }, &[]).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let slots = plan.tensors.iter().map(|s| s.map(|s| (s.offset, s.capacity))).collect();
     let pairs = plan.inplace.iter().map(|x| (x.node, x.output, x.input)).collect();
     Ok((plan.size, plan.lower_bound, slots, pairs))

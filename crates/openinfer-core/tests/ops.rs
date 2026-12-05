@@ -17,7 +17,14 @@ mod common;
 use common::{fixture, source};
 
 fn decl(op: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSchema) -> OpDecl {
-    OpDecl { name: name.into(), source: source(op), inputs: inputs.into(), outputs: outputs.into(), attrs, inplace: vec![] }
+    OpDecl {
+        name: name.into(),
+        source: source(op),
+        inputs: inputs.into(),
+        outputs: outputs.into(),
+        attrs,
+        inplace: vec![],
+    }
 }
 
 fn add_decl() -> OpDecl {
@@ -92,7 +99,10 @@ fn register_and_launch() {
 fn attrs_reach_the_kernel() {
     let mut reg = OpRegistry::new();
     let affine = reg
-        .register_library(decl("affine", "affine_f32", &[DType::F32], &[DType::F32], affine_schema()), &fixture("affine", None))
+        .register_library(
+            decl("affine", "affine_f32", &[DType::F32], &[DType::F32], affine_schema()),
+            &fixture("affine", None),
+        )
         .unwrap();
     let op = affine
         .instantiate(
@@ -126,7 +136,8 @@ fn init_workspace_destroy() {
 
     let mut reg = OpRegistry::new();
     let schema = AttrSchema::new([("start", AttrType::Scalar(I32))]).unwrap();
-    let counter = reg.register_library(decl("counter", "counter_i32", &[DType::F32], &[DType::I32], schema), &path).unwrap();
+    let counter =
+        reg.register_library(decl("counter", "counter_i32", &[DType::F32], &[DType::I32], schema), &path).unwrap();
     let op = counter.instantiate(0, [("start", 41.into())]).unwrap();
 
     let host = HostArena::reserve(1 << 16).unwrap();
@@ -176,7 +187,10 @@ fn every_op_keeps_its_own_functions() {
     let mut reg = OpRegistry::new();
     let add = reg.register_library(add_decl(), &fixture("add", None)).unwrap();
     let affine = reg
-        .register_library(decl("affine", "affine_f32", &[DType::F32], &[DType::F32], affine_schema()), &fixture("affine", None))
+        .register_library(
+            decl("affine", "affine_f32", &[DType::F32], &[DType::F32], affine_schema()),
+            &fixture("affine", None),
+        )
         .unwrap();
     let host = HostArena::reserve(1 << 16).unwrap();
     let (_a, ta) = host_f32(&host, &[1.0, 2.0, 3.0]);
@@ -184,7 +198,10 @@ fn every_op_keeps_its_own_functions() {
     let stream = Stream::new(0).unwrap();
     let add = add.instantiate(0, no_attrs()).unwrap();
     let affine = affine
-        .instantiate(0, [("use_bias", false.into()), ("scale", 10.into()), ("offsets", vec![0, 0, 0].into()), ("bias", 0.into())])
+        .instantiate(
+            0,
+            [("use_bias", false.into()), ("scale", 10.into()), ("offsets", vec![0, 0, 0].into()), ("bias", 0.into())],
+        )
         .unwrap();
     unsafe { add.launch(&[ta, ta], &mut [ty], None, &stream).unwrap() };
     assert_eq!(read_f32(&y, 3), [2.0, 4.0, 6.0]);

@@ -68,7 +68,12 @@ impl TensorDesc {
     /// # Safety
     /// Every element the shape and strides reach must lie in memory that stays valid for as
     /// long as the descriptor is used.
-    pub unsafe fn from_raw_strided(data: u64, shape: &[i64], strides: &[i64], dtype: DType) -> Result<Self, TensorError> {
+    pub unsafe fn from_raw_strided(
+        data: u64,
+        shape: &[i64],
+        strides: &[i64],
+        dtype: DType,
+    ) -> Result<Self, TensorError> {
         let mut desc = Self::contiguous(data, shape, dtype)?;
         if strides.len() != shape.len() {
             return Err(TensorError::StrideCount { strides: strides.len(), dims: shape.len() });
@@ -187,9 +192,6 @@ mod tests {
         let r = region(1 << 20);
         assert_eq!(TensorDesc::on_device(&r, 0, &[1; 9], DType::F32), Err(TensorError::TooManyDims(9)));
         assert!(matches!(TensorDesc::on_device(&r, 0, &[2, -1], DType::F32), Err(TensorError::NegativeDim(_))));
-        assert!(matches!(
-            TensorDesc::on_device(&r, 0, &[i64::MAX, 4], DType::F32),
-            Err(TensorError::Overflow { .. })
-        ));
+        assert!(matches!(TensorDesc::on_device(&r, 0, &[i64::MAX, 4], DType::F32), Err(TensorError::Overflow { .. })));
     }
 }

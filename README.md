@@ -25,6 +25,10 @@ docs/                 设计文档
 ## 构建
 
 ```bash
+# 提交前检查：格式（rustfmt.toml）与 Clippy
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+
 # Rust（不开 cuda feature 时用主机内存模拟设备，Mac 上也能编译测试）
 cargo test --workspace --exclude openinfer-python
 cargo test -p openinfer-core --features cuda   # 需要 CUDA：含示例算子经 nvcc 编译后的数值测试

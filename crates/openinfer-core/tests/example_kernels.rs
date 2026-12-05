@@ -25,22 +25,34 @@ trait Float: Copy {
 impl Float for f32 {
     const DTYPE: DType = DType::F32;
     const TOL: f32 = 1e-5;
-    fn from_f32(x: f32) -> Self { x }
-    fn to_f32(self) -> f32 { self }
+    fn from_f32(x: f32) -> Self {
+        x
+    }
+    fn to_f32(self) -> f32 {
+        self
+    }
 }
 
 impl Float for f16 {
     const DTYPE: DType = DType::F16;
     const TOL: f32 = 2e-3;
-    fn from_f32(x: f32) -> Self { f16::from_f32(x) }
-    fn to_f32(self) -> f32 { f16::to_f32(self) }
+    fn from_f32(x: f32) -> Self {
+        f16::from_f32(x)
+    }
+    fn to_f32(self) -> f32 {
+        f16::to_f32(self)
+    }
 }
 
 impl Float for bf16 {
     const DTYPE: DType = DType::BF16;
     const TOL: f32 = 1.6e-2;
-    fn from_f32(x: f32) -> Self { bf16::from_f32(x) }
-    fn to_f32(self) -> f32 { bf16::to_f32(self) }
+    fn from_f32(x: f32) -> Self {
+        bf16::from_f32(x)
+    }
+    fn to_f32(self) -> f32 {
+        bf16::to_f32(self)
+    }
 }
 
 struct Gpu {
@@ -285,7 +297,11 @@ fn compiled_ops_are_cached() {
 
     // a compile error carries nvcc's message
     let bad = dir.join("bad.cu");
-    std::fs::write(&bad, "#include <openinfer/kernel_abi.h>\nOI_EXPORT int32_t oi_run(void) { return undefined_name; }\n").unwrap();
+    std::fs::write(
+        &bad,
+        "#include <openinfer/kernel_abi.h>\nOI_EXPORT int32_t oi_run(void) { return undefined_name; }\n",
+    )
+    .unwrap();
     let err = compiler.compile(&bad).unwrap_err().to_string();
     assert!(err.contains("failed to compile") && err.contains("undefined_name"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -442,7 +458,8 @@ fn executor_drops_with_steps_in_flight() {
     let ops = resolve_ops(&graph, &mut OpRegistry::new(), &compiler).unwrap();
     let dev = DeviceArena::with_capacity(0, 128 << 20).unwrap();
     let host = HostArena::reserve(64 << 20).unwrap();
-    let mut exec = Executor::new(graph, ops, &dev, &host, ExecConfig { max: Bindings::default(), input_slots: 2 }).unwrap();
+    let mut exec =
+        Executor::new(graph, ops, &dev, &host, ExecConfig { max: Bindings::default(), input_slots: 2 }).unwrap();
     drop((dev, host)); // the executor's regions now hold the last handles
     let x = vec![1.0f32; n];
     for _ in 0..2 {

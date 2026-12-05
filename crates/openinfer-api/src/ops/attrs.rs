@@ -170,7 +170,10 @@ impl AttrSchema {
     }
 
     /// Pack values into the C layout. Every declared field needs a value; padding is zero.
-    pub fn pack<K: AsRef<str>>(&self, values: impl IntoIterator<Item = (K, AttrValue)>) -> Result<AttrBytes, AttrError> {
+    pub fn pack<K: AsRef<str>>(
+        &self,
+        values: impl IntoIterator<Item = (K, AttrValue)>,
+    ) -> Result<AttrBytes, AttrError> {
         let mut values: BTreeMap<String, AttrValue> =
             values.into_iter().map(|(k, v)| (k.as_ref().to_owned(), v)).collect();
         let mut out = AttrBytes::zeroed(self.size);
@@ -211,11 +214,8 @@ fn mismatch(field: &str, expected: &str, got: &AttrValue) -> AttrError {
 }
 
 fn write_scalar(field: &str, ty: AttrScalar, value: &AttrValue, dst: &mut [u8]) -> Result<(), AttrError> {
-    let out_of_range = |v: &dyn fmt::Display| AttrError::OutOfRange {
-        field: field.to_owned(),
-        value: v.to_string(),
-        ty: ty.name(),
-    };
+    let out_of_range =
+        |v: &dyn fmt::Display| AttrError::OutOfRange { field: field.to_owned(), value: v.to_string(), ty: ty.name() };
     match (ty, value) {
         (AttrScalar::I32, &AttrValue::Int(v)) => {
             dst.copy_from_slice(&i32::try_from(v).map_err(|_| out_of_range(&v))?.to_ne_bytes())
@@ -327,9 +327,8 @@ mod tests {
     #[test]
     fn pack_arrays_and_conversions() {
         let s = AttrSchema::new([("sections", Array(I32, 3)), ("theta", Scalar(F64)), ("on", Scalar(Bool))]).unwrap();
-        let b = s
-            .pack([("sections", vec![11, 11, 10].into()), ("theta", 10_000_000.into()), ("on", true.into())])
-            .unwrap();
+        let b =
+            s.pack([("sections", vec![11, 11, 10].into()), ("theta", 10_000_000.into()), ("on", true.into())]).unwrap();
         let bytes = b.as_bytes();
         assert_eq!(&bytes[0..4], &11i32.to_ne_bytes());
         assert_eq!(&bytes[8..12], &10i32.to_ne_bytes());

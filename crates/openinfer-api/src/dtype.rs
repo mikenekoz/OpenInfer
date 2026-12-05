@@ -122,13 +122,7 @@ impl DType {
     pub const fn is_float(self) -> bool {
         matches!(
             self,
-            DType::F32
-                | DType::F16
-                | DType::BF16
-                | DType::F8E4M3
-                | DType::F8E5M2
-                | DType::F4E2M1
-                | DType::F8E8M0
+            DType::F32 | DType::F16 | DType::BF16 | DType::F8E4M3 | DType::F8E5M2 | DType::F4E2M1 | DType::F8E8M0
         )
     }
 
@@ -286,8 +280,7 @@ mod tests {
         let mut seen = 0;
         for line in header.lines() {
             let mut it = line.split_whitespace();
-            let (Some("#define"), Some(name), Some(value)) = (it.next(), it.next(), it.next())
-            else {
+            let (Some("#define"), Some(name), Some(value)) = (it.next(), it.next(), it.next()) else {
                 continue;
             };
             let Some(suffix) = name.strip_prefix("OI_DTYPE_") else { continue };
@@ -295,9 +288,7 @@ mod tests {
                 continue;
             }
             let code: i32 = value.parse().unwrap();
-            let d: DType = suffix
-                .parse()
-                .unwrap_or_else(|_| panic!("{name} in the header has no matching DType"));
+            let d: DType = suffix.parse().unwrap_or_else(|_| panic!("{name} in the header has no matching DType"));
             assert_eq!(d.code(), code, "{name}");
             seen += 1;
         }

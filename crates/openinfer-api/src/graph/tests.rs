@@ -113,7 +113,12 @@ fn structural_errors() {
         (Box::new(|v| v["nodes"][1]["attrs"]["weight_offset_one"] = json!("yes")), "not a number"),
         (Box::new(|v| v["nodes"][2]["op"] = json!(7)), "out of range"),
         (Box::new(|v| v["outputs"]["x"] = json!(70)), "does not exist"),
-        (Box::new(|v| { v["nodes"].as_array_mut().unwrap().pop(); }), "never written"),
+        (
+            Box::new(|v| {
+                v["nodes"].as_array_mut().unwrap().pop();
+            }),
+            "never written",
+        ),
         (Box::new(|v| v["tensors"][5]["of"] = json!(6)), "not defined before it"),
         (Box::new(|v| v["tensors"][5]["strides"] = json!([1])), "1 strides for 2 dimensions"),
         (Box::new(|v| v["ops"][1]["attrs"][0][1] = json!("f16")), "unknown type"),
