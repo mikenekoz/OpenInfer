@@ -1,14 +1,24 @@
 /* OpenInfer kernel C ABI (draft).
  *
- * The framework ships no kernels. Model authors write their own kernel packages and declare
- * every kernel on the Python side (name, package path, input / output dtypes, attrs layout).
- * A package only maps names to functions; the Python declaration is the source of truth.
+ * The framework ships no kernels. Model authors write them: one op per source file. The
+ * framework compiles each file on its own (nvcc, for the local GPU) into one shared library
+ * and loads it. The op is declared on the Python side (oi.register_op: a name, the source
+ * file, input / output dtypes, attrs layout); that declaration is the source of truth, the
+ * name is only a label.
+ *
+ * An op source file includes this header and defines, at global scope:
+ *
+ *     OI_EXPORT int32_t oi_run(...);         required
+ *     OI_EXPORT size_t  oi_workspace(...);   optional: 0 bytes when absent
+ *     OI_EXPORT int32_t oi_init(...);        optional: runs once per op instance
+ *     OI_EXPORT void    oi_destroy(...);     optional: frees what oi_init created
+ *
+ * with the signatures declared below. oi_abi_version() is defined by this header.
  *
  * Rules:
  *   - Every struct starts with struct_size; new fields are only appended at the end
  *     (exception: oi_tensor_t is passed as an array on the hot path and stays compact,
  *     without struct_size).
- *   - Every kernel package exports oi_abi_version() and oi_kernel_package().
  *   - Kernels never allocate device memory or create streams; the resources they need are
  *     created by the framework and passed in through oi_context_t.
  *   - attrs is a plain C struct whose layout is declared on the Python side (fields in
@@ -93,7 +103,8 @@ typedef struct {
     /* append only */
 } oi_init_args_t;
 
-typedef int32_t (*oi_op_fn)(
+/* The functions an op source file defines (see the top of this file). */
+OI_EXPORT int32_t oi_run(
     const oi_context_t* ctx,
     const oi_tensor_t* inputs,  int32_t n_inputs,
     oi_tensor_t*       outputs, int32_t n_outputs,
@@ -101,25 +112,18 @@ typedef int32_t (*oi_op_fn)(
     void* workspace,   size_t workspace_bytes,
     void* stream);
 
-typedef size_t  (*oi_workspace_fn)(const oi_tensor_t* max_inputs, int32_t n_inputs,
-                                   const void* attrs, size_t attrs_len);
-typedef int32_t (*oi_init_fn)(const oi_init_args_t* args, void** op_state);
-typedef void    (*oi_destroy_fn)(void* op_state);
+/* Workspace bytes for inputs of at most these shapes. */
+OI_EXPORT size_t  oi_workspace(const oi_tensor_t* max_inputs, int32_t n_inputs,
+                               const void* attrs, size_t attrs_len);
+OI_EXPORT int32_t oi_init(const oi_init_args_t* args, void** op_state);
+OI_EXPORT void    oi_destroy(void* op_state);
 
-/* One kernel in a package: a name and its functions */
-typedef struct {
-    uint32_t        struct_size;
-    const char*     name;          /* the name the Python declaration refers to */
-    oi_op_fn        run;
-    oi_workspace_fn workspace;     /* may be NULL, meaning 0 bytes */
-    oi_init_fn      init;          /* may be NULL */
-    oi_destroy_fn   destroy;       /* may be NULL */
-    /* append only */
-} oi_op_entry_t;
-
-/* Kernel package exports */
-OI_EXPORT uint32_t             oi_abi_version(void);
-OI_EXPORT const oi_op_entry_t* oi_kernel_package(uint32_t abi_version, int32_t* count);
+/* Defined here, so op files need not: the framework checks it when loading. Weak, so it is
+ * harmless if the header ends up in more than one translation unit. Loader tests define
+ * OI_NO_ABI_VERSION to provide their own. */
+#ifndef OI_NO_ABI_VERSION
+OI_EXPORT __attribute__((weak)) uint32_t oi_abi_version(void) { return OPENINFER_KERNEL_ABI_VERSION; }
+#endif
 
 #ifdef __cplusplus
 }

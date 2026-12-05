@@ -1,10 +1,7 @@
-//! Kernel loader tests.
-//!
-//! - With a tiny CPU kernel package (tests/fixtures/test_ops.c, built here with the system C
-//!   compiler): loading, error paths, attrs packing, init / workspace / destroy. Kernels run on
-//!   host memory, so these tests pass with or without the `cuda` feature.
-//! - With the `cuda` feature: the Qwen3.5 kernel package end to end, if it has been built
-//!   (`scripts/remote.sh kernels`).
+//! Op loader and registry tests with tiny CPU ops (tests/fixtures/ops/*.c, one op per file,
+//! built here with the system C compiler): loading, error paths, attrs packing, init /
+//! workspace / destroy. Ops run on host memory, so these tests pass with or without the
+//! `cuda` feature. Compiling real CUDA ops with nvcc is tested in example_kernels.rs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,41 +16,40 @@ use openinfer_core::ops::{OpError, OpRegistry};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// Build a variant of the fixture package once per test process.
-fn fixture(variant: &str) -> PathBuf {
+fn source(op: &str) -> PathBuf {
+    PathBuf::from(format!("{ROOT}/crates/openinfer-core/tests/fixtures/ops/{op}.c"))
+}
+
+/// Build a fixture op (with optional -D defines) once per test process.
+fn fixture(op: &str, define: Option<&str>) -> PathBuf {
     static BUILT: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
+    let key = format!("{op}_{}", define.unwrap_or("ok"));
     let mut built = BUILT.lock().unwrap();
     let built = built.get_or_insert_with(HashMap::new);
-    if let Some(p) = built.get(variant) {
+    if let Some(p) = built.get(&key) {
         return p.clone();
     }
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("test_ops_{variant}_{}.so", std::process::id()));
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture_{key}_{}.so", std::process::id()));
     let mut cmd = Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()));
     cmd.args(["-shared", "-fPIC", "-O1", "-o"])
         .arg(&out)
-        .arg(format!("{ROOT}/crates/openinfer-core/tests/fixtures/test_ops.c"))
+        .arg(source(op))
         .arg(format!("-I{ROOT}/backends/cuda/include"));
-    if variant != "ok" {
-        cmd.arg(format!("-D{variant}"));
+    if let Some(d) = define {
+        cmd.arg(format!("-D{d}"));
     }
     let status = cmd.status().expect("failed to run the C compiler");
-    assert!(status.success(), "failed to build the fixture package");
-    built.insert(variant.to_owned(), out.clone());
+    assert!(status.success(), "failed to build fixture {key}");
+    built.insert(key, out.clone());
     out
 }
 
-fn decl(package: &Path, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSchema) -> OpDecl {
-    OpDecl {
-        name: name.into(),
-        package: package.into(),
-        inputs: inputs.into(),
-        outputs: outputs.into(),
-        attrs,
-    }
+fn decl(op: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSchema) -> OpDecl {
+    OpDecl { name: name.into(), source: source(op), inputs: inputs.into(), outputs: outputs.into(), attrs }
 }
 
-fn add_decl(package: &Path) -> OpDecl {
-    decl(package, "add_f32", &[DType::F32, DType::F32], &[DType::F32], AttrSchema::empty())
+fn add_decl() -> OpDecl {
+    decl("add", "add_f32", &[DType::F32, DType::F32], &[DType::F32], AttrSchema::empty())
 }
 
 fn affine_schema() -> AttrSchema {
@@ -86,10 +82,11 @@ fn no_attrs() -> Vec<(&'static str, AttrValue)> {
 
 #[test]
 fn layouts_match_the_c_compiler() {
-    let lib = unsafe { libloading::Library::new(fixture("ok")) }.unwrap();
+    let add = unsafe { libloading::Library::new(fixture("add", None)) }.unwrap();
+    let affine = unsafe { libloading::Library::new(fixture("affine", None)) }.unwrap();
     unsafe {
-        let tensor = lib.get::<unsafe extern "C" fn() -> usize>(b"fixture_sizeof_tensor\0").unwrap();
-        let affine = lib.get::<unsafe extern "C" fn() -> usize>(b"fixture_sizeof_affine_attrs\0").unwrap();
+        let tensor = add.get::<unsafe extern "C" fn() -> usize>(b"fixture_sizeof_tensor\0").unwrap();
+        let affine = affine.get::<unsafe extern "C" fn() -> usize>(b"fixture_sizeof_affine_attrs\0").unwrap();
         assert_eq!(tensor(), std::mem::size_of::<TensorDesc>());
         assert_eq!(affine(), affine_schema().size());
     }
@@ -97,13 +94,13 @@ fn layouts_match_the_c_compiler() {
 
 #[test]
 fn register_and_launch() {
-    let pkg = fixture("ok");
+    let lib = fixture("add", None);
     let mut reg = OpRegistry::new();
-    let add = reg.register(add_decl(&pkg)).unwrap();
+    let add = reg.register_library(add_decl(), &lib).unwrap();
     // the same declaration again resolves to the same definition
-    assert!(Arc::ptr_eq(&add, &reg.register(add_decl(&pkg)).unwrap()));
+    assert!(Arc::ptr_eq(&add, &reg.register_library(add_decl(), &lib).unwrap()));
     assert_eq!(reg.len(), 1);
-    assert!(reg.get(&pkg, "add_f32").is_some());
+    assert_eq!(add.library(), lib.canonicalize().unwrap());
 
     let host = HostArena::reserve(1 << 16).unwrap();
     let (_a, ta) = host_f32(&host, &[1.0, 2.0, 3.0]);
@@ -121,9 +118,10 @@ fn register_and_launch() {
 
 #[test]
 fn attrs_reach_the_kernel() {
-    let pkg = fixture("ok");
     let mut reg = OpRegistry::new();
-    let affine = reg.register(decl(&pkg, "affine_f32", &[DType::F32], &[DType::F32], affine_schema())).unwrap();
+    let affine = reg
+        .register_library(decl("affine", "affine_f32", &[DType::F32], &[DType::F32], affine_schema()), &fixture("affine", None))
+        .unwrap();
     let op = affine
         .instantiate(
             0,
@@ -150,13 +148,13 @@ fn attrs_reach_the_kernel() {
 
 #[test]
 fn init_workspace_destroy() {
-    let pkg = fixture("ok");
-    let lib = unsafe { libloading::Library::new(&pkg) }.unwrap();
+    let path = fixture("counter", None);
+    let lib = unsafe { libloading::Library::new(&path) }.unwrap();
     let destroyed = unsafe { *lib.get::<unsafe extern "C" fn() -> i32>(b"fixture_destroyed_count\0").unwrap() };
 
     let mut reg = OpRegistry::new();
     let schema = AttrSchema::new([("start", AttrType::Scalar(I32))]).unwrap();
-    let counter = reg.register(decl(&pkg, "counter_i32", &[DType::F32], &[DType::I32], schema)).unwrap();
+    let counter = reg.register_library(decl("counter", "counter_i32", &[DType::F32], &[DType::I32], schema), &path).unwrap();
     let op = counter.instantiate(0, [("start", 41.into())]).unwrap();
 
     let host = HostArena::reserve(1 << 16).unwrap();
@@ -179,9 +177,8 @@ fn init_workspace_destroy() {
 
 #[test]
 fn dtype_and_arity_are_checked() {
-    let pkg = fixture("ok");
     let mut reg = OpRegistry::new();
-    let add = reg.register(add_decl(&pkg)).unwrap();
+    let add = reg.register_library(add_decl(), &fixture("add", None)).unwrap();
     let host = HostArena::reserve(1 << 16).unwrap();
     let (_a, ta) = host_f32(&host, &[1.0]);
     let r = host.carve(16, MemTag::Staging).unwrap();
@@ -202,110 +199,54 @@ fn dtype_and_arity_are_checked() {
 }
 
 #[test]
-fn resolution_errors() {
-    let pkg = fixture("ok");
+fn every_op_keeps_its_own_functions() {
+    // add and affine both export oi_run; each op must call its own
     let mut reg = OpRegistry::new();
-
-    let err = reg.register(decl(&pkg, "mul_f32", &[], &[], AttrSchema::empty())).unwrap_err();
-    match &err {
-        OpError::NotFound { available, .. } => assert_eq!(available, "add_f32, affine_f32, counter_i32"),
-        _ => panic!("{err}"),
-    }
-
-    reg.register(add_decl(&pkg)).unwrap();
-    let mut other = add_decl(&pkg);
-    other.inputs = vec![DType::F16, DType::F16];
-    assert!(matches!(reg.register(other), Err(OpError::ConflictingDecl { .. })));
-
-    let missing = decl(Path::new("/nonexistent/libx.so"), "x", &[], &[], AttrSchema::empty());
-    assert!(matches!(reg.register(missing), Err(OpError::Load { .. })));
-}
-
-#[test]
-fn malformed_packages_are_rejected() {
-    let mut reg = OpRegistry::new();
-    let err = reg.register(add_decl(&fixture("BAD_VERSION"))).unwrap_err();
-    assert!(matches!(err, OpError::AbiVersion { found: 999, expected: 1, .. }), "{err}");
-    let err = reg.register(add_decl(&fixture("DUP_NAME"))).unwrap_err();
-    assert!(matches!(err, OpError::BadPackage { .. }) && err.to_string().contains("twice"), "{err}");
-    let err = reg.register(add_decl(&fixture("NULL_RUN"))).unwrap_err();
-    assert!(matches!(err, OpError::BadPackage { .. }) && err.to_string().contains("no run"), "{err}");
-}
-
-/// The Qwen3.5 kernel package on a real GPU: rmsnorm then argmax, through the Rust loader.
-#[cfg(feature = "cuda")]
-#[test]
-fn qwen35_kernels_on_gpu() {
-    use half::bf16;
-    use openinfer_core::device::{backend, DeviceArena};
-
-    let pkg = PathBuf::from(format!("{ROOT}/models/qwen3_5/kernels/build/libqwen35_kernels.so"));
-    if !pkg.exists() {
-        eprintln!("skipped: {} not built (run scripts/remote.sh kernels)", pkg.display());
-        return;
-    }
-    let mut reg = OpRegistry::new();
-    let rms_attrs = AttrSchema::new([("eps", AttrType::Scalar(F32)), ("weight_offset_one", AttrType::Scalar(I32))]).unwrap();
-    let rmsnorm = reg.register(decl(&pkg, "rmsnorm_bf16", &[DType::BF16, DType::BF16], &[DType::BF16], rms_attrs)).unwrap();
-    let argmax = reg.register(decl(&pkg, "argmax_bf16", &[DType::BF16], &[DType::I32], AttrSchema::empty())).unwrap();
-
-    let (rows, h) = (4usize, 2560usize);
-    let x: Vec<bf16> = (0..rows * h).map(|i| bf16::from_f32(((i * 7919) % 1000) as f32 / 500.0 - 1.0)).collect();
-    let w: Vec<bf16> = (0..h).map(|i| bf16::from_f32((i % 13) as f32 / 26.0 - 0.25)).collect();
-
-    let dev = DeviceArena::with_capacity(0, 16 << 20).unwrap();
-    let host = HostArena::reserve(1 << 20).unwrap();
-    let upload = |data: &[bf16], shape: &[i64]| {
-        let bytes = data.len() as u64 * 2;
-        let d = dev.carve(bytes, MemTag::Activations).unwrap();
-        let h = host.carve(bytes, MemTag::Staging).unwrap();
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), h.as_ptr().cast(), data.len());
-            backend::memcpy(d.ptr(), h.as_ptr() as u64, bytes).unwrap();
-        }
-        let t = TensorDesc::on_device(&d, 0, shape, DType::BF16).unwrap();
-        (d, t)
-    };
-    let (_dx, tx) = upload(&x, &[rows as i64, h as i64]);
-    let (_dw, tw) = upload(&w, &[h as i64]);
-    let dy = dev.carve((rows * h * 2) as u64, MemTag::Activations).unwrap();
-    let ty = TensorDesc::on_device(&dy, 0, &[rows as i64, h as i64], DType::BF16).unwrap();
-    let di = dev.carve((rows * 4) as u64, MemTag::Activations).unwrap();
-    let ti = TensorDesc::on_device(&di, 0, &[rows as i64], DType::I32).unwrap();
-
-    rmsnorm.check(&[tx, tw], &[ty]).unwrap();
-    argmax.check(&[ty], &[ti]).unwrap();
-    let norm = rmsnorm.instantiate(0, [("eps", AttrValue::from(1e-6)), ("weight_offset_one", 1.into())]).unwrap();
-    let amax = argmax.instantiate(0, no_attrs()).unwrap();
-
+    let add = reg.register_library(add_decl(), &fixture("add", None)).unwrap();
+    let affine = reg
+        .register_library(decl("affine", "affine_f32", &[DType::F32], &[DType::F32], affine_schema()), &fixture("affine", None))
+        .unwrap();
+    let host = HostArena::reserve(1 << 16).unwrap();
+    let (_a, ta) = host_f32(&host, &[1.0, 2.0, 3.0]);
+    let (y, ty) = host_f32(&host, &[0.0; 3]);
     let stream = Stream::new(0).unwrap();
-    unsafe {
-        norm.launch(&[tx, tw], &mut [ty], None, &stream).unwrap();
-        amax.launch(&[ty], &mut [ti], None, &stream).unwrap();
-    }
-    stream.synchronize().unwrap();
+    let add = add.instantiate(0, no_attrs()).unwrap();
+    let affine = affine
+        .instantiate(0, [("use_bias", false.into()), ("scale", 10.into()), ("offsets", vec![0, 0, 0].into()), ("bias", 0.into())])
+        .unwrap();
+    unsafe { add.launch(&[ta, ta], &mut [ty], None, &stream).unwrap() };
+    assert_eq!(read_f32(&y, 3), [2.0, 4.0, 6.0]);
+    unsafe { affine.launch(&[ta], &mut [ty], None, &stream).unwrap() };
+    assert_eq!(read_f32(&y, 3), [10.0, 20.0, 30.0]);
+}
 
-    let out = host.carve((rows * h * 2 + rows * 4) as u64, MemTag::Staging).unwrap();
-    let (y, ids) = unsafe {
-        backend::memcpy(out.as_ptr() as u64, dy.ptr(), (rows * h * 2) as u64).unwrap();
-        backend::memcpy(out.as_ptr().add(rows * h * 2) as u64, di.ptr(), (rows * 4) as u64).unwrap();
-        (
-            std::slice::from_raw_parts(out.as_ptr().cast::<bf16>(), rows * h).to_vec(),
-            std::slice::from_raw_parts(out.as_ptr().add(rows * h * 2).cast::<i32>(), rows).to_vec(),
-        )
-    };
+#[test]
+fn registration_rules() {
+    let lib = fixture("add", None);
+    let mut reg = OpRegistry::new();
+    reg.register_library(add_decl(), &lib).unwrap();
 
-    for r in 0..rows {
-        let xr = &x[r * h..(r + 1) * h];
-        let ms = xr.iter().map(|v| (v.to_f32() as f64).powi(2)).sum::<f64>() / h as f64;
-        let inv = 1.0 / (ms as f32 + 1e-6).sqrt();
-        for i in 0..h {
-            let want = xr[i].to_f32() * inv * (w[i].to_f32() + 1.0);
-            let got = y[r * h + i].to_f32();
-            assert!((got - want).abs() <= 1.6e-2 * (1.0 + want.abs()), "row {r} col {i}: {got} vs {want}");
-        }
-        let yr = &y[r * h..(r + 1) * h];
-        let best = (0..h).fold(0, |b, i| if yr[i].to_f32() > yr[b].to_f32() { i } else { b });
-        assert_eq!(ids[r] as usize, best, "argmax of row {r}");
-    }
+    // the name is only a label: the same library can be declared under another name
+    let mut again = add_decl();
+    again.name = "plus_f32".into();
+    let plus = reg.register_library(again, &lib).unwrap();
+    assert_eq!(plus.name(), "plus_f32");
+    assert_eq!(reg.len(), 2);
+
+    // the same name and library with another signature is a conflict
+    let mut other = add_decl();
+    other.inputs = vec![DType::F16, DType::F16];
+    assert!(matches!(reg.register_library(other, &lib), Err(OpError::ConflictingDecl { .. })));
+
+    let err = reg.register_library(add_decl(), Path::new("/nonexistent/x.so")).unwrap_err();
+    assert!(matches!(err, OpError::Load { .. }), "{err}");
+}
+
+#[test]
+fn malformed_libraries_are_rejected() {
+    let mut reg = OpRegistry::new();
+    let err = reg.register_library(add_decl(), &fixture("add", Some("BAD_VERSION"))).unwrap_err();
+    assert!(matches!(err, OpError::AbiVersion { found: 999, expected: 1, .. }), "{err}");
+    let err = reg.register_library(add_decl(), &fixture("add", Some("NO_RUN"))).unwrap_err();
+    assert!(matches!(err, OpError::BadLibrary { .. }) && err.to_string().contains("missing oi_run"), "{err}");
 }

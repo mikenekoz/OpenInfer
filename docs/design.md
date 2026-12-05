@@ -18,6 +18,21 @@ OpenInfer 是一个**用于真实 serving 的 LLM 推理框架**，同时要**�
 - 硬件：设备抽象按多后端设计，先只实现 CUDA。
 - 第一版对外发布：M0 + M1（见第 9 节）。
 
+**产品形态**：用户的全部东西就是一个文件夹，不需要拉框架的仓库。
+
+```
+my-model/
+  kernel/rmsnorm.cu, mla.cu, ...          # 自己写的算子，一个文件一个算子
+  abc.py                                  # 注册算子、模型结构与前向、并行、选择 KV / 调度等组件、启动
+```
+
+`pip install openinfer` 之后 `python abc.py` 即开始推理：
+
+- **abc.py 只做选择和配置**：并行方式、KV 管理、调度、采样等都从框架内置的组件里选，填参数；不在 abc.py 里写策略。新策略是 Rust 组件，走源码级扩展（第 4 节）。
+- **算子由框架编译**：`register_op` 指向算子的源文件，框架调用 nvcc 编译（见第 5 节、7.11），用户不写构建文件，也不写注册代码。
+- **多卡由 abc.py 进程拉起**：abc.py 进程是主控，拉起各 rank 进程后只负责等待；abc.py 退出时通知所有 rank 进程退出（见 3.2）。
+- **目前只做单机**：一台机器上的多卡。多机以后再扩展。
+
 ---
 
 ## 2. 核心概念：原语与组件
@@ -35,7 +50,7 @@ OpenInfer 是一个**用于真实 serving 的 LLM 推理框架**，同时要**�
 | **块存储** | 在内存区域上按固定大小切块；分配和回收；引用计数；租约；预留空块；为推测解码预留回滚能力 | 引用计数大于 0 或被租用的块不能被释放或覆盖；重复释放会被检测到；空块永不分配 |
 | **传输** | 在存储层级之间异步搬运一组块；返回完成事件 | 传输完成之前，源块和目标块都被钉住 |
 | **通信组** | 按组名（如 `"tp"`）为一组 rank 创建通信器、IPC 缓冲区 | 通信器由框架创建和销毁，算子只能使用 |
-| **算子调用** | 按 Python 侧的算子声明加载算子包、查找算子；构造 `oi_context_t` 并调用算子 | 声明的算子必须在包里找到；建图时检查张量个数与 dtype 符合声明 |
+| **算子调用** | 按 Python 侧的算子声明编译、加载算子（一个源文件一个算子）；构造 `oi_context_t` 并调用算子 | 算子库导出 `oi_run`、ABI 版本一致；建图时检查张量个数与 dtype 符合声明 |
 | **追踪** | 区间、瞬时事件、计数器；CPU 和 GPU 时间戳 | 某个类别关闭时，它的打点零开销 |
 
 调度器、KV 管理器、执行器、显存规划器、采样器等都是**组件**，可以被整体替换。每个原语的具体函数签名在 M0 实现时确定。
@@ -95,7 +110,7 @@ kv = oi.KVManager(                                            # 默认 KV 管理
 └──────────────────────────────┬───────────────────────────────┘
                                │ 算子 C ABI（系统唯一的二进制 ABI）
                       ┌────────▼─────────┐
-                      │ 算子包 .so        │
+                      │ 算子 .so（每个一个）│
                       └──────────────────┘
 ```
 
@@ -112,18 +127,35 @@ backends/cuda/        CUDA 后端
   include/openinfer/kernel_abi.h   算子 C ABI
   include/openinfer/runtime.h      运行时 shim（设备、显存、stream、event 等非计算调用）
   runtime/            运行时 shim 实现，Rust 编译期链接
-models/qwen3_5/kernels/  Qwen3.5 模型自带的算子包，用 CMake 独立编译成 .so
+examples/qwen3_5/     Qwen3.5：按用户文件夹的样子组织（kernel/*.cu + qwen3_5.py）
 docs/                 设计文档
 ```
 
-**框架本身不带任何算子**，也不在 Python 侧预先注册任何算子。算子全部由模型作者自己写、自己注册，算子包与模型放在一起，独立编译、运行时加载。
+**框架本身不带任何算子**，也不在 Python 侧预先注册任何算子。算子全部由模型作者自己写、自己注册，算子源码与模型放在一起，由框架编译、运行时加载。`examples/` 下的模型就是按「产品形态」组织的示例，也用作端到端测试；框架代码不依赖它们，wheel 里也不包含它们。
 
 所有 CUDA 相关代码放在 `cuda` feature 之后：关闭该 feature 时，框架中与 GPU 无关的部分（注册表、组合机制、显存规划算法、调度逻辑等）可以在没有 GPU 的机器上编译和测试。
 
 ### 3.2 进程与线程模型
 
-- **一个 rank 一个进程，一个进程只用一张卡**：进程启动时按 local rank 选定 GPU，之后不再切换。多 rank 之间靠通信组（NCCL、IPC 缓冲区）协作，不共享进程。
-- **进程内只有一个设备线程调用 CUDA**：主线程在 Python 中建图，调用 `engine.serve()` 后转为设备线程，负责执行器驱动循环、算子发射和传输提交。arena、stream、event、算子实例都在这个线程上创建和使用。
+```
+python abc.py
+ ├─ 主控进程（abc.py 本身，不碰 GPU）
+ │    1. 执行 abc.py：注册算子、构建模型、选择组件
+ │    2. engine.serve()：编译算子 → 为每个 rank 建图（JSON）并校验 → 拉起 rank 进程，
+ │       把「图 + 组件配置 + rank 号」发过去
+ │    3. 等待：Ctrl-C / SIGTERM / abc.py 结束 / 某个 rank 进程异常退出
+ │    4. 退出：通知所有 rank 进程停止，超时未退出的强制结束
+ └─ rank 进程 × N（python -m openinfer._worker，进入 Rust 后不再回到 Python）
+      设备线程：显存分配、权重加载、通信组、CUDA Graph 捕获、执行器
+      rank 0 额外负责 HTTP 服务
+```
+
+- **主控进程**：只运行用户的 abc.py 和建图，不初始化 CUDA。`engine.serve()` 阻塞到退出。
+- **rank 进程不执行用户的 Python 代码**：模型结构由主控 trace 成 JSON 发过去。用户不需要写 `if __name__ == "__main__"`，abc.py 里的副作用也不会在每个 rank 上重复发生。
+- **算子只在主控编译一次**，所有 rank 共用；启动时检查各卡架构一致，不一致则报错。
+- **退出要可靠**：rank 进程设置 `PR_SET_PDEATHSIG`，主控即使被 `kill -9` 也会随之退出，不留下占着显存的进程；任何一个 rank 进程异常退出，主控就停掉所有 rank 并以错误码退出（见 7.10）。
+- **一个 rank 一个进程，一个进程只用一张卡**：rank 进程启动时选定 GPU，之后不再切换。多 rank 之间靠通信组（NCCL、IPC 缓冲区）协作，不共享进程。
+- **rank 进程内只有一个设备线程调用 CUDA**：负责执行器驱动循环、算子发射和传输提交。arena、stream、event、算子实例都在这个线程上创建和使用。
 - **其他线程不碰 CUDA API**：HTTP 服务、tokenizer、调度器的 CPU 计算等放在其他线程，与设备线程之间通过通道和锁页暂存区交换数据。
 - **GPU 并发靠多条 stream，不靠多线程**：一个设备线程可以驱动多条 stream（计算、拷贝等），依赖用 event 显式表达；CPU 调度与 GPU 计算的重叠靠异步提交和双缓冲实现。
 
@@ -135,7 +167,7 @@ docs/                 设计文档
 |---|---|
 | 各种组件（调度、KV 策略、前缀索引、执行器、采样器、logits 处理器……） | **源码级**：实现 `openinfer-api` 的 trait，放在主仓库，或放在自己的仓库并构建自己的发行版 |
 | 传输、存储 | **源码级**同上；需要二进制扩展时，给 **NIXL 写后端插件**，经 `NixlTransport` / `NixlStorage` 组件接入 |
-| 算子 | **算子包**：遵循算子 C ABI，由模型作者编写，并在 Python 侧声明每个算子 |
+| 算子 | **算子源文件**：一个文件一个算子，遵循算子 C ABI，由模型作者编写、框架编译，并在 Python 侧声明 |
 
 整个系统只有**一套二进制 ABI：算子**。其余边界都是 Rust trait，按 semver 管理。
 
@@ -164,44 +196,44 @@ register_component!("my_nvme_tier", MyNvmeTier::from_config);
 
 完整定义见 `backends/cuda/include/openinfer/kernel_abi.h`。
 
-**通用规则**
-- 所有 C 结构体的首字段都是 `struct_size`，新字段只能追加在末尾；
-- 每个算子包导出 `oi_abi_version()`，加载时做版本协商，不兼容就拒绝加载并给出明确报错。
+**一个源文件就是一个算子**。框架用 nvcc 单独编译这个文件，得到一个 `.so`，加载后得到这一个算子。没有算子包、没有条目表，也不需要构建文件或注册代码。
 
 ```c
-typedef int32_t (*oi_op_fn)(
-    const oi_context_t* ctx,                    // 框架创建的资源：通信器、算子私有状态……
+// kernel/rmsnorm.cu
+#include <openinfer/kernel_abi.h>      // 框架编译时自动加上 include 路径
+#include "common.cuh"                  // 同目录的公共头文件也可以 include
+
+// 必须定义
+OI_EXPORT int32_t oi_run(
+    const oi_context_t* ctx,           // 框架创建的资源：通信器、算子私有状态……
     const oi_tensor_t* inputs,  int32_t n_inputs,
     oi_tensor_t*       outputs, int32_t n_outputs,
     const void* attrs, size_t attrs_len,
     void* workspace,   size_t workspace_bytes,
     void* stream);
 
-// 每个算子条目可选提供
-size_t  workspace(const oi_tensor_t* max_inputs, int32_t n, const void* attrs, size_t len);
-int32_t init(const oi_init_args_t* args, void** op_state);   // 建图后调用一次
-void    destroy(void* op_state);
-
-// 包入口
-uint32_t             oi_abi_version(void);
-const oi_op_entry_t* oi_kernel_package(uint32_t abi_version, int32_t* count);
+// 可选
+OI_EXPORT size_t  oi_workspace(const oi_tensor_t* max_inputs, int32_t n, const void* attrs, size_t len);
+OI_EXPORT int32_t oi_init(const oi_init_args_t* args, void** op_state);   // 每个算子实例调用一次
+OI_EXPORT void    oi_destroy(void* op_state);
 ```
 
-- **算子是纯计算**：不分配显存、不创建 stream。workspace 由显存规划器统一分配；通信器、IPC 缓冲区、cuBLAS handle 等资源由框架创建，经 `oi_context_t` 传入。
-- **算子包只提供「名字 → 函数」**：条目只有名字和 `run` / `workspace` / `init` / `destroy` 函数，不带任何描述信息。
-- **Python 侧的声明是唯一依据**：模型作者注册算子时写明名字、算子包路径、各输入输出的 dtype 和 attrs 的结构，Rust 按声明加载算子包、按名字找到实现。模型没用到的算子不会进入注册表。
+```python
+rmsnorm = oi.register_op(
+    "rmsnorm_bf16",                    # 只是标签，用于报错和追踪
+    source  = "kernel/rmsnorm.cu",     # 相对于 abc.py 所在目录
+    inputs  = [oi.bf16, oi.bf16], outputs = [oi.bf16],
+    attrs   = oi.Attrs(eps=oi.f32, weight_offset_one=oi.i32),
+)
+```
 
-  ```python
-  rmsnorm = oi.register_op(
-      "rmsnorm_bf16",
-      package = "models/qwen3_5/kernels/build/libqwen35_kernels.so",
-      inputs  = [oi.bf16, oi.bf16], outputs = [oi.bf16],
-      attrs   = oi.Attrs(eps=oi.f32, weight_offset_one=oi.i32),
-  )
-  ```
+- **函数名固定**：每个算子都导出 `oi_run` / `oi_workspace` / `oi_init` / `oi_destroy`，每个 `.so` 单独以 `RTLD_LOCAL` 加载，不会冲突。`oi_abi_version()` 由头文件定义，加载时检查，不兼容就拒绝加载并给出明确报错。
+- **Python 侧的声明是唯一依据**：名字、源文件、各输入输出的 dtype、attrs 的结构都由 `register_op` 给出。名字只是标签，框架不检查它和代码是否一致（写着 gelu、实际是 relu，是作者自己的错）。同一个源文件可以用不同名字注册多次，比如一个文件按运行时 dtype 分派，分别注册成 `rmsnorm_bf16`、`rmsnorm_f16`；它们共用一个编译结果。
+- **算子是纯计算**：不分配显存、不创建 stream。workspace 由显存规划器统一分配；通信器、IPC 缓冲区、cuBLAS handle 等资源由框架创建，经 `oi_context_t` 传入。
+- **C 结构体**：首字段都是 `struct_size`，新字段只能追加在末尾（`oi_tensor_t` 例外：它在热路径上按数组传递，保持紧凑）。
 - **attrs**：按声明的字段顺序、C 结构体的自然对齐规则打包（标量 `i32/i64/u32/f32/f64/bool` 与定长数组）；没有 `struct_size` 头，算子应检查 `attrs_len == sizeof(结构体)`。
-- **校验**：声明的算子必须在包里找到；构建执行计划时检查张量个数与 dtype 符合声明；**形状不做校验**。
-- **CUDA Graph 约束**：`run` 只能往传入的 stream 上提交工作（不同步、不分配、不做同步拷贝），以便被捕获；每步都会变的值（序列长度、块表、位置等）必须放在显存张量里，形状和 attrs 会被固定进 graph。
+- **校验**：构建执行计划时检查张量个数与 dtype 符合声明；**形状不做校验**。
+- **CUDA Graph 约束**：`oi_run` 只能往传入的 stream 上提交工作（不同步、不分配、不做同步拷贝），以便被捕获；每步都会变的值（序列长度、块表、位置等）必须放在显存张量里，形状和 attrs 会被固定进 graph。
 
 ---
 
@@ -251,7 +283,26 @@ oi.KVManager(
 - **显式并行模块 + `ParallelConfig`**（Megatron 式），同一份模型代码支持不同并行度。
 - 模块注册时声明：本 rank 的权重分片、通信算子及其所属通信组、本 rank 的 KV head 范围。
 - 通信也是普通算子，经 `oi_context_t` 拿到通信器，可以被 CUDA Graph 捕获。
-- 多 rank 时每个 rank 各自运行 Python 构建自己那一片图。「建议」启动时各 rank 上报执行计划的 hash，由控制器比对，防止图不一致导致死锁。
+- 多 rank 时由主控进程为每个 rank 各建一张图（各自那一片），一起校验后再发给 rank 进程（见 3.2），因此不会出现各 rank 图不一致导致的死锁。
+
+**建图（trace）**：`oi.trace(module, inputs={...})` 用符号张量运行一次 `forward`，每次算子调用记成一个节点，得到的图以 JSON 交给 Rust（格式定义在 `openinfer_api::graph`，带版本号）。
+
+```python
+class Norm(oi.Module):
+    def __init__(self, hidden):
+        self.weight = oi.Parameter([hidden], oi.bf16)       # 名字取属性路径，如 layers.0.weight
+    def forward(self, x):
+        return rmsnorm(x, self.weight, eps=1e-6, weight_offset_one=1)
+
+g = oi.trace(model, inputs={"ids": oi.Input([oi.T], oi.i32)})
+g.validate(); g.shapes(T=5); g.resolve_ops()
+```
+
+- **形状符号由框架定义**：`T`（本步 token 数）、`B`（本步序列数）、`P`（本步视觉 patch 数），执行器每步绑定。模型不声明自己的符号；其余维度都是常数。维度表达式支持 `+ - * //` 和括号。
+- **图的内容**：算子声明表（来自 `register_op`）、张量表（输入 / 权重 / 激活 / 视图）、节点表、具名输出。一个模型可以导出多张图（文本步、视觉编码器）。
+- **激活是 SSA**：每个激活张量只被一个节点写一次；只有用到的权重进入图。
+- **视图**：`view`（只用于连续张量）和 `slice` 由框架处理，不需要算子；视图总是指向根张量（偏移 + 步长），目前只读，不能作为算子输出。越界在绑定形状时检查。
+- **两层校验**：Python 侧在调用时就检查输入个数、dtype、attrs；Rust 侧解析 JSON 时再完整校验一遍（id 顺序、名字唯一、先写后读、dtype 与声明一致、attrs 能打包等），所以手写或改过的 JSON 也安全。
 
 ### 7.2 权重加载
 - **默认运行时切分**：直接读取 HuggingFace 原始 safetensors，每个 rank 只读自己需要的字节，在 CPU 上完成切分、转置、RoPE 重排、融合。
@@ -293,7 +344,7 @@ oi.KVManager(
 - **双 micro-batch 重叠**（M4）：阶段切分由执行器决定，默认实现以声明了通信组的算子为边界切分，模型代码无需改动。
 
 ### 7.7 采样
-- `Sampler` 是组件槽位，内部调用采样算子（由模型的算子包提供 argmax、top-k / top-p 等），每个请求的采样参数以张量形式传入；支持返回 logprobs。
+- `Sampler` 是组件槽位，内部调用采样算子（由模型自己的算子提供 argmax、top-k / top-p 等），每个请求的采样参数以张量形式传入；支持返回 logprobs。
 - **结构化输出**：`Sampler` 之前的 `LogitsProcessor` 链中的一种处理器，由语法引擎在 CPU 上计算掩码，与 GPU 前向重叠。
 - **推测解码**：跨调度、KV、执行三部分，以后作为这几个组件的组合实现；M0 / M1 不做，块存储预留回滚能力。
 
@@ -315,13 +366,17 @@ oi.KVManager(
 ### 7.10 错误处理与故障恢复
 - **组件非法决策或 panic**：debug 与 release 构建下都**直接崩溃**，由外部进程管理器重启。内核一旦发现不变量被破坏就立即停止，不带着可疑状态继续运行。因此**启动速度很重要**（权重预处理缓存、CUDA Graph 录制耗时等是后续优化点）。
 - **请求超时与取消**（M0）：客户端断开、超时、主动取消时，从调度器移除请求；仍在 GPU 上执行或传输中的块延迟到该步结束 / 传输完成后再释放。
-- **rank 故障**：通过心跳与 NCCL 操作超时检测，检测到即让整个实例退出、由外部重启，不做局部恢复。实例前面的路由层可以把失败请求重新发给其他实例。
+- **rank 故障**：通过心跳与 NCCL 操作超时检测，检测到即由主控停掉所有 rank 进程、整个实例以错误码退出，由外部重启，不做局部恢复。实例前面的路由层可以把失败请求重新发给其他实例。
 
 ### 7.11 构建与分发
-- **只发布源码，安装时编译**：框架需要 Rust 工具链，算子包需要 nvcc。
-- 安装时检测本机 GPU，**只为本机架构编译**，缩短编译时间并得到原生代码。
-- 线上部署时编译发生在构建容器镜像阶段，不影响服务启动速度。
-- NIXL 等依赖较重的组件放在可选 cargo feature 后面。
+- **框架发二进制 wheel**：`pip install openinfer` 不需要 Rust 工具链。按 CUDA 主版本发 wheel（先做 cu13）；CUDA 运行时来自 NVIDIA 的 pip 包，框架和各算子共用进程里同一份 `libcudart`，用户只需要装驱动。另发一个不带 CUDA 的 wheel，可以建图、校验，但不能执行（用于 Mac 等开发机）。
+- **算子由框架编译**：`register_op` 的 `source` 指向算子源文件，框架调用 nvcc 把它单独编译成一个 `.so`。ABI 头文件编进框架、编译时写到缓存目录并加上 include 路径；架构由 `nvidia-smi` 查本机 GPU 得到（9.0 起用 `sm_XXa`，可以用架构专属指令），各卡架构不一致就报错。
+  - 缓存：`~/.cache/openinfer/ops/<文件名>-<哈希>.so`。哈希覆盖 nvcc 版本、编译参数，以及 `nvcc -M` 列出的所有依赖文件的内容，所以改了公共头文件，用到它的算子会重新编译，其余的不会。
+  - 多个算子并行编译；编到临时文件再改名，多个进程同时编译也不会读到半个文件。
+  - 因此运行时需要 nvcc。可以用 `OPENINFER_NVCC`、`OPENINFER_CUDA_ARCH`、`OPENINFER_CACHE_DIR` 覆盖默认值。
+- **相对路径以调用 `register_op` 的文件所在目录为准**，不依赖当前工作目录。
+- 线上部署时，在构建容器镜像阶段跑一次 abc.py 的编译步骤，把缓存打进镜像，不影响服务启动速度。
+- 扩展了 Rust 组件的人从源码构建自己的发行版（第 4 节）。NIXL 等依赖较重的组件放在可选 cargo feature 后面。
 
 ---
 
@@ -330,7 +385,7 @@ oi.KVManager(
 ```python
 import openinfer as oi
 
-gemm = oi.register_op("gemm_bf16_sm90", package="kernels/libllama_kernels.so", ...)  # 模型自己的算子
+gemm = oi.register_op("gemm_bf16_sm90", source="kernel/gemm.cu", ...)  # 模型自己的算子，框架编译
 par = oi.ParallelConfig(tp=4)
 
 class LlamaBlock(oi.Module):
@@ -360,7 +415,7 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 
 | 阶段 | 内容 | 验证的是什么 |
 |---|---|---|
-| **M0 骨架** | 7 项原语 + 组合机制；统一时间线追踪；算子 C ABI + 加载器 + 注册表；Qwen3.5 算子包（含采样算子）；PyO3 建图；权重运行时切分；显存规划（N 可配，跑 N=1）；decode CUDA Graph 分桶；分页 KV；分开发射的调度器；`Sampler`；请求超时与取消；Rust HTTP 服务；单卡跑通 Qwen3.5-4B（含多模态） | 整条链路；结果与 HuggingFace transformers 对齐 |
+| **M0 骨架** | 7 项原语 + 组合机制；统一时间线追踪；算子 C ABI + 加载器 + 注册表；Qwen3.5 算子（含采样算子）；PyO3 建图；权重运行时切分；显存规划（N 可配，跑 N=1）；decode CUDA Graph 分桶；分页 KV；分开发射的调度器；`Sampler`；请求超时与取消；Rust HTTP 服务；单卡跑通 Qwen3.5-4B（含多模态） | 整条链路；结果与 HuggingFace transformers 对齐 |
 | **M1 单机多卡** | `ParallelConfig` + 显式并行模块；NCCL 通信算子（验证 `oi_context_t`）；权重分片加载与预处理缓存；前缀索引 none / radix；合并式调度器（提取 `Scheduler` trait）；rank 故障检测 | 资源上下文与并行抽象；第一批提取出的组件 trait |
 | M2 PD 分离 | 传输 cuda_copy / nccl / NIXL；P、D 同 TP 的交接 | 传输原语与传输抽象 |
 | M3 分层缓存与共享 | 主机内存层级、NIXL 存储层级、全局命名、跨实例前缀共享 | 存储层级抽象 |
@@ -388,7 +443,7 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | `launch_argmax_last_token` | `Sampler` 的 greedy 实现 |
 | `LLM::load_safetensor` / `bind_parameter_slice` | 权重加载（M1 增加按 rank 分片与预处理缓存） |
 | `model/modules/*` | Python 显式并行模块 |
-| `kernel/*` | 模型自带的算子包（显式实例化 + C ABI 导出） |
+| `kernel/*` | 模型自带的算子（一个文件一个算子，C ABI 导出） |
 | `tokenizer/*` | Rust 服务层 tokenizer |
 
 ---
@@ -419,10 +474,15 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 二进制 ABI 只有算子一套 | 算子数量多、编译慢，需要独立分发；传输和存储交给 NIXL |
 | 传输 / 存储的二进制扩展走 NIXL | NIXL 已有 UCX、GDS、Mooncake 等后端和插件机制，主流推理框架都在用 |
 | 算子 ABI 带 `oi_context_t` 与可选 `init` / `destroy` | 通信器、IPC 缓冲区、cuBLAS handle 等资源需要由框架创建 |
-| 框架不带算子；算子由模型作者在 Python 侧声明，算子包只提供「名字 → 函数」 | 声明与模型放在一起，唯一依据清楚；只加载模型用到的算子 |
+| 框架不带算子；算子由模型作者在 Python 侧声明，一个源文件一个算子，由框架编译 | 声明与模型放在一起，唯一依据清楚；用户不写构建文件和注册代码；只编译、加载模型用到的算子，改一个算子只重编这一个 |
 | 显式并行模块 + `ParallelConfig` | 算子按形状特化，切分后的形状必须显式可见；不引入切分推导器 |
 | PyO3 进程内建图，Rust 负责服务 | 开发调试顺手，请求路径上没有 GIL |
-| 一个 rank 一个进程、一张卡；进程内只有设备线程调用 CUDA | 各 rank 建图互不抢 GIL；rank 故障时整进程退出；CUDA 当前设备不用来回切换 |
+| 产品形态：一个文件夹（算子源码 + abc.py），`pip install openinfer` 后直接运行 | 写模型的人不需要碰框架仓库，也不需要 Rust 工具链 |
+| abc.py 只选择和配置组件，不写策略 | Python 不进入请求路径；新策略作为 Rust 组件扩展 |
+| 算子由框架编译并缓存 | 用户只写 `.cu`，不写构建文件；只为本机架构编译 |
+| abc.py 进程作为主控拉起各 rank 进程，rank 进程不执行用户 Python | 用户脚本无需 `__main__` 保护；各 rank 的图在主控统一校验；退出时由主控统一收尾 |
+| 图以 JSON 跨过 Python / Rust 边界；形状符号 T/B/P 由框架定义 | 格式可存档、可手查；Rust 侧完整校验不依赖 Python；符号由执行器绑定，模型无需声明 |
+| 一个 rank 一个进程、一张卡；进程内只有设备线程调用 CUDA | rank 进程之间互不影响，rank 故障时整个实例退出；CUDA 当前设备不用来回切换 |
 | `KvLayout` 与 `PrefixIndex` 分开 | 分页和 radix tree 回答的是不同问题，可以组合 |
 | 采样是组件，结构化输出是 logits 处理器链 | 每个请求参数不同、语法掩码每步变化，不适合固化在模型图或内核中 |
 | M0 分开发射 P/D，M1 加合并式调度器 | M0 便于与原型对照；合并式作为第二种实现，触发 trait 提取 |

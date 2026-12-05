@@ -1,0 +1,286 @@
+//! The example Qwen3.5 ops (examples/qwen3_5/kernel/*.cu) on a real GPU: compiled with nvcc by
+//! the framework, loaded, launched, and compared with CPU references in f32, f16 and bf16.
+#![cfg(feature = "cuda")]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use half::{bf16, f16};
+use openinfer_api::dtype::DType;
+use openinfer_api::memory::{DeviceRegion, MemTag};
+use openinfer_api::ops::{AttrScalar, AttrSchema, AttrType, AttrValue, OpDecl, TensorDesc};
+use openinfer_core::device::{backend, DeviceArena, HostArena, Stream};
+use openinfer_core::ops::{Compiler, OpDef, OpRegistry};
+
+const KERNELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/qwen3_5/kernel");
+
+/// A float element type under test.
+trait Float: Copy {
+    const DTYPE: DType;
+    const TOL: f32;
+    fn from_f32(x: f32) -> Self;
+    fn to_f32(self) -> f32;
+}
+
+impl Float for f32 {
+    const DTYPE: DType = DType::F32;
+    const TOL: f32 = 1e-5;
+    fn from_f32(x: f32) -> Self { x }
+    fn to_f32(self) -> f32 { self }
+}
+
+impl Float for f16 {
+    const DTYPE: DType = DType::F16;
+    const TOL: f32 = 2e-3;
+    fn from_f32(x: f32) -> Self { f16::from_f32(x) }
+    fn to_f32(self) -> f32 { f16::to_f32(self) }
+}
+
+impl Float for bf16 {
+    const DTYPE: DType = DType::BF16;
+    const TOL: f32 = 1.6e-2;
+    fn from_f32(x: f32) -> Self { bf16::from_f32(x) }
+    fn to_f32(self) -> f32 { bf16::to_f32(self) }
+}
+
+struct Gpu {
+    compiler: Compiler,
+    reg: OpRegistry,
+    dev: Arc<DeviceArena>,
+    host: Arc<HostArena>,
+    stream: Stream,
+}
+
+impl Gpu {
+    fn new() -> Self {
+        let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("op-cache");
+        Self {
+            compiler: Compiler::detect().unwrap().with_cache_dir(cache),
+            reg: OpRegistry::new(),
+            dev: DeviceArena::with_capacity(0, 256 << 20).unwrap(),
+            host: HostArena::reserve(256 << 20).unwrap(),
+            stream: Stream::new(0).unwrap(),
+        }
+    }
+
+    fn op(&mut self, file: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSchema) -> Arc<OpDef> {
+        let decl = OpDecl {
+            name: name.into(),
+            source: PathBuf::from(format!("{KERNELS}/{file}")),
+            inputs: inputs.into(),
+            outputs: outputs.into(),
+            attrs,
+        };
+        self.reg.register(decl, &self.compiler).unwrap()
+    }
+
+    fn upload_bytes(&self, bytes: &[u8], shape: &[i64], dtype: DType) -> (DeviceRegion, TensorDesc) {
+        let d = self.dev.carve(bytes.len().max(1) as u64, MemTag::Activations).unwrap();
+        let h = self.host.carve(bytes.len().max(1) as u64, MemTag::Staging).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), h.as_ptr(), bytes.len());
+            backend::memcpy(d.ptr(), h.as_ptr() as u64, bytes.len() as u64).unwrap();
+        }
+        let t = TensorDesc::on_device(&d, 0, shape, dtype).unwrap();
+        (d, t)
+    }
+
+    fn upload<T: Float>(&self, values: &[f32], shape: &[i64]) -> (DeviceRegion, TensorDesc) {
+        let v: Vec<T> = values.iter().map(|&x| T::from_f32(x)).collect();
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v.as_slice())) };
+        self.upload_bytes(bytes, shape, T::DTYPE)
+    }
+
+    fn empty(&self, shape: &[i64], dtype: DType) -> (DeviceRegion, TensorDesc) {
+        let n: i64 = shape.iter().product();
+        let d = self.dev.carve(dtype.storage_bytes(n as u64).unwrap().max(1), MemTag::Activations).unwrap();
+        let t = TensorDesc::on_device(&d, 0, shape, dtype).unwrap();
+        (d, t)
+    }
+
+    fn download<T: Copy>(&self, d: &DeviceRegion, n: usize) -> Vec<T> {
+        let bytes = (n * std::mem::size_of::<T>()) as u64;
+        let h = self.host.carve(bytes.max(1), MemTag::Staging).unwrap();
+        unsafe {
+            backend::memcpy(h.as_ptr() as u64, d.ptr(), bytes).unwrap();
+            std::slice::from_raw_parts(h.as_ptr().cast::<T>(), n).to_vec()
+        }
+    }
+
+    fn run<K: AsRef<str>>(
+        &self,
+        op: &Arc<OpDef>,
+        attrs: impl IntoIterator<Item = (K, AttrValue)>,
+        inputs: &[TensorDesc],
+        outputs: &[TensorDesc],
+    ) {
+        op.check(inputs, outputs).unwrap();
+        let inst = op.instantiate(0, attrs).unwrap();
+        let mut outputs = outputs.to_vec();
+        unsafe { inst.launch(inputs, &mut outputs, None, &self.stream).unwrap() };
+        self.stream.synchronize().unwrap();
+    }
+}
+
+/// Deterministic values in [-2, 2), rounded to T so the reference sees what the kernel sees.
+fn values<T: Float>(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = (s >> 40) as f32 / (1u64 << 24) as f32;
+            T::from_f32(u * 4.0 - 2.0).to_f32()
+        })
+        .collect()
+}
+
+fn assert_close<T: Float>(what: &str, got: &[T], want: &[f32]) {
+    assert_eq!(got.len(), want.len());
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let err = (g.to_f32() - w).abs() / (1.0 + w.abs());
+        assert!(err <= T::TOL, "{what} ({}): element {i}: got {} want {w}", T::DTYPE, g.to_f32());
+    }
+}
+
+fn no_attrs() -> Vec<(&'static str, AttrValue)> {
+    Vec::new()
+}
+
+fn check_all<T: Float>(gpu: &mut Gpu) {
+    let dt = T::DTYPE;
+    let name = |op: &str| format!("{op}_{dt}");
+
+    // rmsnorm with the zero-centered weight offset
+    {
+        let schema = AttrSchema::new([
+            ("eps", AttrType::Scalar(AttrScalar::F32)),
+            ("weight_offset_one", AttrType::Scalar(AttrScalar::I32)),
+        ])
+        .unwrap();
+        let op = gpu.op("rmsnorm.cu", &name("rmsnorm"), &[dt, dt], &[dt], schema);
+        let (rows, h) = (7usize, 2560usize);
+        let (x, w) = (values::<T>(rows * h, 1), values::<T>(h, 2));
+        let (_dx, tx) = gpu.upload::<T>(&x, &[rows as i64, h as i64]);
+        let (_dw, tw) = gpu.upload::<T>(&w, &[h as i64]);
+        let (dy, ty) = gpu.empty(&[rows as i64, h as i64], dt);
+        gpu.run(&op, [("eps", AttrValue::from(1e-6)), ("weight_offset_one", 1.into())], &[tx, tw], &[ty]);
+        let mut want = vec![0f32; rows * h];
+        for r in 0..rows {
+            let xr = &x[r * h..(r + 1) * h];
+            let ms = xr.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / h as f64;
+            let inv = 1.0 / (ms as f32 + 1e-6).sqrt();
+            for i in 0..h {
+                want[r * h + i] = xr[i] * inv * (w[i] + 1.0);
+            }
+        }
+        assert_close("rmsnorm", &gpu.download::<T>(&dy, rows * h), &want);
+    }
+
+    // add
+    {
+        let op = gpu.op("add.cu", &name("add"), &[dt, dt], &[dt], AttrSchema::empty());
+        let n = 100_003usize;
+        let (a, b) = (values::<T>(n, 3), values::<T>(n, 4));
+        let (_da, ta) = gpu.upload::<T>(&a, &[n as i64]);
+        let (_db, tb) = gpu.upload::<T>(&b, &[n as i64]);
+        let (dc, tc) = gpu.empty(&[n as i64], dt);
+        gpu.run(&op, no_attrs(), &[ta, tb], &[tc]);
+        let want: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        assert_close("add", &gpu.download::<T>(&dc, n), &want);
+    }
+
+    // silu_mul: [rows, 2i] -> [rows, i]
+    {
+        let op = gpu.op("silu_mul.cu", &name("silu_mul"), &[dt], &[dt], AttrSchema::empty());
+        let (rows, inter) = (5usize, 9216usize);
+        let gu = values::<T>(rows * 2 * inter, 5);
+        let (_dg, tg) = gpu.upload::<T>(&gu, &[rows as i64, 2 * inter as i64]);
+        let (dy, ty) = gpu.empty(&[rows as i64, inter as i64], dt);
+        gpu.run(&op, no_attrs(), &[tg], &[ty]);
+        let mut want = vec![0f32; rows * inter];
+        for r in 0..rows {
+            for c in 0..inter {
+                let (g, u) = (gu[r * 2 * inter + c], gu[r * 2 * inter + inter + c]);
+                want[r * inter + c] = g / (1.0 + (-g).exp()) * u;
+            }
+        }
+        assert_close("silu_mul", &gpu.download::<T>(&dy, rows * inter), &want);
+    }
+
+    // embedding
+    {
+        let op = gpu.op("embedding.cu", &name("embedding"), &[DType::I32, dt], &[dt], AttrSchema::empty());
+        let (vocab, h) = (1000usize, 2560usize);
+        let ids: [i32; 5] = [0, 999, 17, 17, 500];
+        let table = values::<T>(vocab * h, 6);
+        let id_bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_ne_bytes()).collect();
+        let (_di, ti) = gpu.upload_bytes(&id_bytes, &[ids.len() as i64], DType::I32);
+        let (_dt, tt) = gpu.upload::<T>(&table, &[vocab as i64, h as i64]);
+        let (dy, ty) = gpu.empty(&[ids.len() as i64, h as i64], dt);
+        gpu.run(&op, no_attrs(), &[ti, tt], &[ty]);
+        let want: Vec<f32> = ids.iter().flat_map(|&i| table[i as usize * h..(i as usize + 1) * h].to_vec()).collect();
+        assert_close("embedding", &gpu.download::<T>(&dy, ids.len() * h), &want);
+    }
+
+    // argmax: first, last and tied maxima
+    {
+        let op = gpu.op("argmax.cu", &name("argmax"), &[dt], &[DType::I32], AttrSchema::empty());
+        let (n, vocab) = (4usize, 248_320usize);
+        let mut logits = values::<T>(n * vocab, 7);
+        logits[vocab - 1] = 100.0; // row 0: last
+        logits[vocab] = 100.0; // row 1: first
+        logits[2 * vocab + 5] = 100.0; // row 2: tie, the smaller index wins
+        logits[2 * vocab + 6] = 100.0;
+        let (_dl, tl) = gpu.upload::<T>(&logits, &[n as i64, vocab as i64]);
+        let (di, ti) = gpu.empty(&[n as i64], DType::I32);
+        gpu.run(&op, no_attrs(), &[tl], &[ti]);
+        let got = gpu.download::<i32>(&di, n);
+        for r in 0..n {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let best = (0..vocab).fold(0, |b, i| if row[i] > row[b] { i } else { b });
+            assert_eq!(got[r] as usize, best, "argmax ({dt}) row {r}");
+        }
+    }
+}
+
+#[test]
+fn example_ops_match_references() {
+    let mut gpu = Gpu::new();
+    check_all::<f32>(&mut gpu);
+    check_all::<f16>(&mut gpu);
+    check_all::<bf16>(&mut gpu);
+}
+
+#[test]
+fn compiled_ops_are_cached() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("op-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let compiler = Compiler::detect().unwrap().with_cache_dir(dir.clone());
+    let src = PathBuf::from(format!("{KERNELS}/add.cu"));
+    let lib = compiler.compile(&src).unwrap();
+    let mtime = std::fs::metadata(&lib).unwrap().modified().unwrap();
+    assert_eq!(compiler.compile(&src).unwrap(), lib);
+    assert_eq!(std::fs::metadata(&lib).unwrap().modified().unwrap(), mtime);
+    // a different file gets its own library
+    assert_ne!(compiler.compile(&PathBuf::from(format!("{KERNELS}/argmax.cu"))).unwrap(), lib);
+
+    // paths with spaces work, and editing an included header rebuilds the op
+    let spaced = dir.join("my kernels");
+    std::fs::create_dir_all(&spaced).unwrap();
+    for f in ["add.cu", "common.cuh"] {
+        std::fs::copy(format!("{KERNELS}/{f}"), spaced.join(f)).unwrap();
+    }
+    let first = compiler.compile(&spaced.join("add.cu")).unwrap();
+    assert_eq!(compiler.compile(&spaced.join("add.cu")).unwrap(), first);
+    let header = spaced.join("common.cuh");
+    let text = std::fs::read_to_string(&header).unwrap();
+    std::fs::write(&header, format!("{text}\n// edited\n")).unwrap();
+    assert_ne!(compiler.compile(&spaced.join("add.cu")).unwrap(), first);
+
+    // a compile error carries nvcc's message
+    let bad = dir.join("bad.cu");
+    std::fs::write(&bad, "#include <openinfer/kernel_abi.h>\nOI_EXPORT int32_t oi_run(void) { return undefined_name; }\n").unwrap();
+    let err = compiler.compile(&bad).unwrap_err().to_string();
+    assert!(err.contains("failed to compile") && err.contains("undefined_name"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

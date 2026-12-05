@@ -28,6 +28,9 @@ pub mod comm {}
 /// Kernel invocation: op declarations, tensor descriptors, attrs.
 pub mod ops;
 
+/// Graphs traced from Python: tensors with symbolic shapes and a linear node sequence.
+pub mod graph;
+
 /// Unified timeline tracing.
 pub mod trace {}
 

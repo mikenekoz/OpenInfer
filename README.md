@@ -17,7 +17,7 @@ backends/cuda/        CUDA 后端（框架不带算子）
   include/openinfer/kernel_abi.h   算子 C ABI
   include/openinfer/runtime.h      运行时 shim C 接口（设备、显存、stream、event）
   runtime/            运行时 shim 实现，由 Rust 编译期链接
-models/qwen3_5/kernels/  Qwen3.5 模型自带的算子包，独立编译成 .so，运行时加载
+examples/qwen3_5/     Qwen3.5 示例，按用户文件夹的样子组织：kernel/*.cu（一个文件一个算子）+ qwen3_5.py
 scripts/remote.sh     同步到 GPU 机器并执行命令
 docs/                 设计文档
 ```
@@ -27,16 +27,16 @@ docs/                 设计文档
 ```bash
 # Rust（不开 cuda feature 时用主机内存模拟设备，Mac 上也能编译测试）
 cargo test --workspace --exclude openinfer-python
-cargo test -p openinfer-core --features cuda   # 需要 CUDA
+cargo test -p openinfer-core --features cuda   # 需要 CUDA：含示例算子经 nvcc 编译后的数值测试
 
-# Python 包（开发模式）
-pip install maturin
-maturin develop
+# Python 包：uv 管理环境，maturin develop 编译扩展，然后跑 pytest
+scripts/test-python.sh
+OPENINFER_FEATURES=cuda scripts/test-python.sh   # GPU 机器上
 
-# 算子包
-cmake -S models/qwen3_5/kernels -B models/qwen3_5/kernels/build && cmake --build models/qwen3_5/kernels/build
-models/qwen3_5/kernels/build/test_kernels models/qwen3_5/kernels/build/libqwen35_kernels.so
+# 示例：建图、校验，并由框架用 nvcc 编译算子（需要 GPU 机器）
+python examples/qwen3_5/qwen3_5.py
 
-# 在 GPU 机器上编译并测试算子包
-scripts/remote.sh kernels
+# 在 GPU 机器上跑全部测试
+scripts/remote.sh cargo test --workspace --features openinfer-core/cuda
+OPENINFER_FEATURES=cuda scripts/remote.sh scripts/test-python.sh
 ```

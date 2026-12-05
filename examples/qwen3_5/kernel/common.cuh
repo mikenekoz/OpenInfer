@@ -1,12 +1,11 @@
-// Shared helpers of the Qwen3.5 kernel package: dtype mapping, conversions, tensor checks,
-// registration helpers, block reductions.
+// Shared helpers of the Qwen3.5 ops: dtype mapping and dispatch, conversions, tensor checks,
+// block reductions. Each op is one .cu file next to this one; the framework compiles every
+// file on its own and adds the include path of openinfer/kernel_abi.h.
 #pragma once
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-
-#include <vector>
 
 #include "openinfer/kernel_abi.h"
 
@@ -20,11 +19,17 @@ template <> struct DTypeOf<__half>        { static constexpr int32_t value = OI_
 template <> struct DTypeOf<__nv_bfloat16> { static constexpr int32_t value = OI_DTYPE_BF16; };
 template <> struct DTypeOf<int32_t>       { static constexpr int32_t value = OI_DTYPE_I32; };
 
-// Expands X(C++ type, registered-name suffix) for every floating-point type
-#define OI_FOR_EACH_FLOAT(X) \
-    X(float, f32)            \
-    X(__half, f16)           \
-    X(__nv_bfloat16, bf16)
+// Calls f(T{}) with T the C++ type of a floating-point dtype code, so one op file serves
+// every float dtype: `return dispatch_float(x.dtype, [&](auto t) { return run<decltype(t)>(...); });`
+template <class F>
+int32_t dispatch_float(int32_t code, F&& f) {
+    switch (code) {
+        case OI_DTYPE_F32: return f(float{});
+        case OI_DTYPE_F16: return f(__half{});
+        case OI_DTYPE_BF16: return f(__nv_bfloat16{});
+        default: return OI_ERR_INVALID_ARG;
+    }
+}
 
 // All math is done in fp32
 __device__ __forceinline__ float to_f32(float x) { return x; }
@@ -68,24 +73,6 @@ inline bool dtypes_are(const oi_tensor_t* ts, int32_t n, int32_t code) {
 inline int32_t launch_status() {
     return cudaGetLastError() == cudaSuccess ? OI_OK : OI_ERR_CUDA;
 }
-
-// ---------- registration helpers ----------
-
-inline oi_op_entry_t make_entry(const char* name, oi_op_fn run) {
-    oi_op_entry_t e{};
-    e.struct_size = sizeof(oi_op_entry_t);
-    e.name = name;
-    e.run = run;
-    return e;
-}
-
-using Registry = std::vector<oi_op_entry_t>;
-
-// Registration functions provided by each kernel file, collected by package.cpp
-void register_rmsnorm(Registry& r);
-void register_elementwise(Registry& r);
-void register_embedding(Registry& r);
-void register_argmax(Registry& r);
 
 // ---------- block reductions ----------
 

@@ -1,0 +1,429 @@
+//! Graphs: what Python tracing hands to Rust.
+//!
+//! A graph is pure data: the op declarations it uses, a tensor table and a linear node
+//! sequence. Shapes are expressions over the framework's step symbols (`T`, `B`, `P`), bound
+//! to concrete values per step, for memory planning, or per CUDA Graph bucket.
+//!
+//! Tensors come in four kinds:
+//! - `input`: fed by the executor every step (token ids, positions, ...)
+//! - `weight`: model parameters, filled by the weight loader by name
+//! - `activation`: written by exactly one node (SSA), memory assigned by the planner
+//! - `view`: a strided window into a non-view tensor; no kernel, no memory of its own.
+//!   Views are read-only in this version: they can be node inputs, not node outputs.
+//!
+//! The JSON format (version 1) is produced by `openinfer.trace` and can be saved to a file
+//! to reproduce an experiment.
+
+mod expr;
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use crate::dtype::DType;
+use crate::ops::{AttrScalar, AttrSchema, AttrType, AttrValue, OpDecl};
+
+pub use expr::{BinOp, Bindings, Expr, ExprError, Sym};
+
+pub const GRAPH_VERSION: u32 = 1;
+
+pub type TensorId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GraphError {
+    #[error("invalid graph JSON: {0}")]
+    Json(String),
+    #[error("graph version {0} is not supported (expected {GRAPH_VERSION})")]
+    Version(u32),
+    #[error("op {index}: {message}")]
+    Op { index: usize, message: String },
+    #[error("tensor {id}: {message}")]
+    Tensor { id: TensorId, message: String },
+    #[error("node {index} ({op}): {message}")]
+    Node { index: usize, op: String, message: String },
+    #[error("graph output {name:?}: {message}")]
+    Output { name: String, message: String },
+}
+
+/// One tensor of the graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub kind: TensorKind,
+    pub shape: Vec<Expr>,
+    pub dtype: DType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorKind {
+    Input { name: String },
+    Weight { name: String },
+    /// Written by node `producer`.
+    Activation { producer: usize },
+    /// Elements `offset + sum(i_k * strides[k])` of tensor `of` (in elements).
+    View { of: TensorId, offset: Expr, strides: Vec<Expr> },
+}
+
+/// One kernel call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    /// Index into [`Graph::ops`].
+    pub op: usize,
+    pub inputs: Vec<TensorId>,
+    pub outputs: Vec<TensorId>,
+    pub attrs: Vec<(String, AttrValue)>,
+}
+
+/// A validated graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Graph {
+    ops: Vec<OpDecl>,
+    tensors: Vec<TensorInfo>,
+    nodes: Vec<Node>,
+    outputs: BTreeMap<String, TensorId>,
+}
+
+impl Graph {
+    /// Parse and validate a version-1 graph.
+    pub fn from_json(text: &str) -> Result<Graph, GraphError> {
+        let raw: RawGraph = serde_json::from_str(text).map_err(|e| GraphError::Json(e.to_string()))?;
+        build(raw)
+    }
+
+    pub fn ops(&self) -> &[OpDecl] {
+        &self.ops
+    }
+
+    pub fn tensors(&self) -> &[TensorInfo] {
+        &self.tensors
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub fn outputs(&self) -> &BTreeMap<String, TensorId> {
+        &self.outputs
+    }
+
+    /// Input tensors by name.
+    pub fn inputs(&self) -> impl Iterator<Item = (&str, TensorId)> {
+        self.named(|k| matches!(k, TensorKind::Input { .. }))
+    }
+
+    /// Weight tensors by name.
+    pub fn weights(&self) -> impl Iterator<Item = (&str, TensorId)> {
+        self.named(|k| matches!(k, TensorKind::Weight { .. }))
+    }
+
+    fn named(&self, pick: impl Fn(&TensorKind) -> bool) -> impl Iterator<Item = (&str, TensorId)> {
+        self.tensors.iter().enumerate().filter(move |(_, t)| pick(&t.kind)).map(|(id, t)| match &t.kind {
+            TensorKind::Input { name } | TensorKind::Weight { name } => (name.as_str(), id),
+            _ => unreachable!(),
+        })
+    }
+
+    /// Symbols any shape uses.
+    pub fn symbols(&self) -> Vec<Sym> {
+        let mut out: Vec<Sym> = self
+            .tensors
+            .iter()
+            .flat_map(|t| {
+                let view = match &t.kind {
+                    TensorKind::View { offset, strides, .. } => std::iter::once(offset).chain(strides).collect(),
+                    _ => Vec::new(),
+                };
+                t.shape.iter().chain(view).flat_map(Expr::symbols).collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Concrete shapes of every tensor under `b`. Also checks that dimensions are not negative
+    /// and that every view stays inside the tensor it looks into.
+    pub fn shapes(&self, b: &Bindings) -> Result<Vec<Vec<i64>>, GraphError> {
+        let mut shapes = Vec::with_capacity(self.tensors.len());
+        for (id, t) in self.tensors.iter().enumerate() {
+            let err = |message: String| GraphError::Tensor { id, message };
+            let eval = |e: &Expr| e.eval(b).map_err(|x| err(x.to_string()));
+            let shape: Vec<i64> = t.shape.iter().map(eval).collect::<Result<_, _>>()?;
+            if let Some(d) = shape.iter().find(|&&d| d < 0) {
+                return Err(err(format!("dimension {d} is negative in shape {shape:?}")));
+            }
+            numel(&shape).ok_or_else(|| err(format!("shape {shape:?} is too large")))?;
+            if let TensorKind::View { of, offset, strides } = &t.kind {
+                let base: &Vec<i64> = &shapes[*of]; // `of` < id, checked at build
+                let base_numel = numel(base).expect("checked above");
+                let offset = eval(offset)?;
+                let strides: Vec<i64> = strides.iter().map(eval).collect::<Result<_, _>>()?;
+                if offset < 0 || strides.iter().any(|&s| s < 0) {
+                    return Err(err(format!("negative offset {offset} or strides {strides:?}")));
+                }
+                if !shape.contains(&0) {
+                    let last = shape.iter().zip(&strides).try_fold(offset, |acc, (&d, &s)| {
+                        (d - 1).checked_mul(s).and_then(|x| acc.checked_add(x))
+                    });
+                    match last {
+                        Some(last) if last < base_numel => {}
+                        _ => {
+                            return Err(err(format!(
+                                "view (offset {offset}, shape {shape:?}, strides {strides:?}) reaches past \
+                                 tensor {of} of shape {base:?}"
+                            )))
+                        }
+                    }
+                }
+            }
+            shapes.push(shape);
+        }
+        Ok(shapes)
+    }
+}
+
+fn numel(shape: &[i64]) -> Option<i64> {
+    shape.iter().try_fold(1i64, |acc, &d| acc.checked_mul(d))
+}
+
+// ---------------------------------------------------------------------------
+// JSON format
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGraph {
+    version: u32,
+    ops: Vec<RawOp>,
+    tensors: Vec<RawTensor>,
+    nodes: Vec<RawNode>,
+    outputs: BTreeMap<String, TensorId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOp {
+    name: String,
+    source: PathBuf,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    attrs: Vec<(String, RawAttrType)>,
+}
+
+/// `"f32"` or `["i32", 3]`
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawAttrType {
+    Scalar(String),
+    Array(String, usize),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RawTensor {
+    Input { id: TensorId, name: String, shape: Vec<RawDim>, dtype: String },
+    Weight { id: TensorId, name: String, shape: Vec<RawDim>, dtype: String },
+    Activation { id: TensorId, shape: Vec<RawDim>, dtype: String },
+    View { id: TensorId, of: TensorId, offset: RawDim, shape: Vec<RawDim>, strides: Vec<RawDim>, dtype: String },
+}
+
+/// `2560` or `"T*2"`
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDim {
+    Int(i64),
+    Text(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNode {
+    op: usize,
+    inputs: Vec<TensorId>,
+    outputs: Vec<TensorId>,
+    #[serde(default)]
+    attrs: serde_json::Map<String, serde_json::Value>,
+}
+
+fn parse_dim(d: &RawDim) -> Result<Expr, ExprError> {
+    match d {
+        RawDim::Int(v) => Ok(Expr::Int(*v)),
+        RawDim::Text(s) => Expr::parse(s),
+    }
+}
+
+fn parse_scalar(s: &str) -> Option<AttrScalar> {
+    Some(match s {
+        "i32" => AttrScalar::I32,
+        "i64" => AttrScalar::I64,
+        "u32" => AttrScalar::U32,
+        "f32" => AttrScalar::F32,
+        "f64" => AttrScalar::F64,
+        "bool" => AttrScalar::Bool,
+        _ => return None,
+    })
+}
+
+fn attr_value(v: &serde_json::Value) -> Option<AttrValue> {
+    use serde_json::Value;
+    Some(match v {
+        Value::Bool(b) => AttrValue::Bool(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => AttrValue::Int(i),
+            None => AttrValue::Float(n.as_f64()?),
+        },
+        Value::Array(items) => AttrValue::List(items.iter().map(attr_value).collect::<Option<_>>()?),
+        _ => return None,
+    })
+}
+
+fn build(raw: RawGraph) -> Result<Graph, GraphError> {
+    if raw.version != GRAPH_VERSION {
+        return Err(GraphError::Version(raw.version));
+    }
+
+    // ops
+    let mut ops = Vec::with_capacity(raw.ops.len());
+    for (index, op) in raw.ops.into_iter().enumerate() {
+        let err = |message: String| GraphError::Op { index, message };
+        let dtypes = |names: &[String]| -> Result<Vec<DType>, GraphError> {
+            names.iter().map(|n| n.parse::<DType>().map_err(|e| err(e.to_string()))).collect()
+        };
+        let mut fields = Vec::with_capacity(op.attrs.len());
+        for (name, ty) in &op.attrs {
+            let ty = match ty {
+                RawAttrType::Scalar(s) => parse_scalar(s).map(AttrType::Scalar),
+                RawAttrType::Array(s, n) => parse_scalar(s).map(|s| AttrType::Array(s, *n)),
+            }
+            .ok_or_else(|| err(format!("attrs field {name:?} has an unknown type")))?;
+            fields.push((name.clone(), ty));
+        }
+        ops.push(OpDecl {
+            inputs: dtypes(&op.inputs)?,
+            outputs: dtypes(&op.outputs)?,
+            attrs: AttrSchema::new(fields).map_err(|e| err(e.to_string()))?,
+            name: op.name,
+            source: op.source,
+        });
+    }
+
+    // tensors (activation producers are filled in while walking the nodes)
+    const UNPRODUCED: usize = usize::MAX;
+    let mut tensors = Vec::with_capacity(raw.tensors.len());
+    let mut names = HashSet::new();
+    for (index, t) in raw.tensors.into_iter().enumerate() {
+        let (id, kind, shape, dtype) = match t {
+            RawTensor::Input { id, name, shape, dtype } => (id, Ok(TensorKind::Input { name }), shape, dtype),
+            RawTensor::Weight { id, name, shape, dtype } => (id, Ok(TensorKind::Weight { name }), shape, dtype),
+            RawTensor::Activation { id, shape, dtype } => {
+                (id, Ok(TensorKind::Activation { producer: UNPRODUCED }), shape, dtype)
+            }
+            RawTensor::View { id, of, offset, shape, strides, dtype } => {
+                let kind = (|| {
+                    let offset = parse_dim(&offset)?;
+                    let strides = strides.iter().map(parse_dim).collect::<Result<_, _>>()?;
+                    Ok::<_, ExprError>(TensorKind::View { of, offset, strides })
+                })();
+                (id, kind, shape, dtype)
+            }
+        };
+        let err = |message: String| GraphError::Tensor { id, message };
+        if id != index {
+            return Err(err(format!("tensor ids must be 0, 1, 2, ... in order; found {id} at position {index}")));
+        }
+        let kind = kind.map_err(|e| err(e.to_string()))?;
+        let shape: Vec<Expr> = shape.iter().map(parse_dim).collect::<Result<_, _>>().map_err(|e| err(e.to_string()))?;
+        let dtype: DType = dtype.parse().map_err(|e: crate::dtype::UnknownDType| err(e.to_string()))?;
+        match &kind {
+            TensorKind::Input { name } | TensorKind::Weight { name } => {
+                let what = if matches!(kind, TensorKind::Input { .. }) { "input" } else { "weight" };
+                if !names.insert((what, name.clone())) {
+                    return Err(err(format!("{what} name {name:?} is used twice")));
+                }
+            }
+            TensorKind::View { of, strides, .. } => {
+                if *of >= id {
+                    return Err(err(format!("view of tensor {of}, which is not defined before it")));
+                }
+                let base: &TensorInfo = &tensors[*of];
+                if matches!(base.kind, TensorKind::View { .. }) {
+                    return Err(err(format!("view of view {of}; views must point at the underlying tensor")));
+                }
+                if base.dtype != dtype {
+                    return Err(err(format!("view has dtype {dtype} but tensor {of} is {}", base.dtype)));
+                }
+                if strides.len() != shape.len() {
+                    return Err(err(format!("{} strides for {} dimensions", strides.len(), shape.len())));
+                }
+            }
+            TensorKind::Activation { .. } => {}
+        }
+        tensors.push(TensorInfo { kind, shape, dtype });
+    }
+
+    // nodes, in order: every input must be available, every output is produced exactly once
+    let root = |tensors: &[TensorInfo], id: TensorId| match tensors[id].kind {
+        TensorKind::View { of, .. } => of,
+        _ => id,
+    };
+    let available = |tensors: &[TensorInfo], id: TensorId| match tensors[root(tensors, id)].kind {
+        TensorKind::Activation { producer } => producer != UNPRODUCED,
+        _ => true,
+    };
+    let mut nodes = Vec::with_capacity(raw.nodes.len());
+    for (index, n) in raw.nodes.into_iter().enumerate() {
+        let decl = ops.get(n.op).ok_or_else(|| GraphError::Node {
+            index,
+            op: format!("#{}", n.op),
+            message: format!("op index {} out of range ({} ops)", n.op, ops.len()),
+        })?;
+        let err = |message: String| GraphError::Node { index, op: decl.name.clone(), message };
+        for (what, ids, declared) in [("input", &n.inputs, &decl.inputs), ("output", &n.outputs, &decl.outputs)] {
+            if ids.len() != declared.len() {
+                return Err(err(format!("{} {what}s, the op declares {}", ids.len(), declared.len())));
+            }
+            for (i, (&id, &want)) in ids.iter().zip(declared.iter()).enumerate() {
+                let t = tensors.get(id).ok_or_else(|| err(format!("{what} {i} is tensor {id}, which does not exist")))?;
+                if t.dtype != want {
+                    return Err(err(format!("{what} {i} is tensor {id} of dtype {}, the op declares {want}", t.dtype)));
+                }
+            }
+        }
+        for &id in &n.inputs {
+            if !available(&tensors, id) {
+                return Err(err(format!("input tensor {id} is used before any node writes it")));
+            }
+        }
+        for &id in &n.outputs {
+            match &mut tensors[id].kind {
+                TensorKind::Activation { producer } if *producer == UNPRODUCED => *producer = index,
+                TensorKind::Activation { producer } => {
+                    return Err(err(format!("output tensor {id} is already written by node {producer}")));
+                }
+                _ => return Err(err(format!("output tensor {id} is not an activation"))),
+            }
+        }
+        let attrs: Vec<(String, AttrValue)> = n
+            .attrs
+            .iter()
+            .map(|(k, v)| attr_value(v).map(|v| (k.clone(), v)).ok_or_else(|| err(format!("attrs value {k:?} is not a number, bool or list"))))
+            .collect::<Result<_, _>>()?;
+        decl.attrs.pack(attrs.iter().cloned()).map_err(|e| err(e.to_string()))?;
+        nodes.push(Node { op: n.op, inputs: n.inputs, outputs: n.outputs, attrs });
+    }
+
+    for (id, t) in tensors.iter().enumerate() {
+        if let TensorKind::Activation { producer: UNPRODUCED } = t.kind {
+            return Err(GraphError::Tensor { id, message: "activation is never written by any node".into() });
+        }
+    }
+    for (name, &id) in &raw.outputs {
+        if id >= tensors.len() {
+            return Err(GraphError::Output { name: name.clone(), message: format!("tensor {id} does not exist") });
+        }
+    }
+
+    Ok(Graph { ops, tensors, nodes, outputs: raw.outputs })
+}
+
+#[cfg(test)]
+mod tests;

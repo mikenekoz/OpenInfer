@@ -1,6 +1,6 @@
 //! Rust mirror of the kernel C ABI (`backends/cuda/include/openinfer/kernel_abi.h`).
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 
 use openinfer_api::ops::TensorDesc;
 
@@ -40,8 +40,6 @@ pub type DestroyFn = unsafe extern "C" fn(op_state: *mut c_void);
 
 pub type AbiVersionFn = unsafe extern "C" fn() -> u32;
 
-pub type PackageFn = unsafe extern "C" fn(abi_version: u32, count: *mut i32) -> *const OpEntry;
-
 /// `oi_context_t`
 #[repr(C)]
 pub struct Context {
@@ -57,15 +55,4 @@ pub struct InitArgs {
     pub device: i32,
     pub attrs: *const c_void,
     pub attrs_len: usize,
-}
-
-/// `oi_op_entry_t`
-#[repr(C)]
-pub struct OpEntry {
-    pub struct_size: u32,
-    pub name: *const c_char,
-    pub run: Option<OpFn>,
-    pub workspace: Option<WorkspaceFn>,
-    pub init: Option<InitFn>,
-    pub destroy: Option<DestroyFn>,
 }

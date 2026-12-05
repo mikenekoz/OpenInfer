@@ -1,10 +1,9 @@
 //! Kernel invocation primitive: what an op is (declared on the Python side) and how tensors
 //! and attrs are described to it.
 //!
-//! The framework ships no kernels. A model author writes a kernel package (a shared library
-//! exporting the kernel C ABI) and declares each kernel they use: its name in the package, the
-//! package path, input / output dtypes and the attrs layout. The kernel loader in
-//! openinfer-core resolves these declarations against the packages.
+//! The framework ships no kernels. A model author writes each op as one source file
+//! implementing the kernel C ABI and declares it: a name (a label), the source file, input /
+//! output dtypes and the attrs layout. openinfer-core compiles the file and loads it.
 
 mod attrs;
 mod tensor;
@@ -16,13 +15,13 @@ use crate::dtype::DType;
 pub use attrs::{AttrBytes, AttrError, AttrScalar, AttrSchema, AttrType, AttrValue};
 pub use tensor::{TensorDesc, TensorError, MAX_DIMS};
 
-/// The declaration of one kernel, written by the model author.
+/// The declaration of one op, written by the model author.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpDecl {
-    /// Name of the kernel inside its package.
+    /// A label for errors and traces. The framework does not check it against the code.
     pub name: String,
-    /// Path of the kernel package (shared library).
-    pub package: PathBuf,
+    /// The op's source file.
+    pub source: PathBuf,
     /// Dtype of each input, by position.
     pub inputs: Vec<DType>,
     /// Dtype of each output, by position.

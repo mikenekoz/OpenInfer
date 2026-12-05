@@ -3,4 +3,5 @@
 pub use openinfer_api as api;
 
 pub mod device;
+pub mod graph;
 pub mod ops;

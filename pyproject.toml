@@ -11,3 +11,13 @@ dynamic = ["version"]
 manifest-path = "crates/openinfer-python/Cargo.toml"
 python-source = "python"
 module-name = "openinfer._core"
+
+[dependency-groups]
+dev = ["maturin>=1.5,<2", "pytest>=8"]
+
+[tool.uv]
+# the extension is built with `maturin develop` (scripts/test-python.sh), not by uv
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]

@@ -1,15 +1,19 @@
-//! Kernel invocation primitive: resolve Python-side op declarations against kernel packages,
-//! create op instances and launch them.
+//! Kernel invocation primitive: compile and load the ops the Python side declares, create op
+//! instances and launch them.
 //!
 //! ```text
-//! OpDecl (from Python) ──► OpRegistry::register ──► OpDef (declaration + functions)
-//!                                                     │ instantiate(attrs)
-//!                                                     ▼
-//!                                                  OpInstance ──► launch(tensors, stream)
+//! OpDecl (from Python) ──► Compiler::compile(source) ──► one .so per op source file
+//!                                                          │ OpRegistry::register
+//!                                                          ▼
+//!                                         OpDef (declaration + functions)
+//!                                                          │ instantiate(attrs)
+//!                                                          ▼
+//!                                         OpInstance ──► launch(tensors, stream)
 //! ```
 
 mod abi;
-mod package;
+mod compile;
+mod library;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -21,20 +25,24 @@ use openinfer_api::memory::DeviceRegion;
 use openinfer_api::ops::{AttrBytes, AttrError, AttrValue, OpDecl, TensorDesc};
 
 use crate::device::{BackendError, Stream};
-use package::{Entry, KernelPackage};
+use library::OpLibrary;
+
+pub use compile::Compiler;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
-    #[error("failed to load kernel package {}: {message}", .package.display())]
-    Load { package: PathBuf, message: String },
-    #[error("kernel package {} uses kernel ABI v{found}, this framework supports v{expected}", .package.display())]
-    AbiVersion { package: PathBuf, found: u32, expected: u32 },
-    #[error("kernel package {} is malformed: {message}", .package.display())]
-    BadPackage { package: PathBuf, message: String },
-    #[error("op {name:?} not found in {} (available: {available})", .package.display())]
-    NotFound { name: String, package: PathBuf, available: String },
-    #[error("op {name:?} in {} is declared twice with different signatures", .package.display())]
-    ConflictingDecl { name: String, package: PathBuf },
+    #[error("{0}")]
+    Toolchain(String),
+    #[error("failed to compile {}:\n{message}", .file.display())]
+    Compile { file: PathBuf, message: String },
+    #[error("failed to load op library {}: {message}", .path.display())]
+    Load { path: PathBuf, message: String },
+    #[error("op library {} uses kernel ABI v{found}, this framework supports v{expected}", .path.display())]
+    AbiVersion { path: PathBuf, found: u32, expected: u32 },
+    #[error("op library {} is malformed: {message}", .path.display())]
+    BadLibrary { path: PathBuf, message: String },
+    #[error("op {name:?} from {} is declared twice with different signatures", .path.display())]
+    ConflictingDecl { name: String, path: PathBuf },
     #[error("op {name:?}: expected {expected} {what}, got {got}")]
     Arity { name: String, what: &'static str, expected: usize, got: usize },
     #[error("op {name:?}: {what} {index} is declared {expected}, got {got}")]
@@ -49,10 +57,10 @@ pub enum OpError {
     Backend(#[from] BackendError),
 }
 
-/// Holds every declared op and the packages they come from.
+/// Holds every declared op and the libraries they come from.
 #[derive(Debug, Default)]
 pub struct OpRegistry {
-    packages: HashMap<PathBuf, Arc<KernelPackage>>,
+    libraries: HashMap<PathBuf, Arc<OpLibrary>>,
     ops: HashMap<(PathBuf, String), Arc<OpDef>>,
 }
 
@@ -61,47 +69,37 @@ impl OpRegistry {
         Self::default()
     }
 
-    /// Resolve a declaration: load its package (once per path), find the op by name.
-    /// Declaring the same op again with the same signature returns the existing definition.
-    pub fn register(&mut self, decl: OpDecl) -> Result<Arc<OpDef>, OpError> {
-        let path = decl
-            .package
+    /// Compile the declaration's source (cached) and register the op.
+    pub fn register(&mut self, decl: OpDecl, compiler: &Compiler) -> Result<Arc<OpDef>, OpError> {
+        let library = compiler.compile(&decl.source)?;
+        self.register_library(decl, &library)
+    }
+
+    /// Register an op from an already compiled library. Each library is loaded once; the same
+    /// name and library declared again with the same signature returns the existing definition.
+    /// One library may be declared under several names (e.g. one per dtype it handles).
+    pub fn register_library(&mut self, decl: OpDecl, library: &Path) -> Result<Arc<OpDef>, OpError> {
+        let path = library
             .canonicalize()
-            .map_err(|e| OpError::Load { package: decl.package.clone(), message: e.to_string() })?;
+            .map_err(|e| OpError::Load { path: library.to_owned(), message: e.to_string() })?;
 
         let key = (path.clone(), decl.name.clone());
         if let Some(def) = self.ops.get(&key) {
             let same = def.decl.inputs == decl.inputs && def.decl.outputs == decl.outputs && def.decl.attrs == decl.attrs;
-            return if same {
-                Ok(def.clone())
-            } else {
-                Err(OpError::ConflictingDecl { name: decl.name, package: path })
-            };
+            return if same { Ok(def.clone()) } else { Err(OpError::ConflictingDecl { name: decl.name, path }) };
         }
 
-        let package = match self.packages.get(&path) {
-            Some(p) => p.clone(),
+        let lib = match self.libraries.get(&path) {
+            Some(l) => l.clone(),
             None => {
-                let p = Arc::new(KernelPackage::load(&path)?);
-                self.packages.insert(path.clone(), p.clone());
-                p
+                let l = Arc::new(OpLibrary::load(&path)?);
+                self.libraries.insert(path.clone(), l.clone());
+                l
             }
         };
-        let entry = *package.entries.get(&decl.name).ok_or_else(|| OpError::NotFound {
-            name: decl.name.clone(),
-            package: path.clone(),
-            available: package.names().join(", "),
-        })?;
-
-        let def = Arc::new(OpDef { decl, entry, _package: package });
+        let def = Arc::new(OpDef { decl, lib });
         self.ops.insert(key, def.clone());
         Ok(def)
-    }
-
-    /// A registered op, by package path and name.
-    pub fn get(&self, package: &Path, name: &str) -> Option<Arc<OpDef>> {
-        let path = package.canonicalize().ok()?;
-        self.ops.get(&(path, name.to_owned())).cloned()
     }
 
     /// Number of registered ops.
@@ -118,8 +116,7 @@ impl OpRegistry {
 #[derive(Debug)]
 pub struct OpDef {
     decl: OpDecl,
-    entry: Entry,
-    _package: Arc<KernelPackage>,
+    lib: Arc<OpLibrary>,
 }
 
 impl OpDef {
@@ -129,6 +126,11 @@ impl OpDef {
 
     pub fn name(&self) -> &str {
         &self.decl.name
+    }
+
+    /// The compiled library the op runs from.
+    pub fn library(&self) -> &Path {
+        &self.lib.path
     }
 
     /// Check tensors against the declaration: counts and dtypes. Done once, when an
@@ -163,7 +165,7 @@ impl OpDef {
 
         crate::device::debug_assert_current(device);
         let mut state: *mut c_void = std::ptr::null_mut();
-        if let Some(init) = self.entry.init {
+        if let Some(init) = self.lib.init {
             let args = abi::InitArgs {
                 struct_size: std::mem::size_of::<abi::InitArgs>() as u32,
                 device: device as i32,
@@ -205,7 +207,7 @@ impl OpInstance {
 
     /// Workspace the kernel needs for inputs of at most these shapes (0 if it declares none).
     pub fn workspace_bytes(&self, max_inputs: &[TensorDesc]) -> u64 {
-        match self.def.entry.workspace {
+        match self.def.lib.workspace {
             Some(f) => unsafe { f(max_inputs.as_ptr(), max_inputs.len() as i32, self.attrs.as_ptr(), self.attrs.len()) as u64 },
             None => 0,
         }
@@ -242,7 +244,7 @@ impl OpInstance {
             Some(r) => (r.ptr() as *mut c_void, r.len() as usize),
             None => (std::ptr::null_mut(), 0),
         };
-        let code = (self.def.entry.run)(
+        let code = (self.def.lib.run)(
             &ctx,
             inputs.as_ptr(),
             inputs.len() as i32,
@@ -264,7 +266,7 @@ impl OpInstance {
 
 impl Drop for OpInstance {
     fn drop(&mut self) {
-        if let (Some(destroy), false) = (self.def.entry.destroy, self.state.is_null()) {
+        if let (Some(destroy), false) = (self.def.lib.destroy, self.state.is_null()) {
             unsafe { destroy(self.state) };
         }
     }

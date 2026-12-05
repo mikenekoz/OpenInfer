@@ -1,0 +1,397 @@
+"""Model definition and tracing.
+
+A model is a tree of `Module`s holding `Parameter`s. `trace` runs its `forward` on symbolic
+tensors; every op call becomes a node, and the result is a `Graph` exported as JSON
+(format: `openinfer_api::graph`). Nothing runs on a device here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+from typing import Callable
+
+from . import dim as _dim
+from .types import Attrs, ScalarType, check_dtype
+
+GRAPH_VERSION = 1
+
+_state = threading.local()
+
+
+def _current() -> "_Builder | None":
+    return getattr(_state, "builder", None)
+
+
+# ---------------------------------------------------------------------------
+# ops
+
+
+class Op:
+    """A kernel op declared by the model author. Call it on tensors inside `trace`."""
+
+    def __init__(self, name, source, inputs, outputs, attrs, shape):
+        self.name = name
+        self.source = source
+        self.inputs = inputs
+        self.outputs = outputs
+        self.attrs = attrs
+        self.shape = shape
+
+    def decl_json(self) -> dict:
+        return {
+            "name": self.name,
+            "source": self.source,
+            "inputs": [t.name for t in self.inputs],
+            "outputs": [t.name for t in self.outputs],
+            "attrs": self.attrs.to_json(),
+        }
+
+    def __call__(self, *inputs, **attrs):
+        b = _current()
+        if b is None:
+            raise RuntimeError(f"op {self.name!r} called outside oi.trace")
+        if len(inputs) != len(self.inputs):
+            raise TypeError(f"op {self.name!r} takes {len(self.inputs)} inputs, got {len(inputs)}")
+        tensors = []
+        for i, (x, want) in enumerate(zip(inputs, self.inputs)):
+            t = b.tensor_of(x, f"op {self.name!r} input {i}")
+            if t.dtype is not want:
+                raise TypeError(f"op {self.name!r} input {i} is declared {want.name}, got {t.dtype.name}")
+            tensors.append(t)
+        values = self.attrs.check(self.name, attrs)
+
+        if self.shape is None:
+            shapes = [tensors[0].shape] * len(self.outputs) if tensors else None
+            if shapes is None:
+                raise TypeError(f"op {self.name!r} has no inputs, so register_op needs shape=")
+        else:
+            shapes = self.shape(*(t.shape for t in tensors), **values)
+            if not isinstance(shapes, (list, tuple)) or len(shapes) != len(self.outputs):
+                raise TypeError(
+                    f"op {self.name!r}: shape function must return a list of {len(self.outputs)} shapes, got {shapes!r}"
+                )
+        outs = [
+            b.new_tensor("activation", _dim.check_shape(s, f"op {self.name!r} output {i}"), dt)
+            for i, (s, dt) in enumerate(zip(shapes, self.outputs))
+        ]
+        b.add_node(self, tensors, outs, values)
+        return outs[0] if len(outs) == 1 else tuple(outs)
+
+    def __repr__(self) -> str:
+        return f"<op {self.name} from {self.source}>"
+
+
+def register_op(
+    name: str,
+    *,
+    source: str | os.PathLike,
+    inputs: list[ScalarType],
+    outputs: list[ScalarType],
+    attrs: Attrs | None = None,
+    shape: Callable | None = None,
+) -> Op:
+    """Declare an op. This declaration is the only source of truth for the op's signature.
+
+    - `name`: a label for errors and traces; the framework does not check it against the code.
+    - `source`: the op's source file (one op per file, implementing openinfer/kernel_abi.h).
+      The framework compiles it with nvcc. A relative path is taken relative to the directory
+      of the file that calls `register_op` (the cwd when there is no file, e.g. a REPL).
+    - `inputs`, `outputs`: dtype of each tensor.
+    - `attrs`: layout of the attrs struct the kernel receives.
+    - `shape(*input_shapes, **attrs)`: returns the list of output shapes. When omitted every
+      output has the shape of the first input.
+    """
+    if not isinstance(name, str) or not name:
+        raise TypeError("op name must be a non-empty string")
+    source = _resolve_source(os.fspath(source), sys._getframe(1))
+    if not os.path.isfile(source):
+        raise FileNotFoundError(f"op {name!r}: source file {source} does not exist")
+    ins = [check_dtype(t, f"op {name!r} inputs") for t in inputs]
+    outs = [check_dtype(t, f"op {name!r} outputs") for t in outputs]
+    if not outs:
+        raise ValueError(f"op {name!r} must have at least one output")
+    attrs = Attrs() if attrs is None else attrs
+    if not isinstance(attrs, Attrs):
+        raise TypeError(f"op {name!r}: attrs must be oi.Attrs(...), got {attrs!r}")
+    if shape is not None and not callable(shape):
+        raise TypeError(f"op {name!r}: shape must be callable")
+    return Op(name, source, ins, outs, attrs, shape)
+
+
+def _resolve_source(path: str, caller) -> str:
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        caller_file = caller.f_globals.get("__file__")
+        if caller_file:
+            path = os.path.join(os.path.dirname(os.path.abspath(caller_file)), path)
+    return os.path.abspath(path)
+
+
+# ---------------------------------------------------------------------------
+# tensors
+
+
+class Tensor:
+    """A symbolic tensor in a trace. Views share the memory of their root tensor."""
+
+    __slots__ = ("_builder", "id", "shape", "dtype", "_root", "_offset", "_strides")
+
+    def __init__(self, builder, id, shape, dtype, root=None, offset=0, strides=None):
+        self._builder = builder
+        self.id = id
+        self.shape = list(shape)
+        self.dtype = dtype
+        self._root = id if root is None else root
+        self._offset = offset
+        self._strides = _dim.contiguous_strides(shape) if strides is None else list(strides)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    def is_contiguous(self) -> bool:
+        """Row-major with no gaps. The stride of a size-1 dimension never matters, so it is not
+        compared (a slice of length 1 keeps its parent's stride there)."""
+        want = _dim.contiguous_strides(self.shape)
+        return all(
+            _dim.same(a, b) for d, a, b in zip(self.shape, self._strides, want) if not (isinstance(d, int) and d == 1)
+        )
+
+    def view(self, *shape) -> "Tensor":
+        """The same elements with another shape. Needs a contiguous tensor."""
+        if len(shape) == 1 and isinstance(shape[0], (list, tuple)):
+            shape = shape[0]
+        shape = _dim.check_shape(shape, "view")
+        if not self.is_contiguous():
+            raise ValueError("view needs a contiguous tensor; this one is a strided slice")
+        if not _dim.same(_dim.numel(shape), _dim.numel(self.shape)):
+            raise ValueError(f"cannot view shape {_fmt(self.shape)} as {_fmt(shape)}: element counts differ")
+        return self._builder.new_view(self, shape, self._offset, _dim.contiguous_strides(shape))
+
+    def slice(self, dim: int, start, length) -> "Tensor":
+        """Elements `start .. start+length` along `dim`. Bounds are checked when shapes are bound."""
+        if not -self.ndim <= dim < self.ndim:
+            raise IndexError(f"slice dim {dim} out of range for {self.ndim} dimensions")
+        dim %= self.ndim
+        start, length = _dim.check_shape([start, length], "slice")
+        shape = list(self.shape)
+        shape[dim] = length
+        return self._builder.new_view(self, shape, self._offset + start * self._strides[dim], self._strides)
+
+    def __repr__(self) -> str:
+        return f"Tensor(id={self.id}, shape={_fmt(self.shape)}, dtype={self.dtype.name})"
+
+
+def _fmt(shape) -> str:
+    return "[" + ", ".join(str(d) for d in shape) + "]"
+
+
+class Input:
+    """A graph input spec for `trace`."""
+
+    def __init__(self, shape, dtype: ScalarType):
+        self.shape = _dim.check_shape(shape, "Input")
+        self.dtype = check_dtype(dtype, "Input")
+
+
+class Parameter:
+    """A weight. Its name comes from its attribute path in the module tree unless given."""
+
+    def __init__(self, shape, dtype: ScalarType, name: str | None = None):
+        self.shape = _dim.check_shape(shape, "Parameter")
+        for d in self.shape:
+            if not isinstance(d, int):
+                raise ValueError("parameter shapes must be concrete ints")
+        self.dtype = check_dtype(dtype, "Parameter")
+        self.name = name
+
+    def __repr__(self) -> str:
+        return f"Parameter({self.name!r}, {_fmt(self.shape)}, {self.dtype.name})"
+
+
+# ---------------------------------------------------------------------------
+# modules
+
+
+class Module:
+    """Base class of model components. Assign `Parameter`s, `Module`s and `ModuleList`s as
+    attributes and implement `forward`."""
+
+    def forward(self, *args, **kwargs):
+        raise NotImplementedError(f"{type(self).__name__}.forward")
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+    def named_parameters(self, prefix: str = ""):
+        """(name, parameter) for every parameter in the tree, each once, in definition order."""
+        seen: set[int] = set()
+        yield from _walk(self, prefix, seen)
+
+
+class ModuleList(Module):
+    def __init__(self, modules=()):
+        self._items = list(modules)
+        for m in self._items:
+            if not isinstance(m, Module):
+                raise TypeError(f"ModuleList holds modules, got {m!r}")
+
+    def __getitem__(self, i):
+        return self._items[i]
+
+    def __len__(self):
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def append(self, m: Module):
+        if not isinstance(m, Module):
+            raise TypeError(f"ModuleList holds modules, got {m!r}")
+        self._items.append(m)
+
+
+def _walk(module: Module, prefix: str, seen: set[int]):
+    items = enumerate(module._items) if isinstance(module, ModuleList) else vars(module).items()
+    for key, v in items:
+        name = f"{prefix}{key}"
+        if isinstance(v, Parameter):
+            if id(v) not in seen:
+                seen.add(id(v))
+                yield (v.name or name), v
+        elif isinstance(v, Module):
+            yield from _walk(v, name + ".", seen)
+
+
+# ---------------------------------------------------------------------------
+# tracing
+
+
+class _Builder:
+    def __init__(self, param_names: dict[int, str]):
+        self.ops: list[Op] = []
+        self.op_index: dict[tuple, int] = {}
+        self.tensors: list[dict] = []
+        self.nodes: list[dict] = []
+        self.param_names = param_names
+        self.params: dict[int, Tensor] = {}
+
+    def new_tensor(self, kind, shape, dtype, **extra) -> Tensor:
+        t = Tensor(self, len(self.tensors), shape, dtype)
+        self.tensors.append({"kind": kind, "id": t.id, **extra, "shape": [_dim.to_json(d) for d in shape], "dtype": dtype.name})
+        return t
+
+    def new_view(self, base: Tensor, shape, offset, strides) -> Tensor:
+        t = Tensor(self, len(self.tensors), shape, base.dtype, root=base._root, offset=offset, strides=strides)
+        self.tensors.append({
+            "kind": "view", "id": t.id, "of": t._root, "offset": _dim.to_json(offset),
+            "shape": [_dim.to_json(d) for d in shape], "strides": [_dim.to_json(s) for s in strides],
+            "dtype": base.dtype.name,
+        })
+        return t
+
+    def tensor_of(self, x, what: str) -> Tensor:
+        if isinstance(x, Parameter):
+            t = self.params.get(id(x))
+            if t is None:
+                name = self.param_names.get(id(x)) or x.name
+                if name is None:
+                    raise ValueError(f"{what}: parameter {x!r} is not part of the traced module and has no name")
+                t = self.new_tensor("weight", x.shape, x.dtype, name=name)
+                self.params[id(x)] = t
+            return t
+        if isinstance(x, Tensor):
+            if x._builder is not self:
+                raise ValueError(f"{what}: tensor {x!r} belongs to another trace")
+            return x
+        raise TypeError(f"{what}: expected a tensor or parameter, got {x!r}")
+
+    def add_node(self, op: Op, inputs, outputs, attrs):
+        key = (op.source, op.name)
+        idx = self.op_index.get(key)
+        if idx is None:
+            idx = self.op_index[key] = len(self.ops)
+            self.ops.append(op)
+        elif self.ops[idx] is not op and self.ops[idx].decl_json() != op.decl_json():
+            raise ValueError(f"op {op.name!r} from {op.source} is registered twice with different signatures")
+        node = {"op": idx, "inputs": [t.id for t in inputs], "outputs": [t.id for t in outputs]}
+        if attrs:
+            node["attrs"] = attrs
+        self.nodes.append(node)
+
+
+def trace(module: Module, inputs: dict[str, Input]) -> "Graph":
+    """Run `module(**inputs)` on symbolic tensors and record the graph.
+
+    `forward` returns a tensor (exported as "output") or a dict of named tensors.
+    """
+    if _current() is not None:
+        raise RuntimeError("oi.trace cannot be nested")
+    names = {id(p): n for n, p in module.named_parameters()}
+    b = _Builder(names)
+    _state.builder = b
+    try:
+        args = {}
+        for name, spec in inputs.items():
+            if not isinstance(spec, Input):
+                raise TypeError(f"input {name!r}: expected oi.Input(shape, dtype), got {spec!r}")
+            args[name] = b.new_tensor("input", spec.shape, spec.dtype, name=name)
+        result = module(**args)
+    finally:
+        _state.builder = None
+    if isinstance(result, (Tensor, Parameter)):
+        result = {"output": result}
+    if not isinstance(result, dict) or not result:
+        raise TypeError(f"forward must return a tensor or a non-empty dict of tensors, got {result!r}")
+    outputs = {name: b.tensor_of(t, f"output {name!r}").id for name, t in result.items()}
+    return Graph({
+        "version": GRAPH_VERSION,
+        "ops": [op.decl_json() for op in b.ops],
+        "tensors": b.tensors,
+        "nodes": b.nodes,
+        "outputs": outputs,
+    })
+
+
+class Graph:
+    """A traced graph. `validate`, `shapes` and `resolve_ops` are checked by the Rust side."""
+
+    def __init__(self, data: dict):
+        self.data = data
+
+    def to_json(self, indent: int | None = None) -> str:
+        return json.dumps(self.data, indent=indent)
+
+    def save(self, path: str | os.PathLike) -> None:
+        with open(path, "w") as f:
+            f.write(self.to_json(indent=1))
+
+    @classmethod
+    def load(cls, path: str | os.PathLike) -> "Graph":
+        with open(path) as f:
+            return cls(json.load(f))
+
+    def validate(self) -> None:
+        """Raise ValueError if the Rust side rejects the graph."""
+        from . import _core
+
+        _core.validate_graph(self.to_json())
+
+    def shapes(self, T: int | None = None, B: int | None = None, P: int | None = None) -> list[list[int]]:
+        """Concrete shape of every tensor (by id) with the step symbols bound."""
+        from . import _core
+
+        return _core.graph_shapes(self.to_json(), T, B, P)
+
+    def resolve_ops(self) -> list[tuple[str, str]]:
+        """Compile (cached) and load every op. Returns (name, compiled library path) per op."""
+        from . import _core
+
+        return _core.resolve_graph_ops(self.to_json())
+
+    def __repr__(self) -> str:
+        d = self.data
+        return f"<Graph: {len(d['ops'])} ops, {len(d['tensors'])} tensors, {len(d['nodes'])} nodes>"

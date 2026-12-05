@@ -1,4 +1,4 @@
-// rmsnorm_{f32,f16,bf16}
+// rmsnorm (f32, f16, bf16)
 //   inputs: x [..., h], w [h]        outputs: y [..., h] (same shape as x)
 //   attrs: RmsNormAttrs
 #include "common.cuh"
@@ -58,11 +58,11 @@ int32_t run_rmsnorm(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi
 }
 
 }  // namespace
-
-void register_rmsnorm(Registry& r) {
-#define OI_REG(T, S) r.push_back(make_entry("rmsnorm_" #S, run_rmsnorm<T>));
-    OI_FOR_EACH_FLOAT(OI_REG)
-#undef OI_REG
-}
-
 }  // namespace oi
+
+OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
+                         int32_t n_out, const void* attrs, size_t attrs_len, void* ws, size_t ws_bytes,
+                         void* stream) {
+    if (n_in < 1) return OI_ERR_INVALID_ARG;
+    return oi::dispatch_float(in[0].dtype, [&](auto t) { return oi::run_rmsnorm<decltype(t)>(ctx, in, n_in, out, n_out, attrs, attrs_len, ws, ws_bytes, stream); });
+}
