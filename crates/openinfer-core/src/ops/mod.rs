@@ -219,7 +219,9 @@ impl OpInstance {
     /// # Safety
     /// The tensors must describe live memory of the right size, accessible from the device the
     /// stream belongs to, with the dtypes the op declares ([`OpDef::check`]); outputs must not
-    /// alias memory other work on the GPU is using.
+    /// alias memory other work on the GPU is using. The memory and this instance must outlive
+    /// the queued kernel: dropping the instance runs `oi_destroy` at once, so synchronize the
+    /// stream first.
     pub unsafe fn launch(
         &self,
         inputs: &[TensorDesc],

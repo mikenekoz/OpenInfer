@@ -201,7 +201,10 @@ impl HostArena {
 
 impl Drop for HostArena {
     fn drop(&mut self) {
-        if let Err(e) = unsafe { backend::host_free(self.base) } {
+        // The last region handle is gone (at shutdown). Copies to or from this memory may
+        // still be queued: wait for the device first, as the device arena does.
+        let r = backend::device_synchronize().and_then(|_| unsafe { backend::host_free(self.base) });
+        if let Err(e) = r {
             eprintln!("openinfer: failed to free the pinned host arena: {e}");
         }
     }

@@ -51,7 +51,9 @@ inline int64_t numel(const oi_tensor_t& t) {
     return n;
 }
 
+// An empty tensor has no elements to be out of place, so it always is.
 inline bool is_contiguous(const oi_tensor_t& t) {
+    if (numel(t) == 0) return true;
     int64_t expect = 1;
     for (int32_t i = t.ndim - 1; i >= 0; --i) {
         if (t.shape[i] != 1 && t.stride[i] != expect) return false;

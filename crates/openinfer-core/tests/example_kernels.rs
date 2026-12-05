@@ -290,3 +290,166 @@ fn compiled_ops_are_cached() {
     assert!(err.contains("failed to compile") && err.contains("undefined_name"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A small model from the example ops, run by the executor: embed, two norm + residual
+/// blocks (the adds write over the residual stream), a final norm and argmax over the last
+/// token's row (a view), and silu_mul over the hidden state. f32, against a CPU reference.
+#[test]
+fn executor_runs_a_model() {
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    const H: usize = 256;
+    const V: usize = 1000;
+    let src = |f: &str| format!("{KERNELS}/{f}");
+    let norm_attrs = serde_json::json!([["eps", "f32"], ["weight_offset_one", "i32"]]);
+    let norm = serde_json::json!({"eps": 1e-6, "weight_offset_one": 1});
+    let g = serde_json::json!({
+        "version": 1,
+        "ops": [
+            {"name": "embedding_f32", "source": src("embedding.cu"), "inputs": ["i32", "f32"], "outputs": ["f32"], "attrs": []},
+            {"name": "rmsnorm_f32", "source": src("rmsnorm.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": norm_attrs},
+            {"name": "add_f32", "source": src("add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": [], "inplace": [[0, 0]]},
+            {"name": "silu_mul_f32", "source": src("silu_mul.cu"), "inputs": ["f32"], "outputs": ["f32"], "attrs": []},
+            {"name": "argmax_f32", "source": src("argmax.cu"), "inputs": ["f32"], "outputs": ["i32"], "attrs": []},
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "ids", "shape": ["T"], "dtype": "i32"},
+            {"kind": "weight", "id": 1, "name": "embed", "shape": [V, H], "dtype": "f32"},
+            {"kind": "weight", "id": 2, "name": "norm1", "shape": [H], "dtype": "f32"},
+            {"kind": "weight", "id": 3, "name": "norm2", "shape": [H], "dtype": "f32"},
+            {"kind": "weight", "id": 4, "name": "final", "shape": [H], "dtype": "f32"},
+            {"kind": "activation", "id": 5, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 6, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 7, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 8, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 9, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "view", "id": 10, "of": 9, "offset": format!("(T-1)*{H}"), "shape": [1, H], "strides": [H, 1], "dtype": "f32"},
+            {"kind": "activation", "id": 11, "shape": [1, H], "dtype": "f32"},
+            {"kind": "activation", "id": 12, "shape": [1], "dtype": "i32"},
+            {"kind": "activation", "id": 13, "shape": ["T", H / 2], "dtype": "f32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [0, 1], "outputs": [5]},
+            {"op": 1, "inputs": [5, 2], "outputs": [6], "attrs": norm},
+            {"op": 2, "inputs": [5, 6], "outputs": [7]},
+            {"op": 1, "inputs": [7, 3], "outputs": [8], "attrs": norm},
+            {"op": 2, "inputs": [7, 8], "outputs": [9]},
+            {"op": 1, "inputs": [10, 4], "outputs": [11], "attrs": norm},
+            {"op": 4, "inputs": [11], "outputs": [12]},
+            {"op": 3, "inputs": [9], "outputs": [13]},
+        ],
+        "outputs": {"next": 12, "mlp": 13, "hidden": 9},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let cfg = ExecConfig { max: Bindings { t: Some(64), ..Default::default() }, input_slots: 2 };
+    let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
+    // both adds write over the residual stream
+    assert_eq!(exec.plan().inplace.len(), 2);
+
+    let embed = values::<f32>(V * H, 11);
+    let norms: Vec<Vec<f32>> = (0..3).map(|i| values::<f32>(H, 12 + i)).collect();
+    let fill = |exec: &Executor, name: &str, v: &[f32]| {
+        let staging = gpu.host.carve(v.len() as u64 * 4, MemTag::Staging).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), staging.as_ptr().cast(), v.len());
+            backend::memcpy(exec.weight(name).unwrap().ptr(), staging.as_ptr() as u64, v.len() as u64 * 4).unwrap();
+        }
+    };
+    fill(&exec, "embed", &embed);
+    for (name, w) in ["norm1", "norm2", "final"].iter().zip(&norms) {
+        fill(&exec, name, w);
+    }
+
+    // CPU reference
+    let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
+        let inv = 1.0 / ((x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64) as f32 + 1e-6).sqrt();
+        x.iter().zip(w).map(|(v, w)| v * inv * (w + 1.0)).collect()
+    };
+    let reference = |ids: &[i32]| {
+        let mut h: Vec<f32> = ids.iter().flat_map(|&i| embed[i as usize * H..(i as usize + 1) * H].to_vec()).collect();
+        for w in &norms[..2] {
+            let normed: Vec<f32> = h.chunks(H).flat_map(|row| rms(row, w)).collect();
+            h.iter_mut().zip(normed).for_each(|(a, b)| *a += b);
+        }
+        let last = rms(&h[h.len() - H..], &norms[2]);
+        let mlp: Vec<f32> = h
+            .chunks(H)
+            .flat_map(|row| (0..H / 2).map(move |c| row[c] / (1.0 + (-row[c]).exp()) * row[H / 2 + c]))
+            .collect();
+        (h, last, mlp)
+    };
+
+    // two steps of different sizes in flight at once
+    let ids_a: Vec<i32> = vec![3, 999, 0, 42, 42];
+    let ids_b: Vec<i32> = vec![7, 500, 1];
+    let mut tickets = Vec::new();
+    for ids in [&ids_a, &ids_b] {
+        let mut step = exec.begin(Bindings { t: Some(ids.len() as i64), ..Default::default() }).unwrap();
+        step.set("ids", ids).unwrap();
+        tickets.push(step.submit().unwrap());
+    }
+    for (ticket, ids) in tickets.into_iter().zip([&ids_a, &ids_b]) {
+        let out = exec.finish(ticket).unwrap();
+        let (h, last, mlp) = reference(ids);
+        let close = |what: &str, got: &[f32], want: &[f32]| {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert!((g - w).abs() <= 1e-4 * (1.0 + w.abs()), "{what}[{i}]: {g} vs {w}");
+            }
+        };
+        close("hidden", out.get::<f32>("hidden").unwrap(), &h);
+        close("mlp", out.get::<f32>("mlp").unwrap(), &mlp);
+        // argmax: the picked entry is the maximum (up to float noise, which could break ties)
+        let next = out.get::<i32>("next").unwrap()[0] as usize;
+        let best = last.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(last[next] >= best - 1e-4, "argmax picked {next} ({}) but the maximum is {best}", last[next]);
+    }
+}
+
+/// Dropping an executor (holding the arenas' last handles) with steps still in flight on the
+/// GPU: it waits for its stream before freeing op state and staging memory.
+#[test]
+fn executor_drops_with_steps_in_flight() {
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    let n = 1 << 22; // 4M f32 per add: long enough to still run when the executor is dropped
+    let g = serde_json::json!({
+        "version": 1,
+        "ops": [{"name": "add_f32", "source": format!("{KERNELS}/add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []}],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": [n], "dtype": "f32"},
+            {"kind": "activation", "id": 1, "shape": [n], "dtype": "f32"},
+            {"kind": "activation", "id": 2, "shape": [n], "dtype": "f32"},
+            {"kind": "activation", "id": 3, "shape": [n], "dtype": "f32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [0, 0], "outputs": [1]},
+            {"op": 0, "inputs": [1, 1], "outputs": [2]},
+            {"op": 0, "inputs": [2, 2], "outputs": [3]},
+        ],
+        "outputs": {"y": 3},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("op-cache");
+    let compiler = Compiler::detect().unwrap().with_cache_dir(cache);
+    let ops = resolve_ops(&graph, &mut OpRegistry::new(), &compiler).unwrap();
+    let dev = DeviceArena::with_capacity(0, 128 << 20).unwrap();
+    let host = HostArena::reserve(64 << 20).unwrap();
+    let mut exec = Executor::new(graph, ops, &dev, &host, ExecConfig { max: Bindings::default(), input_slots: 2 }).unwrap();
+    drop((dev, host)); // the executor's regions now hold the last handles
+    let x = vec![1.0f32; n];
+    for _ in 0..2 {
+        let mut step = exec.begin(Bindings::default()).unwrap();
+        step.set("x", &x).unwrap();
+        let _never_finished = step.submit().unwrap();
+    }
+    drop(exec);
+    backend::device_synchronize().unwrap(); // no sticky error from a copy into freed memory
+}

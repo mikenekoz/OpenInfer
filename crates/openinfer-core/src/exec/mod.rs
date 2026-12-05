@@ -1,0 +1,532 @@
+//! The executor: runs one graph on the device, step after step.
+//!
+//! ```text
+//! new        instantiate every node's op, ask each for its workspace, plan the activations,
+//!            carve weights, K input slots and the activation region from the arena; every
+//!            tensor's address is fixed from here on
+//! begin      take the next input slot, bind this step's T / B / P, fill the inputs
+//! submit     copy inputs to the device, launch every node in order, copy the graph outputs
+//!            back, record the slot's event; returns without waiting
+//! finish     wait for that step, read its outputs
+//! ```
+//!
+//! Up to K steps can be in flight: while the GPU runs step k the CPU can already fill and
+//! submit step k + 1 into another slot. A slot is reused only after its step was finished.
+//! Everything runs on one stream, so stream order keeps copies and kernels apart.
+//!
+//! Lives on the device thread (`!Send`, like the streams and op instances it holds).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use openinfer_api::graph::{Bindings, Graph, GraphError, Sym, TensorId, TensorKind};
+use openinfer_api::memory::{DeviceRegion, HostRegion, MemTag, DEFAULT_ALIGN};
+use openinfer_api::ops::{TensorDesc, TensorError};
+
+use crate::device::{ArenaError, BackendError, DeviceArena, Event, HostArena, Stream};
+use crate::memory::{plan_activations, ActivationPlan, PlanError};
+use crate::ops::{OpDef, OpError, OpInstance};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    #[error(transparent)]
+    Graph(#[from] GraphError),
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    #[error(transparent)]
+    Op(#[from] OpError),
+    #[error(transparent)]
+    Arena(#[from] ArenaError),
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
+    #[error("{0}")]
+    Config(String),
+    #[error("symbol {sym} = {value:?} is outside the planned range 1..={max}")]
+    OutOfRange { sym: &'static str, value: Option<i64>, max: i64 },
+    #[error("input {name:?}: {message}")]
+    Input { name: String, message: String },
+    #[error("output {name:?}: {message}")]
+    Output { name: String, message: String },
+    #[error("no free input slot: finish an earlier step first ({slots} steps can be in flight)")]
+    SlotBusy { slots: usize },
+    #[error("this ticket's step is not in flight (already finished?)")]
+    StaleTicket,
+    #[error("the executor stopped after an earlier error: {0}")]
+    Stopped(String),
+}
+
+pub struct ExecConfig {
+    /// Largest step to plan for; every symbol the graph uses must be given.
+    pub max: Bindings,
+    /// Input slots, K: how many steps can be in flight. At least 1.
+    pub input_slots: usize,
+}
+
+/// Where a tensor's memory is.
+#[derive(Clone, Copy, Debug)]
+enum Loc {
+    /// Weights and activations: a fixed address.
+    Fixed(u64),
+    /// Graph inputs: this offset into the step's input slot.
+    Input(u64),
+    /// A window into another tensor.
+    View(TensorId),
+}
+
+/// One named per-step buffer inside a slot (inputs on device and host, outputs on host).
+#[derive(Clone, Debug)]
+struct Entry {
+    name: String,
+    id: TensorId,
+    offset: u64,
+}
+
+struct InFlight {
+    seq: u64,
+    /// Shapes of every tensor in that step.
+    shapes: Vec<Vec<i64>>,
+}
+
+/// A submitted step, to pass to [`Executor::finish`].
+#[must_use = "a submitted step must be finished before its slot can be used again"]
+#[derive(Debug)]
+pub struct Ticket {
+    slot: usize,
+    seq: u64,
+}
+
+pub struct Executor {
+    graph: Graph,
+    plan: ActivationPlan,
+    instances: Vec<OpInstance>,
+    workspaces: Vec<Option<DeviceRegion>>,
+    stream: Stream,
+    loc: Vec<Loc>,
+    weights: HashMap<String, DeviceRegion>,
+    _activations: Option<DeviceRegion>,
+    // per-slot buffers: device inputs, host inputs, host outputs
+    dev_inputs: Option<DeviceRegion>,
+    host_inputs: Option<HostRegion>,
+    host_outputs: Option<HostRegion>,
+    input_slot_bytes: u64,
+    output_slot_bytes: u64,
+    inputs: Vec<Entry>,
+    outputs: Vec<Entry>,
+    slots: Vec<Option<InFlight>>,
+    events: Vec<Event>,
+    seq: u64,
+    max: Bindings,
+    stopped: Option<String>,
+}
+
+impl Executor {
+    /// Prepare `graph` to run on `arena`'s device. `ops` are the graph's resolved ops, in
+    /// the graph's op order ([`crate::graph::resolve_ops`]). Weights are carved but not
+    /// filled: upload them through [`Executor::weight`] before the first step.
+    pub fn new(
+        graph: Graph,
+        ops: Vec<Arc<OpDef>>,
+        arena: &Arc<DeviceArena>,
+        host: &Arc<HostArena>,
+        cfg: ExecConfig,
+    ) -> Result<Self, ExecError> {
+        if cfg.input_slots == 0 {
+            return Err(ExecError::Config("input_slots must be at least 1".into()));
+        }
+        if ops.len() != graph.ops().len() || ops.iter().zip(graph.ops()).any(|(d, decl)| d.decl() != decl) {
+            return Err(ExecError::Config("ops do not match the graph's op declarations".into()));
+        }
+        let device = arena.device();
+        let tensors = graph.tensors();
+        let max_shapes = graph.max_shapes(&cfg.max)?;
+        let max_bytes = |id: TensorId| -> Result<u64, ExecError> {
+            let numel: i64 = max_shapes[id].iter().product();
+            tensors[id].dtype.storage_bytes(numel as u64).ok_or_else(|| ExecError::Config(format!("tensor {id} is too large")))
+        };
+
+        // ops and their workspaces (asked with the largest input shapes; kernels read only
+        // the shapes, so the addresses are left null)
+        let mut instances = Vec::with_capacity(graph.nodes().len());
+        let mut ws_bytes = Vec::with_capacity(graph.nodes().len());
+        for node in graph.nodes() {
+            let inst = ops[node.op].instantiate(device, node.attrs.iter().cloned())?;
+            let max_inputs: Vec<TensorDesc> = node
+                .inputs
+                .iter()
+                .map(|&id| unsafe { TensorDesc::from_raw(0, &max_shapes[id], tensors[id].dtype) })
+                .collect::<Result<_, _>>()?;
+            ws_bytes.push(inst.workspace_bytes(&max_inputs));
+            instances.push(inst);
+        }
+        let plan = plan_activations(&graph, &cfg.max, &ws_bytes)?;
+
+        // regions
+        let activations = if plan.size > 0 { Some(arena.carve(plan.size, MemTag::Activations)?) } else { None };
+        let act_base = activations.as_ref().map_or(0, DeviceRegion::ptr);
+        let workspaces = plan
+            .workspaces
+            .iter()
+            .map(|s| s.and_then(|s| activations.as_ref()?.slice(s.offset, s.capacity)))
+            .collect();
+
+        let mut loc = Vec::with_capacity(tensors.len());
+        let mut weights = HashMap::new();
+        let (mut inputs, mut input_slot_bytes) = (Vec::new(), 0u64);
+        for (id, t) in tensors.iter().enumerate() {
+            loc.push(match &t.kind {
+                TensorKind::Weight { name } => {
+                    if t.shape.iter().any(|d| !d.symbols().is_empty()) {
+                        return Err(ExecError::Config(format!("weight {name:?} has a symbolic shape")));
+                    }
+                    let r = arena.carve(max_bytes(id)?.max(1), MemTag::Weights)?;
+                    let addr = r.ptr();
+                    weights.insert(name.clone(), r);
+                    Loc::Fixed(addr)
+                }
+                TensorKind::Input { name } => {
+                    let offset = align_up(input_slot_bytes);
+                    input_slot_bytes = offset + max_bytes(id)?;
+                    inputs.push(Entry { name: name.clone(), id, offset });
+                    Loc::Input(offset)
+                }
+                TensorKind::Activation { .. } => Loc::Fixed(act_base + plan.tensors[id].expect("planned").offset),
+                TensorKind::View { of, .. } => Loc::View(*of),
+            });
+        }
+        let input_slot_bytes = align_up(input_slot_bytes);
+        let (mut outputs, mut output_slot_bytes) = (Vec::new(), 0u64);
+        for (name, &id) in graph.outputs() {
+            let offset = align_up(output_slot_bytes);
+            output_slot_bytes = offset + max_bytes(id)?;
+            outputs.push(Entry { name: name.clone(), id, offset });
+        }
+        let output_slot_bytes = align_up(output_slot_bytes);
+
+        let k = cfg.input_slots as u64;
+        let dev_inputs = carve_dev(arena, k * input_slot_bytes, MemTag::Inputs)?;
+        let host_inputs = carve_host(host, k * input_slot_bytes)?;
+        let host_outputs = carve_host(host, k * output_slot_bytes)?;
+        let events = (0..cfg.input_slots).map(|_| Event::new(false)).collect::<Result<_, _>>()?;
+
+        Ok(Self {
+            graph,
+            plan,
+            instances,
+            workspaces,
+            stream: Stream::new(device)?,
+            loc,
+            weights,
+            _activations: activations,
+            dev_inputs,
+            host_inputs,
+            host_outputs,
+            input_slot_bytes,
+            output_slot_bytes,
+            inputs,
+            outputs,
+            slots: (0..cfg.input_slots).map(|_| None).collect(),
+            events,
+            seq: 0,
+            max: cfg.max,
+            stopped: None,
+        })
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn plan(&self) -> &ActivationPlan {
+        &self.plan
+    }
+
+    /// A weight's device memory, by name, to upload its data into.
+    pub fn weight(&self, name: &str) -> Option<&DeviceRegion> {
+        self.weights.get(name)
+    }
+
+    /// Start a step: take the next input slot and bind the step's symbols.
+    pub fn begin(&mut self, step: Bindings) -> Result<StepInputs<'_>, ExecError> {
+        if let Some(why) = &self.stopped {
+            return Err(ExecError::Stopped(why.clone()));
+        }
+        for sym in Sym::ALL {
+            if let Some(max) = self.max.get(sym) {
+                let value = step.get(sym);
+                if !value.is_some_and(|v| (1..=max).contains(&v)) {
+                    return Err(ExecError::OutOfRange { sym: sym.name(), value, max });
+                }
+            }
+        }
+        let slot = (self.seq % self.slots.len() as u64) as usize;
+        if self.slots[slot].is_some() {
+            return Err(ExecError::SlotBusy { slots: self.slots.len() });
+        }
+        let shapes = self.graph.shapes(&step)?;
+        self.plan.check(&self.graph, &shapes)?;
+        let set = vec![false; self.inputs.len()];
+        Ok(StepInputs { exec: self, slot, step, shapes, set })
+    }
+
+    /// Wait for a submitted step and read its outputs.
+    pub fn finish(&mut self, ticket: Ticket) -> Result<StepOutputs<'_>, ExecError> {
+        match &self.slots[ticket.slot] {
+            Some(f) if f.seq == ticket.seq => {}
+            _ => return Err(ExecError::StaleTicket),
+        }
+        self.events[ticket.slot].synchronize()?;
+        let done = self.slots[ticket.slot].take().expect("checked above");
+        Ok(StepOutputs { exec: self, slot: ticket.slot, shapes: done.shapes })
+    }
+
+    /// The descriptor of tensor `id` in a step using `slot`.
+    fn desc(&self, id: TensorId, slot: usize, step: &Bindings, shapes: &[Vec<i64>]) -> Result<TensorDesc, ExecError> {
+        let t = &self.graph.tensors()[id];
+        let shape = &shapes[id];
+        Ok(match self.loc[id] {
+            Loc::Fixed(addr) => unsafe { TensorDesc::from_raw(addr, shape, t.dtype)? },
+            Loc::Input(offset) => {
+                let base = self.dev_inputs.as_ref().map_or(0, DeviceRegion::ptr) + slot as u64 * self.input_slot_bytes;
+                unsafe { TensorDesc::from_raw(base + offset, shape, t.dtype)? }
+            }
+            Loc::View(root) => {
+                let TensorKind::View { offset, strides, .. } = &t.kind else { unreachable!() };
+                let base = self.desc(root, slot, step, shapes)?.data();
+                let bad = |e: openinfer_api::graph::ExprError| GraphError::Tensor { id, message: e.to_string() };
+                let offset = offset.eval(step).map_err(bad)?;
+                let strides: Vec<i64> = strides.iter().map(|s| s.eval(step)).collect::<Result<_, _>>().map_err(bad)?;
+                let bits = offset as u64 * t.dtype.bits() as u64;
+                if !bits.is_multiple_of(8) {
+                    return Err(ExecError::Config(format!("view {id} starts inside a byte (packed dtype {})", t.dtype)));
+                }
+                // Graph::shapes checked the view stays inside its root tensor
+                unsafe { TensorDesc::from_raw_strided(base + bits / 8, shape, &strides, t.dtype)? }
+            }
+        })
+    }
+
+    fn launch(&mut self, slot: usize, step: &Bindings, shapes: &[Vec<i64>]) -> Result<(), ExecError> {
+        let host_in = self.host_inputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.input_slot_bytes;
+        let host_out = self.host_outputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.output_slot_bytes;
+        for e in &self.inputs {
+            let d = self.desc(e.id, slot, step, shapes)?;
+            // empty tensors may sit at address 0 (no region was carved): never copy them
+            if d.storage_bytes() > 0 {
+                // the slot is free (its last step was finished), so nothing else uses it
+                unsafe { self.stream.copy_async(d.data(), host_in + e.offset, d.storage_bytes())? };
+            }
+        }
+        for (i, node) in self.graph.nodes().iter().enumerate() {
+            let ins: Vec<TensorDesc> = node.inputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
+            let mut outs: Vec<TensorDesc> = node.outputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
+            // addresses come from the plan, shapes were checked against it in begin
+            unsafe { self.instances[i].launch(&ins, &mut outs, self.workspaces[i].as_ref(), &self.stream)? };
+        }
+        for e in &self.outputs {
+            let d = self.desc(e.id, slot, step, shapes)?;
+            if !is_contiguous(&d) {
+                return Err(ExecError::Output { name: e.name.clone(), message: "is a strided view; return a contiguous tensor".into() });
+            }
+            if d.storage_bytes() > 0 {
+                unsafe { self.stream.copy_async(host_out + e.offset, d.data(), d.storage_bytes())? };
+            }
+        }
+        self.events[slot].record(&self.stream)?;
+        Ok(())
+    }
+}
+
+/// The inputs of a step being prepared. Set every graph input, then [`StepInputs::submit`].
+pub struct StepInputs<'a> {
+    exec: &'a mut Executor,
+    slot: usize,
+    step: Bindings,
+    shapes: Vec<Vec<i64>>,
+    set: Vec<bool>,
+}
+
+impl StepInputs<'_> {
+    /// This step's shape of a tensor.
+    pub fn shape(&self, id: TensorId) -> &[i64] {
+        &self.shapes[id]
+    }
+
+    /// Set an input from typed values; the element type must match the input's dtype.
+    pub fn set<T: openinfer_api::dtype::Element>(&mut self, name: &str, values: &[T]) -> Result<&mut Self, ExecError> {
+        let i = self.find(name)?;
+        let dtype = self.exec.graph.tensors()[self.exec.inputs[i].id].dtype;
+        if T::DTYPE != dtype {
+            return Err(ExecError::Input { name: name.into(), message: format!("is {dtype}, got {} values", T::DTYPE) });
+        }
+        // SAFETY: Element types are plain data
+        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
+        self.set_bytes(name, bytes)
+    }
+
+    /// Set an input from raw bytes: exactly this step's size of it.
+    pub fn set_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<&mut Self, ExecError> {
+        let i = self.find(name)?;
+        let e = &self.exec.inputs[i];
+        let t = &self.exec.graph.tensors()[e.id];
+        let shape = &self.shapes[e.id];
+        let want = t.dtype.storage_bytes(shape.iter().product::<i64>() as u64).expect("checked by Graph::shapes");
+        if bytes.len() as u64 != want {
+            let message = format!("needs {want} bytes for shape {shape:?} ({}), got {}", t.dtype, bytes.len());
+            return Err(ExecError::Input { name: name.into(), message });
+        }
+        if !bytes.is_empty() {
+            // a non-empty input has a non-zero bound, so the staging region exists
+            let host = self.exec.host_inputs.as_ref().expect("staging region for a non-empty input");
+            let at = self.slot as u64 * self.exec.input_slot_bytes + e.offset;
+            // SAFETY: the slot is free: its previous step was finished, the GPU no longer reads it
+            unsafe { host.as_mut_slice()[at as usize..at as usize + bytes.len()].copy_from_slice(bytes) };
+        }
+        self.set[i] = true;
+        Ok(self)
+    }
+
+    fn find(&self, name: &str) -> Result<usize, ExecError> {
+        self.exec.inputs.iter().position(|e| e.name == name).ok_or_else(|| {
+            let known: Vec<&str> = self.exec.inputs.iter().map(|e| e.name.as_str()).collect();
+            ExecError::Input { name: name.into(), message: format!("not an input of the graph (inputs: {known:?})") }
+        })
+    }
+
+    /// Copy the inputs to the device and launch the step. Does not wait for it.
+    pub fn submit(self) -> Result<Ticket, ExecError> {
+        let missing: Vec<&str> = self.exec.inputs.iter().zip(&self.set).filter(|(_, s)| !**s).map(|(e, _)| e.name.as_str()).collect();
+        if !missing.is_empty() {
+            return Err(ExecError::Input { name: missing.join(", "), message: "not set".into() });
+        }
+        let exec = self.exec;
+        if let Err(e) = exec.launch(self.slot, &self.step, &self.shapes) {
+            // work may already be queued with this slot: stop rather than run on in a state
+            // nobody has checked
+            exec.stopped = Some(e.to_string());
+            return Err(e);
+        }
+        let seq = exec.seq;
+        exec.slots[self.slot] = Some(InFlight { seq, shapes: self.shapes });
+        exec.seq += 1;
+        Ok(Ticket { slot: self.slot, seq })
+    }
+}
+
+/// The outputs of a finished step, in host memory.
+pub struct StepOutputs<'a> {
+    exec: &'a Executor,
+    slot: usize,
+    shapes: Vec<Vec<i64>>,
+}
+
+impl StepOutputs<'_> {
+    /// An output's shape in this step.
+    pub fn shape(&self, name: &str) -> Result<&[i64], ExecError> {
+        Ok(&self.shapes[self.entry(name)?.id])
+    }
+
+    /// An output's bytes.
+    pub fn bytes(&self, name: &str) -> Result<&[u8], ExecError> {
+        let e = self.entry(name)?;
+        let t = &self.exec.graph.tensors()[e.id];
+        let len = t.dtype.storage_bytes(self.shapes[e.id].iter().product::<i64>() as u64).expect("checked by Graph::shapes");
+        if len == 0 {
+            return Ok(&[]);
+        }
+        // a non-empty output has a non-zero bound, so the staging region exists
+        let host = self.exec.host_outputs.as_ref().expect("staging region for a non-empty output");
+        let at = (self.slot as u64 * self.exec.output_slot_bytes + e.offset) as usize;
+        // SAFETY: the step's event completed, so the copy into this slot is done
+        Ok(unsafe { &host.as_slice()[at..at + len as usize] })
+    }
+
+    /// An output's values; the element type must match its dtype.
+    pub fn get<T: openinfer_api::dtype::Element>(&self, name: &str) -> Result<&[T], ExecError> {
+        let dtype = self.exec.graph.tensors()[self.entry(name)?.id].dtype;
+        if T::DTYPE != dtype {
+            return Err(ExecError::Output { name: name.into(), message: format!("is {dtype}, not {}", T::DTYPE) });
+        }
+        let bytes = self.bytes(name)?;
+        if bytes.is_empty() {
+            // an empty slice's pointer need not be aligned for T
+            return Ok(&[]);
+        }
+        // SAFETY: slot offsets are 256-byte aligned and the dtype matches T
+        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), bytes.len() / std::mem::size_of::<T>()) })
+    }
+
+    fn entry(&self, name: &str) -> Result<&Entry, ExecError> {
+        self.exec
+            .outputs
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| ExecError::Output { name: name.into(), message: "not an output of the graph".into() })
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        // Steps may still be in flight (submitted, never finished). Wait for them before the
+        // fields go: the op instances' oi_destroy would free state queued kernels still use,
+        // and the staging buffers may be the last handles to pinned memory a copy still
+        // writes. Drop::drop runs before any field is dropped.
+        if let Err(e) = self.stream.synchronize() {
+            eprintln!("openinfer: failed to wait for in-flight steps while dropping the executor: {e}");
+        }
+    }
+}
+
+impl std::fmt::Debug for Executor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Executor")
+            .field("nodes", &self.graph.nodes().len())
+            .field("activation_bytes", &self.plan.size)
+            .field("slots", &self.slots.len())
+            .field("in_flight", &self.slots.iter().filter(|s| s.is_some()).count())
+            .field("stopped", &self.stopped)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for StepInputs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepInputs").field("slot", &self.slot).field("step", &self.step).finish()
+    }
+}
+
+impl std::fmt::Debug for StepOutputs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepOutputs").field("slot", &self.slot).finish()
+    }
+}
+
+fn align_up(x: u64) -> u64 {
+    x.div_ceil(DEFAULT_ALIGN) * DEFAULT_ALIGN
+}
+
+fn carve_dev(arena: &Arc<DeviceArena>, bytes: u64, tag: MemTag) -> Result<Option<DeviceRegion>, ArenaError> {
+    if bytes == 0 { Ok(None) } else { arena.carve(bytes, tag).map(Some) }
+}
+
+fn carve_host(arena: &Arc<HostArena>, bytes: u64) -> Result<Option<HostRegion>, ArenaError> {
+    if bytes == 0 { Ok(None) } else { arena.carve(bytes, MemTag::Staging).map(Some) }
+}
+
+/// Row-major with no gaps (strides of size-1 dimensions do not matter). An empty tensor has
+/// no elements to be out of place, so it always is.
+fn is_contiguous(d: &TensorDesc) -> bool {
+    if d.shape().contains(&0) {
+        return true;
+    }
+    let mut expect = 1i64;
+    for (&dim, &stride) in d.shape().iter().zip(d.strides()).rev() {
+        if dim != 1 && stride != expect {
+            return false;
+        }
+        expect *= dim;
+    }
+    true
+}
+

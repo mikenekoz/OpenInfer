@@ -41,6 +41,15 @@ impl Stream {
         unsafe { backend::stream_synchronize(self.raw) }
     }
 
+    /// Enqueue a copy of `bytes` bytes; the direction is inferred from the addresses.
+    ///
+    /// # Safety
+    /// Both addresses must be valid device or pinned host memory of at least `bytes` bytes
+    /// until the copy has run, and nothing else may write them meanwhile.
+    pub unsafe fn copy_async(&self, dst: u64, src: u64, bytes: u64) -> Result<()> {
+        backend::memcpy_async(dst, src, bytes, self.raw)
+    }
+
     /// Work submitted to this stream after this call waits for `event`'s last record.
     pub fn wait(&self, event: &Event) -> Result<()> {
         unsafe { backend::stream_wait_event(self.raw, event.raw) }

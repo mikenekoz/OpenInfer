@@ -40,6 +40,8 @@ pub enum MemTag {
     HostKv,
     /// Workspace of external libraries such as cuBLAS
     Runtime,
+    /// Per-step graph inputs on the device (the executor's input slots)
+    Inputs,
 }
 
 impl fmt::Display for MemTag {

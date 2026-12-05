@@ -32,6 +32,10 @@ pub enum TensorError {
     TooManyDims(usize),
     #[error("tensor shape {0:?} has a negative dimension")]
     NegativeDim(Vec<i64>),
+    #[error("{strides} strides for {dims} dimensions")]
+    StrideCount { strides: usize, dims: usize },
+    #[error("tensor strides {0:?} have a negative entry")]
+    NegativeStride(Vec<i64>),
     #[error("tensor of shape {shape:?} ({dtype}) is too large")]
     Overflow { shape: Vec<i64>, dtype: DType },
     #[error("tensor needs bytes [{offset}, {offset} + {bytes}) but the region has {region_len} bytes")]
@@ -57,6 +61,23 @@ impl TensorDesc {
     /// long as the descriptor is used.
     pub unsafe fn from_raw(data: u64, shape: &[i64], dtype: DType) -> Result<Self, TensorError> {
         Self::contiguous(data, shape, dtype)
+    }
+
+    /// A tensor with explicit strides (in elements) at a raw address, without bounds checking.
+    ///
+    /// # Safety
+    /// Every element the shape and strides reach must lie in memory that stays valid for as
+    /// long as the descriptor is used.
+    pub unsafe fn from_raw_strided(data: u64, shape: &[i64], strides: &[i64], dtype: DType) -> Result<Self, TensorError> {
+        let mut desc = Self::contiguous(data, shape, dtype)?;
+        if strides.len() != shape.len() {
+            return Err(TensorError::StrideCount { strides: strides.len(), dims: shape.len() });
+        }
+        if strides.iter().any(|&s| s < 0) {
+            return Err(TensorError::NegativeStride(strides.to_vec()));
+        }
+        desc.stride[..strides.len()].copy_from_slice(strides);
+        Ok(desc)
     }
 
     fn contiguous(data: u64, shape: &[i64], dtype: DType) -> Result<Self, TensorError> {

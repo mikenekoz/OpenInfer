@@ -144,6 +144,15 @@ mod imp {
         check("cudaStreamSynchronize", sys::oirt_stream_synchronize(null))
     }
 
+    /// Copy on `s` without waiting; the direction is inferred from the addresses.
+    ///
+    /// # Safety
+    /// Source and destination must be valid device or pinned host addresses, `bytes` long,
+    /// until the copy has run.
+    pub unsafe fn memcpy_async(dst: u64, src: u64, bytes: u64, s: RawStream) -> Result<()> {
+        check("cudaMemcpyAsync", sys::oirt_memcpy_async(dst as *mut c_void, src as *const c_void, bytes, s))
+    }
+
     pub fn stream_create() -> Result<RawStream> {
         let mut s: *mut c_void = std::ptr::null_mut();
         check("cudaStreamCreateWithFlags", unsafe { sys::oirt_stream_create(&mut s) })?;
@@ -337,8 +346,17 @@ mod imp {
     /// # Safety
     /// Same as the CUDA version.
     pub unsafe fn memcpy(dst: u64, src: u64, bytes: u64) -> Result<()> {
-        std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize);
+        // ptr::copy needs valid pointers even for 0 bytes; callers may pass null for empty
+        if bytes > 0 {
+            std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize);
+        }
         Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version. Fake streams run everything at once.
+    pub unsafe fn memcpy_async(dst: u64, src: u64, bytes: u64, _s: RawStream) -> Result<()> {
+        memcpy(dst, src, bytes)
     }
 
     // Fake streams run everything synchronously: a stream is just a non-null token, and an
