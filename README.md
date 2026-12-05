@@ -44,3 +44,7 @@ python examples/qwen3_5/qwen3_5.py
 scripts/remote.sh cargo test --workspace --features openinfer-core/cuda
 OPENINFER_FEATURES=cuda scripts/remote.sh scripts/test-python.sh
 ```
+
+## 许可证
+
+[Apache License 2.0](LICENSE)。
