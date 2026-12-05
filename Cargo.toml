@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/openinfer-api",
+    "crates/openinfer-cuda-sys",
     "crates/openinfer-core",
     "crates/openinfer-python",
 ]
@@ -12,5 +13,8 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-openinfer-api  = { path = "crates/openinfer-api" }
-openinfer-core = { path = "crates/openinfer-core" }
+openinfer-api      = { path = "crates/openinfer-api" }
+openinfer-cuda-sys = { path = "crates/openinfer-cuda-sys" }
+openinfer-core     = { path = "crates/openinfer-core" }
+half      = "2"
+thiserror = "2"

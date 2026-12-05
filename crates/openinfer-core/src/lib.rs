@@ -1,3 +1,5 @@
-//! OpenInfer 框架本体：内核机制、组装器、内置组件、服务。
+//! OpenInfer framework core: kernel mechanisms, assembler, built-in components, serving.
 
 pub use openinfer_api as api;
+
+pub mod device;

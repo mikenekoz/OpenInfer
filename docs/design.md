@@ -107,8 +107,12 @@ crates/
   openinfer-core/     框架本体：内核机制、组装器、内置组件、服务（按 cargo feature 选择）
   openinfer-python/   PyO3 绑定，生成 openinfer._core
 python/openinfer/     Python 包
-kernels/cuda/         官方基础算子包，用 CMake 独立编译成 .so
+  openinfer-cuda-sys/ CUDA 运行时 shim 的 FFI 声明
+backends/cuda/        CUDA 后端
   include/openinfer/kernel_abi.h   算子 C ABI
+  include/openinfer/runtime.h      运行时 shim（设备、显存、stream、event 等非计算调用）
+  runtime/            运行时 shim 实现，Rust 编译期链接
+  kernels/            官方基础算子包，用 CMake 独立编译成 .so
 docs/                 设计文档
 ```
 
@@ -151,7 +155,7 @@ register_component!("my_nvme_tier", MyNvmeTier::from_config);
 
 ## 5. 算子 C ABI
 
-完整定义见 `kernels/cuda/include/openinfer/kernel_abi.h`。
+完整定义见 `backends/cuda/include/openinfer/kernel_abi.h`。
 
 **通用规则**
 - 所有 C 结构体的首字段都是 `struct_size`，新字段只能追加在末尾；
@@ -366,7 +370,7 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | `launch_argmax_last_token` | `Sampler` 的 greedy 实现 |
 | `LLM::load_safetensor` / `bind_parameter_slice` | 权重加载（M1 增加按 rank 分片与预处理缓存） |
 | `model/modules/*` | Python 显式并行模块 |
-| `kernel/*` | `kernels/cuda`（显式实例化 + C ABI 导出） |
+| `kernel/*` | `backends/cuda/kernels`（显式实例化 + C ABI 导出） |
 | `tokenizer/*` | Rust 服务层 tokenizer |
 
 ---

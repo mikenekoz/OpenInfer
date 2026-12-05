@@ -1,9 +1,16 @@
 [package]
 name = "openinfer-core"
-description = "OpenInfer 框架本体：内核机制、组装器与内置组件"
+description = "OpenInfer framework core: kernel mechanisms, assembler and built-in components"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# All CUDA code sits behind this feature; without it a host-memory fake device is used,
+# so everything else builds and tests on machines without a GPU
+cuda = ["dep:openinfer-cuda-sys", "openinfer-cuda-sys/cuda"]
+
 [dependencies]
 openinfer-api.workspace = true
+openinfer-cuda-sys = { workspace = true, optional = true }
+thiserror.workspace = true

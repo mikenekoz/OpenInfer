@@ -1,0 +1,254 @@
+//! Device backend: safe wrappers over the runtime shim.
+//!
+//! - With the `cuda` feature: calls `openinfer-cuda-sys`, i.e. the real CUDA runtime.
+//! - Without it: a device simulated in host memory with the exact same API, so the layers
+//!   above can be tested on machines without a GPU.
+//!
+//! Only the few functions the kernel needs live here, added on demand; stream / event wrappers
+//! come with the corresponding primitive.
+
+use std::fmt;
+
+/// Device properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub ordinal: u32,
+    pub name: String,
+    pub total_bytes: u64,
+    /// Compute capability, e.g. (12, 0) for sm_120
+    pub compute_capability: (i32, i32),
+    pub sm_count: i32,
+}
+
+/// A failed backend call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendError {
+    pub call: &'static str,
+    pub code: i32,
+    pub message: String,
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failed (error {}): {}", self.call, self.code, self.message)
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+pub type Result<T> = std::result::Result<T, BackendError>;
+
+pub use imp::*;
+
+#[cfg(feature = "cuda")]
+mod imp {
+    use super::*;
+    use openinfer_cuda_sys as sys;
+    use std::ffi::{c_void, CStr};
+
+    fn check(call: &'static str, code: i32) -> Result<()> {
+        if code == sys::OIRT_OK {
+            return Ok(());
+        }
+        // SAFETY: cudaGetErrorString returns a static string
+        let message = unsafe { CStr::from_ptr(sys::oirt_error_string(code)) }
+            .to_string_lossy()
+            .into_owned();
+        Err(BackendError { call, code, message })
+    }
+
+    pub fn device_count() -> Result<u32> {
+        let mut n = 0;
+        check("cudaGetDeviceCount", unsafe { sys::oirt_device_count(&mut n) })?;
+        Ok(n as u32)
+    }
+
+    pub fn device_info(ordinal: u32) -> Result<DeviceInfo> {
+        let mut info = std::mem::MaybeUninit::<sys::oirt_device_info_t>::uninit();
+        check("cudaGetDeviceProperties", unsafe {
+            sys::oirt_device_info(ordinal as i32, info.as_mut_ptr())
+        })?;
+        let info = unsafe { info.assume_init() };
+        let name = unsafe { CStr::from_ptr(info.name.as_ptr()) }.to_string_lossy().into_owned();
+        Ok(DeviceInfo {
+            ordinal,
+            name,
+            total_bytes: info.total_bytes,
+            compute_capability: (info.cc_major, info.cc_minor),
+            sm_count: info.sm_count,
+        })
+    }
+
+    /// Set the calling thread's current device.
+    pub fn set_device(ordinal: u32) -> Result<()> {
+        check("cudaSetDevice", unsafe { sys::oirt_set_device(ordinal as i32) })
+    }
+
+    pub fn device_synchronize() -> Result<()> {
+        check("cudaDeviceSynchronize", unsafe { sys::oirt_device_synchronize() })
+    }
+
+    /// (free, total) bytes of the current device.
+    pub fn mem_info() -> Result<(u64, u64)> {
+        let (mut free, mut total) = (0, 0);
+        check("cudaMemGetInfo", unsafe { sys::oirt_mem_info(&mut free, &mut total) })?;
+        Ok((free, total))
+    }
+
+    /// # Safety
+    /// The returned memory must be released exactly once with [`device_free`].
+    pub unsafe fn device_malloc(bytes: u64) -> Result<u64> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        check("cudaMalloc", sys::oirt_device_malloc(&mut p, bytes))?;
+        Ok(p as u64)
+    }
+
+    /// # Safety
+    /// `ptr` must come from [`device_malloc`] and no GPU work may still be using it.
+    pub unsafe fn device_free(ptr: u64) -> Result<()> {
+        check("cudaFree", sys::oirt_device_free(ptr as *mut c_void))
+    }
+
+    /// # Safety
+    /// The returned memory must be released exactly once with [`host_free`].
+    pub unsafe fn host_alloc(bytes: u64) -> Result<*mut u8> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        check("cudaHostAlloc", sys::oirt_host_alloc(&mut p, bytes))?;
+        Ok(p.cast())
+    }
+
+    /// # Safety
+    /// `ptr` must come from [`host_alloc`] and no GPU work may still be using it.
+    pub unsafe fn host_free(ptr: *mut u8) -> Result<()> {
+        check("cudaFreeHost", sys::oirt_host_free(ptr.cast()))
+    }
+
+    /// Blocking copy on the default stream; the direction is inferred from the addresses.
+    ///
+    /// # Safety
+    /// Source and destination must be valid device or host addresses, `bytes` long.
+    pub unsafe fn memcpy(dst: u64, src: u64, bytes: u64) -> Result<()> {
+        let null = std::ptr::null_mut();
+        check("cudaMemcpyAsync", sys::oirt_memcpy_async(dst as *mut c_void, src as *const c_void, bytes, null))?;
+        check("cudaStreamSynchronize", sys::oirt_stream_synchronize(null))
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+mod imp {
+    //! A device simulated in host memory: one device with a fixed capacity; allocations are
+    //! 256-byte aligned heap memory.
+    use super::*;
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Total memory of the fake device.
+    pub const FAKE_TOTAL_BYTES: u64 = 1 << 30;
+    /// Memory the fake device pretends is taken by the CUDA context and the like.
+    pub const FAKE_RESERVED_BYTES: u64 = 64 << 20;
+    const ALIGN: usize = 256;
+
+    // address -> (size, is device memory); one table for both kinds, like UVA
+    static ALLOCS: Mutex<Option<HashMap<u64, (u64, bool)>>> = Mutex::new(None);
+
+    fn err(call: &'static str, message: &str) -> BackendError {
+        BackendError { call, code: -1, message: message.to_owned() }
+    }
+
+    fn device_allocated() -> u64 {
+        let allocs = ALLOCS.lock().unwrap();
+        allocs.as_ref().map_or(0, |m| m.values().filter(|(_, dev)| *dev).map(|(b, _)| b).sum())
+    }
+
+    pub fn device_count() -> Result<u32> {
+        Ok(1)
+    }
+
+    pub fn device_info(ordinal: u32) -> Result<DeviceInfo> {
+        if ordinal != 0 {
+            return Err(err("cudaGetDeviceProperties", "invalid device ordinal"));
+        }
+        Ok(DeviceInfo {
+            ordinal,
+            name: "Fake Host Device".to_owned(),
+            total_bytes: FAKE_TOTAL_BYTES,
+            compute_capability: (0, 0),
+            sm_count: 1,
+        })
+    }
+
+    pub fn set_device(ordinal: u32) -> Result<()> {
+        device_info(ordinal).map(|_| ())
+    }
+
+    pub fn device_synchronize() -> Result<()> {
+        Ok(())
+    }
+
+    pub fn mem_info() -> Result<(u64, u64)> {
+        let free = FAKE_TOTAL_BYTES.saturating_sub(FAKE_RESERVED_BYTES + device_allocated());
+        Ok((free, FAKE_TOTAL_BYTES))
+    }
+
+    unsafe fn alloc(call: &'static str, bytes: u64, device: bool) -> Result<u64> {
+        let size = bytes.max(1);
+        let layout = Layout::from_size_align(size as usize, ALIGN).map_err(|_| err(call, "invalid size"))?;
+        let p = alloc_zeroed(layout);
+        if p.is_null() {
+            return Err(err(call, "out of memory"));
+        }
+        ALLOCS.lock().unwrap().get_or_insert_with(HashMap::new).insert(p as u64, (size, device));
+        Ok(p as u64)
+    }
+
+    unsafe fn free(call: &'static str, ptr: u64, device: bool) -> Result<()> {
+        let size = {
+            let mut allocs = ALLOCS.lock().unwrap();
+            let map = allocs.as_mut().ok_or_else(|| err(call, "invalid pointer"))?;
+            match map.get(&ptr) {
+                Some(&(size, d)) if d == device => {
+                    map.remove(&ptr);
+                    size
+                }
+                _ => return Err(err(call, "invalid pointer")),
+            }
+        };
+        dealloc(ptr as *mut u8, Layout::from_size_align_unchecked(size as usize, ALIGN));
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn device_malloc(bytes: u64) -> Result<u64> {
+        if bytes > mem_info()?.0 {
+            return Err(err("cudaMalloc", "out of memory"));
+        }
+        alloc("cudaMalloc", bytes, true)
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn device_free(ptr: u64) -> Result<()> {
+        free("cudaFree", ptr, true)
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn host_alloc(bytes: u64) -> Result<*mut u8> {
+        alloc("cudaHostAlloc", bytes, false).map(|p| p as *mut u8)
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn host_free(ptr: *mut u8) -> Result<()> {
+        free("cudaFreeHost", ptr as u64, false)
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn memcpy(dst: u64, src: u64, bytes: u64) -> Result<()> {
+        std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize);
+        Ok(())
+    }
+}

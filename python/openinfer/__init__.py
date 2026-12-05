@@ -1,4 +1,4 @@
-"""OpenInfer：用于真实 serving、同时便于扩展的 LLM 推理框架。"""
+"""OpenInfer: an LLM inference framework for production serving that is easy to extend."""
 
 from ._core import __version__
 

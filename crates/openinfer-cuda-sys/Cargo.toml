@@ -1,0 +1,14 @@
+[package]
+name = "openinfer-cuda-sys"
+description = "Raw FFI declarations for the OpenInfer CUDA runtime shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "openinfer_cuda_runtime"
+
+[features]
+# Build and link the C++ shim in backends/cuda/runtime; without it this crate is empty
+cuda = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }

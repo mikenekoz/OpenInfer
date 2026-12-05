@@ -1,8 +1,9 @@
 [package]
 name = "openinfer-api"
-description = "OpenInfer 原语接口与组合机制"
+description = "OpenInfer primitive interfaces and composition mechanism"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+half.workspace = true

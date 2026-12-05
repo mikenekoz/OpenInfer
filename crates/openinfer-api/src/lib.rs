@@ -1,28 +1,37 @@
-//! OpenInfer 原语接口与组合机制。
+//! OpenInfer primitive interfaces and composition mechanism.
 //!
-//! 这里是整个框架最需要一次定对的源码接口：
-//! - 原语：内核提供的少量底层机制（见 docs/design.md 第 2.0 节）
-//! - 组合机制：trait + 构造函数 + 注册名
+//! The source-level interfaces that most need to be right the first time:
+//! - primitives: the few low-level mechanisms the kernel provides (docs/design.md, section 2.1)
+//! - composition: trait + constructor + registered name
 //!
-//! 组件级 trait 按需提取：出现第二种实现时再加入本 crate。
+//! Component-level traits are extracted on demand: one is added to this crate only when a
+//! second implementation appears.
 
-/// 显存区域分配。
-pub mod memory {}
+/// Data types.
+pub mod dtype;
 
-/// 块存储：物理块分配回收、引用计数、租约。
+/// Device and memory: region handles, usage tags, usage accounting.
+pub mod memory;
+
+/// Block store: physical block allocation, reference counts, leases.
 pub mod blocks {}
 
-/// 异步拷贝 / 传输：提交、完成事件。
+/// Asynchronous copy / transfer: submission and completion events.
 pub mod transfer {}
 
-/// stream 与 event。
+/// Streams and events.
 pub mod stream {}
 
-/// 算子调用（经算子注册表，对接算子 C ABI）。
+/// Communication groups: communicators and IPC buffers created per group name.
+pub mod comm {}
+
+/// Kernel invocation (through the kernel registry, on top of the kernel C ABI).
 pub mod ops {}
 
-/// 统一时间线追踪打点。
+/// Unified timeline tracing.
 pub mod trace {}
 
-/// 组合机制：注册表、配置树到对象树的构造。
+/// Composition: registry and config-tree-to-object-tree construction.
 pub mod registry {}
+
+pub use dtype::{DType, Element};
