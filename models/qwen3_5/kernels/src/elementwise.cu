@@ -37,7 +37,9 @@ __global__ void silu_mul_kernel(const T* __restrict__ gu, T* __restrict__ y, int
 template <class T>
 int32_t run_add(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
                 int32_t n_out, const void*, size_t, void*, size_t, void* stream) {
-    if (n_in != 2 || n_out != 1) return OI_ERR_INVALID_ARG;
+    if (n_in != 2 || n_out != 1 || !dtypes_are(in, n_in, DTypeOf<T>::value) ||
+        !dtypes_are(out, n_out, DTypeOf<T>::value))
+        return OI_ERR_INVALID_ARG;
     const int64_t n = numel(out[0]);
     if (numel(in[0]) != n || numel(in[1]) != n || !is_contiguous(in[0]) || !is_contiguous(in[1]) ||
         !is_contiguous(out[0]))
@@ -52,7 +54,9 @@ int32_t run_add(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_ten
 template <class T>
 int32_t run_silu_mul(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
                      int32_t n_out, const void*, size_t, void*, size_t, void* stream) {
-    if (n_in != 1 || n_out != 1) return OI_ERR_INVALID_ARG;
+    if (n_in != 1 || n_out != 1 || !dtypes_are(in, n_in, DTypeOf<T>::value) ||
+        !dtypes_are(out, n_out, DTypeOf<T>::value))
+        return OI_ERR_INVALID_ARG;
     const int64_t two_i = last_dim(in[0]);
     if (two_i % 2 != 0 || last_dim(out[0]) * 2 != two_i || numel(out[0]) * 2 != numel(in[0]) ||
         !is_contiguous(in[0]) || !is_contiguous(out[0]))
@@ -67,11 +71,9 @@ int32_t run_silu_mul(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, o
 }  // namespace
 
 void register_elementwise(Registry& r) {
-#define OI_REG(T, S)                                                                             \
-    r.push_back(make_entry<DTypes<DTypeOf<T>::value, DTypeOf<T>::value>, DTypes<DTypeOf<T>::value>>( \
-        "add_" #S, "add", run_add<T>));                                                          \
-    r.push_back(make_entry<DTypes<DTypeOf<T>::value>, DTypes<DTypeOf<T>::value>>(                \
-        "silu_mul_" #S, "silu_mul", run_silu_mul<T>));
+#define OI_REG(T, S)                                 \
+    r.push_back(make_entry("add_" #S, run_add<T>)); \
+    r.push_back(make_entry("silu_mul_" #S, run_silu_mul<T>));
     OI_FOR_EACH_FLOAT(OI_REG)
 #undef OI_REG
 }

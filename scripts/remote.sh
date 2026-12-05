@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sync the repository to the GPU machine and run a command there.
 #   scripts/remote.sh                 # sync only
-#   scripts/remote.sh kernels         # build the kernel package and run kernel tests
+#   scripts/remote.sh kernels         # build the Qwen3.5 kernel package and run its tests
 #   scripts/remote.sh cargo test --features cuda
 #   scripts/remote.sh <any command>   # run inside the remote checkout
 #
@@ -20,10 +20,11 @@ rsync -az --delete \
 [[ $# -eq 0 ]] && exit 0
 
 if [[ "$1" == "kernels" ]]; then
-  set -- sh -c 'cmake -S backends/cuda -B backends/cuda/build -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc >/dev/null \
-    && cmake --build backends/cuda/build -j \
-    && backends/cuda/build/test_kernels backends/cuda/build/libopeninfer_kernels_cuda.so'
+  K=models/qwen3_5/kernels
+  set -- sh -c "cmake -S $K -B $K/build -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CUDA_COMPILER=\$CUDA_HOME/bin/nvcc >/dev/null \
+    && cmake --build $K/build -j \
+    && $K/build/test_kernels $K/build/libqwen35_kernels.so"
 fi
 
 # Non-interactive SSH skips .bashrc, so set up cargo and CUDA explicitly

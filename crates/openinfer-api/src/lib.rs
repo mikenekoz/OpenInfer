@@ -25,8 +25,8 @@ pub mod stream {}
 /// Communication groups: communicators and IPC buffers created per group name.
 pub mod comm {}
 
-/// Kernel invocation (through the kernel registry, on top of the kernel C ABI).
-pub mod ops {}
+/// Kernel invocation: op declarations, tensor descriptors, attrs.
+pub mod ops;
 
 /// Unified timeline tracing.
 pub mod trace {}

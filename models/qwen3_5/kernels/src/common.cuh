@@ -1,4 +1,4 @@
-// Shared helpers of the official kernel package: dtype mapping, conversions, tensor checks,
+// Shared helpers of the Qwen3.5 kernel package: dtype mapping, conversions, tensor checks,
 // registration helpers, block reductions.
 #pragma once
 
@@ -57,29 +57,25 @@ inline bool is_contiguous(const oi_tensor_t& t) {
 
 inline int64_t last_dim(const oi_tensor_t& t) { return t.ndim > 0 ? t.shape[t.ndim - 1] : 1; }
 
+// Every tensor's dtype matches the declaration. Cheap host-side guard against a Python
+// declaration that disagrees with the kernel.
+inline bool dtypes_are(const oi_tensor_t* ts, int32_t n, int32_t code) {
+    for (int32_t i = 0; i < n; ++i)
+        if (ts[i].dtype != code) return false;
+    return true;
+}
+
 inline int32_t launch_status() {
     return cudaGetLastError() == cudaSuccess ? OI_OK : OI_ERR_CUDA;
 }
 
 // ---------- registration helpers ----------
 
-// Signature: input / output dtype lists in static storage, referenced by entry pointers
-template <int32_t... Ds> struct DTypes {
-    static constexpr int32_t values[sizeof...(Ds)] = {Ds...};
-    static constexpr int32_t count = sizeof...(Ds);
-};
-
-template <class In, class Out>
-inline oi_op_entry_t make_entry(const char* name, const char* op_type, oi_op_fn run) {
+inline oi_op_entry_t make_entry(const char* name, oi_op_fn run) {
     oi_op_entry_t e{};
     e.struct_size = sizeof(oi_op_entry_t);
     e.name = name;
-    e.op_type = op_type;
     e.run = run;
-    e.input_dtypes = In::values;
-    e.n_inputs = In::count;
-    e.output_dtypes = Out::values;
-    e.n_outputs = Out::count;
     return e;
 }
 

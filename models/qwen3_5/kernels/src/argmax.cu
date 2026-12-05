@@ -52,7 +52,8 @@ __global__ void argmax_kernel(const T* __restrict__ logits, int32_t* __restrict_
 template <class T>
 int32_t run_argmax(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
                    int32_t n_out, const void*, size_t, void*, size_t, void* stream) {
-    if (n_in != 1 || n_out != 1) return OI_ERR_INVALID_ARG;
+    if (n_in != 1 || n_out != 1 || in[0].dtype != DTypeOf<T>::value || out[0].dtype != OI_DTYPE_I32)
+        return OI_ERR_INVALID_ARG;
     const oi_tensor_t &logits = in[0], &ids = out[0];
     if (logits.ndim != 2 || !is_contiguous(logits) || !is_contiguous(ids) ||
         numel(ids) != logits.shape[0])
@@ -68,9 +69,7 @@ int32_t run_argmax(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_
 }  // namespace
 
 void register_argmax(Registry& r) {
-#define OI_REG(T, S)                                                          \
-    r.push_back(make_entry<DTypes<DTypeOf<T>::value>, DTypes<OI_DTYPE_I32>>( \
-        "argmax_" #S, "argmax", run_argmax<T>));
+#define OI_REG(T, S) r.push_back(make_entry("argmax_" #S, run_argmax<T>));
     OI_FOR_EACH_FLOAT(OI_REG)
 #undef OI_REG
 }

@@ -35,7 +35,7 @@ OpenInfer 是一个**用于真实 serving 的 LLM 推理框架**，同时要**�
 | **块存储** | 在内存区域上按固定大小切块；分配和回收；引用计数；租约；预留空块；为推测解码预留回滚能力 | 引用计数大于 0 或被租用的块不能被释放或覆盖；重复释放会被检测到；空块永不分配 |
 | **传输** | 在存储层级之间异步搬运一组块；返回完成事件 | 传输完成之前，源块和目标块都被钉住 |
 | **通信组** | 按组名（如 `"tp"`）为一组 rank 创建通信器、IPC 缓冲区 | 通信器由框架创建和销毁，算子只能使用 |
-| **算子调用** | 加载算子包；注册表；构造 `oi_context_t` 并调用算子 | 建图时检查算子已注册，且算子类型、dtype 符合元数据 |
+| **算子调用** | 按 Python 侧的算子声明加载算子包、查找算子；构造 `oi_context_t` 并调用算子 | 声明的算子必须在包里找到；建图时检查张量个数与 dtype 符合声明 |
 | **追踪** | 区间、瞬时事件、计数器；CPU 和 GPU 时间戳 | 某个类别关闭时，它的打点零开销 |
 
 调度器、KV 管理器、执行器、显存规划器、采样器等都是**组件**，可以被整体替换。每个原语的具体函数签名在 M0 实现时确定。
@@ -112,13 +112,20 @@ backends/cuda/        CUDA 后端
   include/openinfer/kernel_abi.h   算子 C ABI
   include/openinfer/runtime.h      运行时 shim（设备、显存、stream、event 等非计算调用）
   runtime/            运行时 shim 实现，Rust 编译期链接
-  kernels/            官方基础算子包，用 CMake 独立编译成 .so
+models/qwen3_5/kernels/  Qwen3.5 模型自带的算子包，用 CMake 独立编译成 .so
 docs/                 设计文档
 ```
 
-官方算子包目前和框架放在同一个仓库，但独立编译、独立加载；需要单独发布时再拆分。
+**框架本身不带任何算子**，也不在 Python 侧预先注册任何算子。算子全部由模型作者自己写、自己注册，算子包与模型放在一起，独立编译、运行时加载。
 
 所有 CUDA 相关代码放在 `cuda` feature 之后：关闭该 feature 时，框架中与 GPU 无关的部分（注册表、组合机制、显存规划算法、调度逻辑等）可以在没有 GPU 的机器上编译和测试。
+
+### 3.2 进程与线程模型
+
+- **一个 rank 一个进程，一个进程只用一张卡**：进程启动时按 local rank 选定 GPU，之后不再切换。多 rank 之间靠通信组（NCCL、IPC 缓冲区）协作，不共享进程。
+- **进程内只有一个设备线程调用 CUDA**：主线程在 Python 中建图，调用 `engine.serve()` 后转为设备线程，负责执行器驱动循环、算子发射和传输提交。arena、stream、event、算子实例都在这个线程上创建和使用。
+- **其他线程不碰 CUDA API**：HTTP 服务、tokenizer、调度器的 CPU 计算等放在其他线程，与设备线程之间通过通道和锁页暂存区交换数据。
+- **GPU 并发靠多条 stream，不靠多线程**：一个设备线程可以驱动多条 stream（计算、拷贝等），依赖用 event 显式表达；CPU 调度与 GPU 计算的重叠靠异步提交和双缓冲实现。
 
 ---
 
@@ -128,7 +135,7 @@ docs/                 设计文档
 |---|---|
 | 各种组件（调度、KV 策略、前缀索引、执行器、采样器、logits 处理器……） | **源码级**：实现 `openinfer-api` 的 trait，放在主仓库，或放在自己的仓库并构建自己的发行版 |
 | 传输、存储 | **源码级**同上；需要二进制扩展时，给 **NIXL 写后端插件**，经 `NixlTransport` / `NixlStorage` 组件接入 |
-| 算子 | **算子包**：遵循算子 C ABI，官方基础包 + 社区 / 私有包 |
+| 算子 | **算子包**：遵循算子 C ABI，由模型作者编写，并在 Python 侧声明每个算子 |
 
 整个系统只有**一套二进制 ABI：算子**。其余边界都是 Rust trait，按 semver 管理。
 
@@ -181,9 +188,20 @@ const oi_op_entry_t* oi_kernel_package(uint32_t abi_version, int32_t* count);
 ```
 
 - **算子是纯计算**：不分配显存、不创建 stream。workspace 由显存规划器统一分配；通信器、IPC 缓冲区、cuBLAS handle 等资源由框架创建，经 `oi_context_t` 传入。
-- **元数据**：每个条目声明注册名、**算子类型**、各输入输出的 **dtype**，以及**所需资源**（如需要 `"tp"` 通信组）。所需资源用于让框架创建对应资源，同时也让执行器识别通信算子。
-- **引用**：模型**按注册名引用**算子，名字可以在模型代码里按配置拼出（如 `f"gqa_attn_nh{nh}_hs{hs}_{arch}"`）。
-- **校验**：建图时只检查算子已注册、算子类型和 dtype 符合声明；**形状不做校验**，由注册名约定保证。以后如需形状校验（如 `accepts()` 回调），可追加在条目末尾，不影响已有算子包。
+- **算子包只提供「名字 → 函数」**：条目只有名字和 `run` / `workspace` / `init` / `destroy` 函数，不带任何描述信息。
+- **Python 侧的声明是唯一依据**：模型作者注册算子时写明名字、算子包路径、各输入输出的 dtype 和 attrs 的结构，Rust 按声明加载算子包、按名字找到实现。模型没用到的算子不会进入注册表。
+
+  ```python
+  rmsnorm = oi.register_op(
+      "rmsnorm_bf16",
+      package = "models/qwen3_5/kernels/build/libqwen35_kernels.so",
+      inputs  = [oi.bf16, oi.bf16], outputs = [oi.bf16],
+      attrs   = oi.Attrs(eps=oi.f32, weight_offset_one=oi.i32),
+  )
+  ```
+- **attrs**：按声明的字段顺序、C 结构体的自然对齐规则打包（标量 `i32/i64/u32/f32/f64/bool` 与定长数组）；没有 `struct_size` 头，算子应检查 `attrs_len == sizeof(结构体)`。
+- **校验**：声明的算子必须在包里找到；构建执行计划时检查张量个数与 dtype 符合声明；**形状不做校验**。
+- **CUDA Graph 约束**：`run` 只能往传入的 stream 上提交工作（不同步、不分配、不做同步拷贝），以便被捕获；每步都会变的值（序列长度、块表、位置等）必须放在显存张量里，形状和 attrs 会被固定进 graph。
 
 ---
 
@@ -275,7 +293,7 @@ oi.KVManager(
 - **双 micro-batch 重叠**（M4）：阶段切分由执行器决定，默认实现以声明了通信组的算子为边界切分，模型代码无需改动。
 
 ### 7.7 采样
-- `Sampler` 是组件槽位，内部调用采样算子（官方算子包提供 argmax、top-k / top-p 等），每个请求的采样参数以张量形式传入；支持返回 logprobs。
+- `Sampler` 是组件槽位，内部调用采样算子（由模型的算子包提供 argmax、top-k / top-p 等），每个请求的采样参数以张量形式传入；支持返回 logprobs。
 - **结构化输出**：`Sampler` 之前的 `LogitsProcessor` 链中的一种处理器，由语法引擎在 CPU 上计算掩码，与 GPU 前向重叠。
 - **推测解码**：跨调度、KV、执行三部分，以后作为这几个组件的组合实现；M0 / M1 不做，块存储预留回滚能力。
 
@@ -312,7 +330,7 @@ oi.KVManager(
 ```python
 import openinfer as oi
 
-oi.load_kernels("openinfer_kernels_cuda")          # 注册官方算子包
+gemm = oi.register_op("gemm_bf16_sm90", package="kernels/libllama_kernels.so", ...)  # 模型自己的算子
 par = oi.ParallelConfig(tp=4)
 
 class LlamaBlock(oi.Module):
@@ -342,7 +360,7 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 
 | 阶段 | 内容 | 验证的是什么 |
 |---|---|---|
-| **M0 骨架** | 7 项原语 + 组合机制；统一时间线追踪；算子 C ABI + 加载器 + 注册表；官方算子包（移植现有 kernel，含采样算子）；PyO3 建图；权重运行时切分；显存规划（N 可配，跑 N=1）；decode CUDA Graph 分桶；分页 KV；分开发射的调度器；`Sampler`；请求超时与取消；Rust HTTP 服务；单卡跑通 TinyLlama | 整条链路；结果和性能与现有 C++ 原型持平 |
+| **M0 骨架** | 7 项原语 + 组合机制；统一时间线追踪；算子 C ABI + 加载器 + 注册表；Qwen3.5 算子包（含采样算子）；PyO3 建图；权重运行时切分；显存规划（N 可配，跑 N=1）；decode CUDA Graph 分桶；分页 KV；分开发射的调度器；`Sampler`；请求超时与取消；Rust HTTP 服务；单卡跑通 Qwen3.5-4B（含多模态） | 整条链路；结果与 HuggingFace transformers 对齐 |
 | **M1 单机多卡** | `ParallelConfig` + 显式并行模块；NCCL 通信算子（验证 `oi_context_t`）；权重分片加载与预处理缓存；前缀索引 none / radix；合并式调度器（提取 `Scheduler` trait）；rank 故障检测 | 资源上下文与并行抽象；第一批提取出的组件 trait |
 | M2 PD 分离 | 传输 cuda_copy / nccl / NIXL；P、D 同 TP 的交接 | 传输原语与传输抽象 |
 | M3 分层缓存与共享 | 主机内存层级、NIXL 存储层级、全局命名、跨实例前缀共享 | 存储层级抽象 |
@@ -370,7 +388,7 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | `launch_argmax_last_token` | `Sampler` 的 greedy 实现 |
 | `LLM::load_safetensor` / `bind_parameter_slice` | 权重加载（M1 增加按 rank 分片与预处理缓存） |
 | `model/modules/*` | Python 显式并行模块 |
-| `kernel/*` | `backends/cuda/kernels`（显式实例化 + C ABI 导出） |
+| `kernel/*` | 模型自带的算子包（显式实例化 + C ABI 导出） |
 | `tokenizer/*` | Rust 服务层 tokenizer |
 
 ---
@@ -401,9 +419,10 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 二进制 ABI 只有算子一套 | 算子数量多、编译慢，需要独立分发；传输和存储交给 NIXL |
 | 传输 / 存储的二进制扩展走 NIXL | NIXL 已有 UCX、GDS、Mooncake 等后端和插件机制，主流推理框架都在用 |
 | 算子 ABI 带 `oi_context_t` 与可选 `init` / `destroy` | 通信器、IPC 缓冲区、cuBLAS handle 等资源需要由框架创建 |
-| 模型按注册名引用算子；只校验类型和 dtype | 保持显式与简单；以后可追加形状校验而不破坏兼容 |
+| 框架不带算子；算子由模型作者在 Python 侧声明，算子包只提供「名字 → 函数」 | 声明与模型放在一起，唯一依据清楚；只加载模型用到的算子 |
 | 显式并行模块 + `ParallelConfig` | 算子按形状特化，切分后的形状必须显式可见；不引入切分推导器 |
 | PyO3 进程内建图，Rust 负责服务 | 开发调试顺手，请求路径上没有 GIL |
+| 一个 rank 一个进程、一张卡；进程内只有设备线程调用 CUDA | 各 rank 建图互不抢 GIL；rank 故障时整进程退出；CUDA 当前设备不用来回切换 |
 | `KvLayout` 与 `PrefixIndex` 分开 | 分页和 radix tree 回答的是不同问题，可以组合 |
 | 采样是组件，结构化输出是 logits 处理器链 | 每个请求参数不同、语法掩码每步变化，不适合固化在模型图或内核中 |
 | M0 分开发射 P/D，M1 加合并式调度器 | M0 便于与原型对照；合并式作为第二种实现，触发 trait 提取 |

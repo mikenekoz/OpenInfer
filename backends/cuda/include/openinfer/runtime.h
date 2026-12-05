@@ -32,6 +32,7 @@ const char* oirt_error_string(int32_t code);
 int32_t oirt_device_count(int32_t* count);
 int32_t oirt_device_info(int32_t device, oirt_device_info_t* info);
 int32_t oirt_set_device(int32_t device);               /* applies to the calling thread */
+int32_t oirt_get_device(int32_t* device);              /* the calling thread's device */
 int32_t oirt_device_synchronize(void);
 int32_t oirt_mem_info(uint64_t* free_bytes, uint64_t* total_bytes);   /* current device */
 

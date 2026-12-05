@@ -1,5 +1,9 @@
 /* OpenInfer kernel C ABI (draft).
  *
+ * The framework ships no kernels. Model authors write their own kernel packages and declare
+ * every kernel on the Python side (name, package path, input / output dtypes, attrs layout).
+ * A package only maps names to functions; the Python declaration is the source of truth.
+ *
  * Rules:
  *   - Every struct starts with struct_size; new fields are only appended at the end
  *     (exception: oi_tensor_t is passed as an array on the hot path and stays compact,
@@ -7,6 +11,15 @@
  *   - Every kernel package exports oi_abi_version() and oi_kernel_package().
  *   - Kernels never allocate device memory or create streams; the resources they need are
  *     created by the framework and passed in through oi_context_t.
+ *   - attrs is a plain C struct whose layout is declared on the Python side (fields in
+ *     declaration order, natural C alignment). It has no struct_size header; a kernel should
+ *     check attrs_len == sizeof(its attrs struct).
+ *
+ * CUDA Graph rules (decode steps are captured once at startup and replayed):
+ *   - run() may only enqueue work on the given stream: no synchronization, no allocation,
+ *     no blocking copies. It must be safe to call while the stream is being captured.
+ *   - Anything that changes from step to step (sequence lengths, block tables, positions,
+ *     ...) must be read from device tensors. Shapes and attrs are frozen into the graph.
  */
 #ifndef OPENINFER_KERNEL_ABI_H
 #define OPENINFER_KERNEL_ABI_H
@@ -67,7 +80,7 @@ typedef struct oi_comm oi_comm_t;   /* communicator created by the framework; op
 
 typedef struct {
     uint32_t   struct_size;
-    oi_comm_t* comm;       /* created from the communication group the module declares */
+    oi_comm_t* comm;       /* created from the communication group the op declares */
     void*      op_state;   /* private state returned by the kernel's init */
     /* append only */
 } oi_context_t;
@@ -93,21 +106,14 @@ typedef size_t  (*oi_workspace_fn)(const oi_tensor_t* max_inputs, int32_t n_inpu
 typedef int32_t (*oi_init_fn)(const oi_init_args_t* args, void** op_state);
 typedef void    (*oi_destroy_fn)(void* op_state);
 
-/* One registered kernel */
+/* One kernel in a package: a name and its functions */
 typedef struct {
     uint32_t        struct_size;
-    const char*     name;          /* registered name models refer to, e.g. "rmsnorm_bf16" */
-    const char*     op_type;       /* kernel type, e.g. "rmsnorm" */
+    const char*     name;          /* the name the Python declaration refers to */
     oi_op_fn        run;
     oi_workspace_fn workspace;     /* may be NULL, meaning 0 bytes */
     oi_init_fn      init;          /* may be NULL */
     oi_destroy_fn   destroy;       /* may be NULL */
-    const int32_t*  input_dtypes;  /* n_inputs entries, by position, OI_DTYPE_* */
-    int32_t         n_inputs;
-    const int32_t*  output_dtypes; /* n_outputs entries */
-    int32_t         n_outputs;
-    const char* const* resources;  /* required resources, e.g. "comm:tp"; may be NULL */
-    int32_t         n_resources;
     /* append only */
 } oi_op_entry_t;
 

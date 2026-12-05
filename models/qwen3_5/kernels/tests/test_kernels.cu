@@ -1,6 +1,6 @@
-// Kernel package smoke test: dlopen the package, look kernels up by registered name and
-// compare against CPU reference implementations.
-// Usage: test_kernels <path to libopeninfer_kernels_cuda.so>
+// Kernel package smoke test: dlopen the package, look kernels up by name and compare against
+// CPU reference implementations.
+// Usage: test_kernels <path to libqwen35_kernels.so>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -15,7 +15,12 @@
 #include <vector>
 
 #include "openinfer/kernel_abi.h"
-#include "openinfer/op_attrs.h"
+
+// Mirrors RmsNormAttrs in src/rmsnorm.cu
+struct RmsNormAttrs {
+    float eps;
+    int32_t weight_offset_one;
+};
 
 #define CHECK_CUDA(x)                                                                    \
     do {                                                                                 \
@@ -150,7 +155,7 @@ template <class T> static void test_rmsnorm() {
     const int64_t rows = 7, h = 2560;
     auto x = rounded<T>(randn(rows * h, 1)), w = rounded<T>(randn(h, 2));
     DevBuf<T> dx(to_dev_type<T>(x)), dw(to_dev_type<T>(w)), dy(rows * h);
-    oi_rmsnorm_attrs_t a{sizeof(a), 1e-6f, 1};
+    RmsNormAttrs a{1e-6f, 1};
     run(e, {tensor(dx.ptr, {rows, h}, Host<T>::code), tensor(dw.ptr, {h}, Host<T>::code)},
         {tensor(dy.ptr, {rows, h}, Host<T>::code)}, &a, sizeof(a));
     std::vector<float> want(rows * h);
@@ -269,8 +274,7 @@ int main(int argc, char** argv) {
     std::printf("kernel package exports %d kernels\n", count);
     for (int32_t i = 0; i < count; ++i) {
         const oi_op_entry_t& e = entries[i];
-        if (e.struct_size < sizeof(oi_op_entry_t) || !e.name || !e.op_type || !e.run ||
-            e.n_inputs <= 0 || !e.input_dtypes || e.n_outputs <= 0 || !e.output_dtypes) {
+        if (e.struct_size < sizeof(oi_op_entry_t) || !e.name || !e.run) {
             std::printf("  FAIL  entry %d has incomplete metadata\n", i);
             ++g_failures;
             continue;

@@ -1,5 +1,5 @@
-// Entry point of the official base kernel package: collects the entries of every kernel
-// file and exports the two C ABI symbols.
+// Entry point of the Qwen3.5 kernel package: collects the entries of every kernel file and
+// exports the two C ABI symbols.
 #include <vector>
 
 #include "openinfer/kernel_abi.h"

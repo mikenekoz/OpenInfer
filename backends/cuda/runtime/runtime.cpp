@@ -39,6 +39,13 @@ int32_t oirt_device_info(int32_t device, oirt_device_info_t* info) {
 
 int32_t oirt_set_device(int32_t device) { return rc(cudaSetDevice(device)); }
 
+int32_t oirt_get_device(int32_t* device) {
+    int d = 0;
+    cudaError_t e = cudaGetDevice(&d);
+    *device = d;
+    return rc(e);
+}
+
 int32_t oirt_device_synchronize(void) { return rc(cudaDeviceSynchronize()); }
 
 int32_t oirt_mem_info(uint64_t* free_bytes, uint64_t* total_bytes) {

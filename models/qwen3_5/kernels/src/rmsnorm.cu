@@ -1,13 +1,20 @@
 // rmsnorm_{f32,f16,bf16}
 //   inputs: x [..., h], w [h]        outputs: y [..., h] (same shape as x)
-//   attrs: oi_rmsnorm_attrs_t
+//   attrs: RmsNormAttrs
 #include "common.cuh"
-#include "openinfer/op_attrs.h"
 
 namespace oi {
 namespace {
 
 constexpr int kThreads = 256;
+
+// Python declaration: oi.Attrs(eps=oi.f32, weight_offset_one=oi.i32)
+// y = x / sqrt(mean(x^2) + eps) * (w + (weight_offset_one ? 1 : 0)); Qwen3.5 stores
+// zero-centered RMSNorm weights, so it sets weight_offset_one.
+struct RmsNormAttrs {
+    float eps;
+    int32_t weight_offset_one;
+};
 
 template <class T>
 __global__ void rmsnorm_kernel(const T* __restrict__ x, const T* __restrict__ w, T* __restrict__ y,
@@ -32,9 +39,10 @@ template <class T>
 int32_t run_rmsnorm(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
                     int32_t n_out, const void* attrs, size_t attrs_len, void*, size_t,
                     void* stream) {
-    if (n_in != 2 || n_out != 1 || attrs == nullptr || attrs_len < sizeof(oi_rmsnorm_attrs_t))
+    if (n_in != 2 || n_out != 1 || attrs == nullptr || attrs_len != sizeof(RmsNormAttrs) ||
+        !dtypes_are(in, n_in, DTypeOf<T>::value) || !dtypes_are(out, n_out, DTypeOf<T>::value))
         return OI_ERR_INVALID_ARG;
-    const auto& a = *static_cast<const oi_rmsnorm_attrs_t*>(attrs);
+    const auto& a = *static_cast<const RmsNormAttrs*>(attrs);
     const oi_tensor_t &x = in[0], &w = in[1], &y = out[0];
     const int64_t h = last_dim(x);
     if (h <= 0 || w.ndim != 1 || w.shape[0] != h || numel(y) != numel(x) || !is_contiguous(x) ||
@@ -52,9 +60,7 @@ int32_t run_rmsnorm(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi
 }  // namespace
 
 void register_rmsnorm(Registry& r) {
-#define OI_REG(T, S)                                                                         \
-    r.push_back(make_entry<DTypes<DTypeOf<T>::value, DTypeOf<T>::value>, DTypes<DTypeOf<T>::value>>( \
-        "rmsnorm_" #S, "rmsnorm", run_rmsnorm<T>));
+#define OI_REG(T, S) r.push_back(make_entry("rmsnorm_" #S, run_rmsnorm<T>));
     OI_FOR_EACH_FLOAT(OI_REG)
 #undef OI_REG
 }

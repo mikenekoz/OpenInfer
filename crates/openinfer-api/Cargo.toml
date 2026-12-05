@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 half.workspace = true
+thiserror.workspace = true

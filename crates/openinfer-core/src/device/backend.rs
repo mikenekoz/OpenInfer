@@ -4,8 +4,7 @@
 //! - Without it: a device simulated in host memory with the exact same API, so the layers
 //!   above can be tested on machines without a GPU.
 //!
-//! Only the few functions the kernel needs live here, added on demand; stream / event wrappers
-//! come with the corresponding primitive.
+//! Only the few functions the kernel needs live here, added on demand.
 
 use std::fmt;
 
@@ -37,6 +36,11 @@ impl fmt::Display for BackendError {
 impl std::error::Error for BackendError {}
 
 pub type Result<T> = std::result::Result<T, BackendError>;
+
+/// Opaque stream handle (`cudaStream_t`); null is the default stream.
+pub type RawStream = *mut std::ffi::c_void;
+/// Opaque event handle (`cudaEvent_t`).
+pub type RawEvent = *mut std::ffi::c_void;
 
 pub use imp::*;
 
@@ -82,6 +86,13 @@ mod imp {
     /// Set the calling thread's current device.
     pub fn set_device(ordinal: u32) -> Result<()> {
         check("cudaSetDevice", unsafe { sys::oirt_set_device(ordinal as i32) })
+    }
+
+    /// The calling thread's current device.
+    pub fn current_device() -> Result<u32> {
+        let mut d = 0;
+        check("cudaGetDevice", unsafe { sys::oirt_get_device(&mut d) })?;
+        Ok(d as u32)
     }
 
     pub fn device_synchronize() -> Result<()> {
@@ -132,6 +143,73 @@ mod imp {
         check("cudaMemcpyAsync", sys::oirt_memcpy_async(dst as *mut c_void, src as *const c_void, bytes, null))?;
         check("cudaStreamSynchronize", sys::oirt_stream_synchronize(null))
     }
+
+    pub fn stream_create() -> Result<RawStream> {
+        let mut s: *mut c_void = std::ptr::null_mut();
+        check("cudaStreamCreateWithFlags", unsafe { sys::oirt_stream_create(&mut s) })?;
+        Ok(s)
+    }
+
+    /// # Safety
+    /// `s` must come from [`stream_create`] and must not be used afterwards.
+    pub unsafe fn stream_destroy(s: RawStream) -> Result<()> {
+        check("cudaStreamDestroy", sys::oirt_stream_destroy(s))
+    }
+
+    /// # Safety
+    /// `s` must be a live stream.
+    pub unsafe fn stream_synchronize(s: RawStream) -> Result<()> {
+        check("cudaStreamSynchronize", sys::oirt_stream_synchronize(s))
+    }
+
+    /// # Safety
+    /// `s` and `e` must be live.
+    pub unsafe fn stream_wait_event(s: RawStream, e: RawEvent) -> Result<()> {
+        check("cudaStreamWaitEvent", sys::oirt_stream_wait_event(s, e))
+    }
+
+    pub fn event_create(timing: bool) -> Result<RawEvent> {
+        let mut e: *mut c_void = std::ptr::null_mut();
+        check("cudaEventCreateWithFlags", unsafe { sys::oirt_event_create(&mut e, timing as i32) })?;
+        Ok(e)
+    }
+
+    /// # Safety
+    /// `e` must come from [`event_create`] and must not be used afterwards.
+    pub unsafe fn event_destroy(e: RawEvent) -> Result<()> {
+        check("cudaEventDestroy", sys::oirt_event_destroy(e))
+    }
+
+    /// # Safety
+    /// `e` and `s` must be live.
+    pub unsafe fn event_record(e: RawEvent, s: RawStream) -> Result<()> {
+        check("cudaEventRecord", sys::oirt_event_record(e, s))
+    }
+
+    /// `Ok(true)` once all work captured by the last record has completed.
+    ///
+    /// # Safety
+    /// `e` must be live.
+    pub unsafe fn event_query(e: RawEvent) -> Result<bool> {
+        match sys::oirt_event_query(e) {
+            sys::OIRT_NOT_READY => Ok(false),
+            code => check("cudaEventQuery", code).map(|_| true),
+        }
+    }
+
+    /// # Safety
+    /// `e` must be live.
+    pub unsafe fn event_synchronize(e: RawEvent) -> Result<()> {
+        check("cudaEventSynchronize", sys::oirt_event_synchronize(e))
+    }
+
+    /// # Safety
+    /// Both events must be live, created with timing, and recorded.
+    pub unsafe fn event_elapsed_ms(start: RawEvent, end: RawEvent) -> Result<f32> {
+        let mut ms = 0.0;
+        check("cudaEventElapsedTime", sys::oirt_event_elapsed_ms(&mut ms, start, end))?;
+        Ok(ms)
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -178,8 +256,19 @@ mod imp {
         })
     }
 
+    thread_local! {
+        // like CUDA: every thread starts on device 0
+        static CURRENT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
     pub fn set_device(ordinal: u32) -> Result<()> {
-        device_info(ordinal).map(|_| ())
+        device_info(ordinal)?;
+        CURRENT.with(|c| c.set(ordinal));
+        Ok(())
+    }
+
+    pub fn current_device() -> Result<u32> {
+        Ok(CURRENT.with(|c| c.get()))
     }
 
     pub fn device_synchronize() -> Result<()> {
@@ -250,5 +339,72 @@ mod imp {
     pub unsafe fn memcpy(dst: u64, src: u64, bytes: u64) -> Result<()> {
         std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize);
         Ok(())
+    }
+
+    // Fake streams run everything synchronously: a stream is just a non-null token, and an
+    // event remembers when it was last recorded.
+
+    pub fn stream_create() -> Result<RawStream> {
+        Ok(std::ptr::NonNull::<u8>::dangling().as_ptr().cast())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn stream_destroy(_s: RawStream) -> Result<()> {
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn stream_synchronize(_s: RawStream) -> Result<()> {
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn stream_wait_event(_s: RawStream, _e: RawEvent) -> Result<()> {
+        Ok(())
+    }
+
+    type FakeEvent = Mutex<Option<std::time::Instant>>;
+
+    pub fn event_create(_timing: bool) -> Result<RawEvent> {
+        Ok(Box::into_raw(Box::new(FakeEvent::new(None))).cast())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn event_destroy(e: RawEvent) -> Result<()> {
+        drop(Box::from_raw(e.cast::<FakeEvent>()));
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn event_record(e: RawEvent, _s: RawStream) -> Result<()> {
+        *(*e.cast::<FakeEvent>()).lock().unwrap() = Some(std::time::Instant::now());
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn event_query(_e: RawEvent) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn event_synchronize(_e: RawEvent) -> Result<()> {
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn event_elapsed_ms(start: RawEvent, end: RawEvent) -> Result<f32> {
+        let t = |e: RawEvent| *(*e.cast::<FakeEvent>()).lock().unwrap();
+        match (t(start), t(end)) {
+            (Some(a), Some(b)) => Ok(b.saturating_duration_since(a).as_secs_f32() * 1e3),
+            _ => Err(err("cudaEventElapsedTime", "event not recorded")),
+        }
     }
 }

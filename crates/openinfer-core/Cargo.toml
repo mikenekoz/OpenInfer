@@ -14,3 +14,7 @@ cuda = ["dep:openinfer-cuda-sys", "openinfer-cuda-sys/cuda"]
 openinfer-api.workspace = true
 openinfer-cuda-sys = { workspace = true, optional = true }
 thiserror.workspace = true
+libloading.workspace = true
+
+[dev-dependencies]
+half.workspace = true

@@ -13,12 +13,11 @@ crates/
   openinfer-python/   PyO3 绑定（Python 模块 openinfer._core）
 python/openinfer/     Python 包
 crates/openinfer-cuda-sys/  CUDA 运行时 shim 的 FFI 声明（cuda feature）
-backends/cuda/        CUDA 后端
+backends/cuda/        CUDA 后端（框架不带算子）
   include/openinfer/kernel_abi.h   算子 C ABI
   include/openinfer/runtime.h      运行时 shim C 接口（设备、显存、stream、event）
   runtime/            运行时 shim 实现，由 Rust 编译期链接
-  kernels/            官方基础算子包，独立编译成 .so，运行时加载
-  tests/              算子测试
+models/qwen3_5/kernels/  Qwen3.5 模型自带的算子包，独立编译成 .so，运行时加载
 scripts/remote.sh     同步到 GPU 机器并执行命令
 docs/                 设计文档
 ```
@@ -35,8 +34,8 @@ pip install maturin
 maturin develop
 
 # 算子包
-cmake -S backends/cuda -B backends/cuda/build && cmake --build backends/cuda/build
-backends/cuda/build/test_kernels backends/cuda/build/libopeninfer_kernels_cuda.so
+cmake -S models/qwen3_5/kernels -B models/qwen3_5/kernels/build && cmake --build models/qwen3_5/kernels/build
+models/qwen3_5/kernels/build/test_kernels models/qwen3_5/kernels/build/libqwen35_kernels.so
 
 # 在 GPU 机器上编译并测试算子包
 scripts/remote.sh kernels

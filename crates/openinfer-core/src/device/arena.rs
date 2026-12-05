@@ -86,13 +86,13 @@ pub struct DeviceArena {
 }
 
 impl DeviceArena {
-    /// Reserve `free device memory × fraction` bytes, rounded down to 256 bytes. Call at most once
-    /// per device per process.
+    /// Reserve `free device memory × fraction` bytes, rounded down to 256 bytes. Called once,
+    /// on the device thread, after [`super::select`].
     pub fn reserve(device: u32, fraction: f64) -> Result<Arc<Self>> {
         if !(fraction > 0.0 && fraction <= 1.0) {
             return Err(ArenaError::InvalidFraction(fraction));
         }
-        backend::set_device(device)?;
+        super::debug_assert_current(device);
         let (free, _) = backend::mem_info()?;
         let bytes = ((free as f64 * fraction) as u64) / DEFAULT_ALIGN * DEFAULT_ALIGN;
         Self::with_capacity(device, bytes)
@@ -103,7 +103,7 @@ impl DeviceArena {
         if bytes == 0 {
             return Err(ArenaError::ZeroSize { tag: MemTag::Runtime });
         }
-        backend::set_device(device)?;
+        super::debug_assert_current(device);
         // SAFETY: released exactly once, in Drop
         let base = unsafe { backend::device_malloc(bytes)? };
         Ok(Arc::new(Self { device, base, carver: Mutex::new(Carver::new(base, bytes)) }))
@@ -141,10 +141,9 @@ impl DeviceArena {
 
 impl Drop for DeviceArena {
     fn drop(&mut self) {
-        // The last region handle is gone; wait for in-flight device work, then free the memory
-        let r = backend::set_device(self.device)
-            .and_then(|_| backend::device_synchronize())
-            .and_then(|_| unsafe { backend::device_free(self.base) });
+        // The last region handle is gone (at shutdown); wait for in-flight device work, then
+        // free the memory. The process only ever uses this one device.
+        let r = backend::device_synchronize().and_then(|_| unsafe { backend::device_free(self.base) });
         if let Err(e) = r {
             eprintln!("openinfer: failed to free the device arena of device {}: {e}", self.device);
         }

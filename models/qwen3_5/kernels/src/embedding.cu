@@ -25,7 +25,9 @@ __global__ void embedding_kernel(const int32_t* __restrict__ ids, const T* __res
 template <class T>
 int32_t run_embedding(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
                       int32_t n_out, const void*, size_t, void*, size_t, void* stream) {
-    if (n_in != 2 || n_out != 1) return OI_ERR_INVALID_ARG;
+    if (n_in != 2 || n_out != 1 || in[0].dtype != OI_DTYPE_I32 ||
+        in[1].dtype != DTypeOf<T>::value || out[0].dtype != DTypeOf<T>::value)
+        return OI_ERR_INVALID_ARG;
     const oi_tensor_t &ids = in[0], &table = in[1], &y = out[0];
     if (table.ndim != 2 || !is_contiguous(ids) || !is_contiguous(table) || !is_contiguous(y))
         return OI_ERR_INVALID_ARG;
@@ -41,9 +43,7 @@ int32_t run_embedding(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, 
 }  // namespace
 
 void register_embedding(Registry& r) {
-#define OI_REG(T, S)                                                               \
-    r.push_back(make_entry<DTypes<OI_DTYPE_I32, DTypeOf<T>::value>, DTypes<DTypeOf<T>::value>>( \
-        "embedding_" #S, "embedding", run_embedding<T>));
+#define OI_REG(T, S) r.push_back(make_entry("embedding_" #S, run_embedding<T>));
     OI_FOR_EACH_FLOAT(OI_REG)
 #undef OI_REG
 }

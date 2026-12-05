@@ -17,4 +17,5 @@ openinfer-api      = { path = "crates/openinfer-api" }
 openinfer-cuda-sys = { path = "crates/openinfer-cuda-sys" }
 openinfer-core     = { path = "crates/openinfer-core" }
 half      = "2"
+libloading = "0.8"
 thiserror = "2"

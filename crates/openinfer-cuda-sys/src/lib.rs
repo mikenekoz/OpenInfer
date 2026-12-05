@@ -29,6 +29,7 @@ mod ffi {
         pub fn oirt_device_count(count: *mut i32) -> i32;
         pub fn oirt_device_info(device: i32, info: *mut oirt_device_info_t) -> i32;
         pub fn oirt_set_device(device: i32) -> i32;
+        pub fn oirt_get_device(device: *mut i32) -> i32;
         pub fn oirt_device_synchronize() -> i32;
         pub fn oirt_mem_info(free_bytes: *mut u64, total_bytes: *mut u64) -> i32;
 
