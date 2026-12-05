@@ -45,7 +45,7 @@ fn fixture(op: &str, define: Option<&str>) -> PathBuf {
 }
 
 fn decl(op: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSchema) -> OpDecl {
-    OpDecl { name: name.into(), source: source(op), inputs: inputs.into(), outputs: outputs.into(), attrs }
+    OpDecl { name: name.into(), source: source(op), inputs: inputs.into(), outputs: outputs.into(), attrs, inplace: vec![] }
 }
 
 fn add_decl() -> OpDecl {
@@ -236,6 +236,10 @@ fn registration_rules() {
     // the same name and library with another signature is a conflict
     let mut other = add_decl();
     other.inputs = vec![DType::F16, DType::F16];
+    assert!(matches!(reg.register_library(other, &lib), Err(OpError::ConflictingDecl { .. })));
+    // ... and so is another inplace declaration
+    let mut other = add_decl();
+    other.inplace = vec![(0, 0)];
     assert!(matches!(reg.register_library(other, &lib), Err(OpError::ConflictingDecl { .. })));
 
     let err = reg.register_library(add_decl(), Path::new("/nonexistent/x.so")).unwrap_err();

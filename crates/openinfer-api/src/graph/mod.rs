@@ -123,6 +123,14 @@ impl Graph {
         })
     }
 
+    /// The tensor whose memory `id` uses: itself, or the tensor a view looks into.
+    pub fn root(&self, id: TensorId) -> TensorId {
+        match self.tensors[id].kind {
+            TensorKind::View { of, .. } => of,
+            _ => id,
+        }
+    }
+
     /// Symbols any shape uses.
     pub fn symbols(&self) -> Vec<Sym> {
         let mut out: Vec<Sym> = self
@@ -182,6 +190,36 @@ impl Graph {
     }
 }
 
+impl Graph {
+    /// An upper bound of every tensor's shape over all steps with `1 <= symbol <= max` (a
+    /// step has at least one token and one sequence; a vision graph runs on at least one
+    /// patch). Computed per dimension with interval arithmetic, so it holds for shapes like
+    /// `T - B` too, where putting in the maximum of every symbol would come out too small.
+    pub fn max_shapes(&self, max: &Bindings) -> Result<Vec<Vec<i64>>, GraphError> {
+        let min = Bindings { t: max.t.map(|_| 1), b: max.b.map(|_| 1), p: max.p.map(|_| 1) };
+        self.tensors
+            .iter()
+            .enumerate()
+            .map(|(id, t)| {
+                let err = |message: String| GraphError::Tensor { id, message };
+                let shape: Vec<i64> = t
+                    .shape
+                    .iter()
+                    .map(|d| {
+                        let (_, hi) = d.range(&min, max).map_err(|e| err(e.to_string()))?;
+                        if hi < 0 {
+                            return Err(err(format!("dimension {d} is negative for every step")));
+                        }
+                        Ok(hi)
+                    })
+                    .collect::<Result<_, _>>()?;
+                numel(&shape).ok_or_else(|| err(format!("shape {shape:?} is too large")))?;
+                Ok(shape)
+            })
+            .collect()
+    }
+}
+
 fn numel(shape: &[i64]) -> Option<i64> {
     shape.iter().try_fold(1i64, |acc, &d| acc.checked_mul(d))
 }
@@ -207,6 +245,9 @@ struct RawOp {
     inputs: Vec<String>,
     outputs: Vec<String>,
     attrs: Vec<(String, RawAttrType)>,
+    /// `[[output, input], ...]`
+    #[serde(default)]
+    inplace: Vec<(usize, usize)>,
 }
 
 /// `"f32"` or `["i32", 3]`
@@ -297,12 +338,26 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             .ok_or_else(|| err(format!("attrs field {name:?} has an unknown type")))?;
             fields.push((name.clone(), ty));
         }
+        let (mut outs, mut ins) = (HashSet::new(), HashSet::new());
+        for &(o, i) in &op.inplace {
+            if o >= op.outputs.len() || i >= op.inputs.len() {
+                return Err(err(format!(
+                    "inplace pair (output {o}, input {i}) is out of range ({} outputs, {} inputs)",
+                    op.outputs.len(),
+                    op.inputs.len()
+                )));
+            }
+            if !outs.insert(o) || !ins.insert(i) {
+                return Err(err(format!("inplace pair (output {o}, input {i}) reuses an output or input of another pair")));
+            }
+        }
         ops.push(OpDecl {
             inputs: dtypes(&op.inputs)?,
             outputs: dtypes(&op.outputs)?,
             attrs: AttrSchema::new(fields).map_err(|e| err(e.to_string()))?,
             name: op.name,
             source: op.source,
+            inplace: op.inplace,
         });
     }
 

@@ -101,10 +101,48 @@ impl Expr {
                         if y == 0 {
                             return Err(ExprError::DivByZero(self.to_string()));
                         }
-                        x.checked_div_euclid(y)
+                        floor_div(x, y)
                     }
                 };
                 v.ok_or_else(|| ExprError::Overflow(self.to_string()))
+            }
+        }
+    }
+
+    /// Smallest and largest value over every binding with each symbol in `[lo, hi]`.
+    ///
+    /// Interval arithmetic: exact for each operation on its own, possibly loose for the whole
+    /// expression (`T - T` gives `[lo - hi, hi - lo]`, not 0), but never too narrow, so the
+    /// upper end is a safe size bound. Fails if a divisor's range contains 0.
+    pub fn range(&self, lo: &Bindings, hi: &Bindings) -> Result<(i64, i64), ExprError> {
+        match self {
+            Expr::Int(v) => Ok((*v, *v)),
+            Expr::Sym(s) => {
+                let l = lo.get(*s).ok_or(ExprError::Unbound(s.name()))?;
+                let h = hi.get(*s).ok_or(ExprError::Unbound(s.name()))?;
+                Ok((l.min(h), l.max(h)))
+            }
+            Expr::Bin(op, l, r) => {
+                let ((a0, a1), (b0, b1)) = (l.range(lo, hi)?, r.range(lo, hi)?);
+                let overflow = || ExprError::Overflow(self.to_string());
+                match op {
+                    BinOp::Add => Ok((a0.checked_add(b0).ok_or_else(overflow)?, a1.checked_add(b1).ok_or_else(overflow)?)),
+                    BinOp::Sub => Ok((a0.checked_sub(b1).ok_or_else(overflow)?, a1.checked_sub(b0).ok_or_else(overflow)?)),
+                    BinOp::Mul | BinOp::FloorDiv => {
+                        if *op == BinOp::FloorDiv && b0 <= 0 && 0 <= b1 {
+                            return Err(ExprError::DivByZero(self.to_string()));
+                        }
+                        // both are monotonic in each argument over these boxes (the divisor
+                        // keeps one sign), so the extremes are at the corners
+                        let f = |x: i64, y: i64| match op {
+                            BinOp::Mul => x.checked_mul(y),
+                            _ => floor_div(x, y),
+                        };
+                        let corners = [f(a0, b0), f(a0, b1), f(a1, b0), f(a1, b1)];
+                        let corners: Vec<i64> = corners.into_iter().collect::<Option<_>>().ok_or_else(overflow)?;
+                        Ok((*corners.iter().min().unwrap(), *corners.iter().max().unwrap()))
+                    }
+                }
             }
         }
     }
@@ -128,6 +166,13 @@ impl Expr {
             }
         }
     }
+}
+
+/// Python's `//`: rounds toward negative infinity (`7 // -2 == -4`). `None` on overflow
+/// (`i64::MIN // -1`); `y` must not be 0.
+fn floor_div(x: i64, y: i64) -> Option<i64> {
+    let q = x.checked_div(y)?;
+    Some(if x % y != 0 && (x < 0) != (y < 0) { q - 1 } else { q })
 }
 
 impl fmt::Display for Expr {
@@ -266,6 +311,50 @@ mod tests {
         assert_eq!(e.to_string(), "((T*2)+(B//3))");
         assert_eq!(Expr::parse(&e.to_string()).unwrap(), e);
         assert_eq!(e.symbols(), vec![Sym::T, Sym::B]);
+    }
+
+    #[test]
+    fn floor_division_matches_python() {
+        // (x, y, x // y in Python)
+        for (x, y, want) in [(7, 2, 3), (-7, 2, -4), (7, -2, -4), (-7, -2, 3), (-6, -2, 3), (6, -4, -2), (0, -3, 0)] {
+            assert_eq!(floor_div(x, y), Some(want), "{x} // {y}");
+            let text = if y > 0 { format!("T//{y}") } else { format!("T//(0-{})", -y) };
+            let e = Expr::parse(&text).unwrap();
+            assert_eq!(e.eval(&Bindings { t: Some(x), ..Default::default() }).unwrap(), want, "{e} at T={x}");
+        }
+        assert_eq!(floor_div(i64::MIN, -1), None);
+    }
+
+    #[test]
+    fn ranges_bound_every_binding() {
+        let lo = Bindings { t: Some(1), b: Some(1), p: Some(1) };
+        let hi = Bindings { t: Some(8192), b: Some(256), p: Some(4) };
+        let range = |s: &str| Expr::parse(s).unwrap().range(&lo, &hi).unwrap();
+        assert_eq!(range("T"), (1, 8192));
+        assert_eq!(range("T-B"), (1 - 256, 8192 - 1)); // larger than T_max - B_max = 7936
+        assert_eq!(range("T*2+1"), (3, 16385));
+        assert_eq!(range("(0-1)*T"), (-8192, -1));
+        assert_eq!(range("T//B"), (0, 8192));
+        assert_eq!(range("T//(0-B)"), (-8192, -1));
+        assert_eq!(range("(T-B)*(T-B)"), (-255 * 8191, 8191 * 8191));
+        assert!(matches!(Expr::parse("T//(B-1)").unwrap().range(&lo, &hi), Err(ExprError::DivByZero(_))));
+        assert!(matches!(Expr::parse("T").unwrap().range(&Bindings::default(), &hi), Err(ExprError::Unbound("T"))));
+
+        // brute force: every value of a small grid lies inside the range
+        let exprs = ["T-B", "T//B*B", "(T+3)//(B+1)-P", "T*B-(T//2)*P", "(T-B)*(P-3)", "T//(P-5)"];
+        let (lo, hi) = (Bindings { t: Some(1), b: Some(1), p: Some(1) }, Bindings { t: Some(9), b: Some(4), p: Some(4) });
+        for text in exprs {
+            let e = Expr::parse(text).unwrap();
+            let (l, h) = e.range(&lo, &hi).unwrap();
+            for t in 1..=9 {
+                for b in 1..=4 {
+                    for p in 1..=4 {
+                        let v = e.eval(&Bindings { t: Some(t), b: Some(b), p: Some(p) }).unwrap();
+                        assert!(l <= v && v <= h, "{text} at T={t} B={b} P={p}: {v} not in [{l}, {h}]");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

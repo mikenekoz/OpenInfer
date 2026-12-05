@@ -85,7 +85,8 @@ impl OpRegistry {
 
         let key = (path.clone(), decl.name.clone());
         if let Some(def) = self.ops.get(&key) {
-            let same = def.decl.inputs == decl.inputs && def.decl.outputs == decl.outputs && def.decl.attrs == decl.attrs;
+            let d = &def.decl;
+            let same = d.inputs == decl.inputs && d.outputs == decl.outputs && d.attrs == decl.attrs && d.inplace == decl.inplace;
             return if same { Ok(def.clone()) } else { Err(OpError::ConflictingDecl { name: decl.name, path }) };
         }
 

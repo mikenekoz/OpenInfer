@@ -28,4 +28,8 @@ pub struct OpDecl {
     pub outputs: Vec<DType>,
     /// Layout of the kernel's attrs struct.
     pub attrs: AttrSchema,
+    /// `(output, input)` pairs: the kernel still computes the right result when that output
+    /// is the same memory as that input. The memory planner may then give both one slot (it
+    /// does when the input is not needed afterwards); it never has to.
+    pub inplace: Vec<(usize, usize)>,
 }

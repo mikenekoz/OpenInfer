@@ -70,6 +70,7 @@ impl Gpu {
             inputs: inputs.into(),
             outputs: outputs.into(),
             attrs,
+            inplace: vec![],
         };
         self.reg.register(decl, &self.compiler).unwrap()
     }
@@ -187,6 +188,11 @@ fn check_all<T: Float>(gpu: &mut Gpu) {
         gpu.run(&op, no_attrs(), &[ta, tb], &[tc]);
         let want: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
         assert_close("add", &gpu.download::<T>(&dc, n), &want);
+
+        // in place: the output is the first input's memory (declared inplace={0: 0})
+        let (da2, ta2) = gpu.upload::<T>(&a, &[n as i64]);
+        gpu.run(&op, no_attrs(), &[ta2, tb], &[ta2]);
+        assert_close("add in place", &gpu.download::<T>(&da2, n), &want);
     }
 
     // silu_mul: [rows, 2i] -> [rows, i]

@@ -32,8 +32,9 @@ def _current() -> "_Builder | None":
 class Op:
     """A kernel op declared by the model author. Call it on tensors inside `trace`."""
 
-    def __init__(self, name, source, inputs, outputs, attrs, shape):
+    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace):
         self.name = name
+        self.inplace = inplace
         self.source = source
         self.inputs = inputs
         self.outputs = outputs
@@ -47,6 +48,7 @@ class Op:
             "inputs": [t.name for t in self.inputs],
             "outputs": [t.name for t in self.outputs],
             "attrs": self.attrs.to_json(),
+            "inplace": [[o, i] for o, i in sorted(self.inplace.items())],
         }
 
     def __call__(self, *inputs, **attrs):
@@ -92,6 +94,7 @@ def register_op(
     outputs: list[ScalarType],
     attrs: Attrs | None = None,
     shape: Callable | None = None,
+    inplace: dict[int, int] | None = None,
 ) -> Op:
     """Declare an op. This declaration is the only source of truth for the op's signature.
 
@@ -103,6 +106,10 @@ def register_op(
     - `attrs`: layout of the attrs struct the kernel receives.
     - `shape(*input_shapes, **attrs)`: returns the list of output shapes. When omitted every
       output has the shape of the first input.
+    - `inplace`: `{output: input}`, outputs the kernel can write over an input: it must compute
+      the right result whether or not that output is the same memory as that input. The memory
+      planner shares their memory when the input is not needed afterwards. Tensors stay
+      immutable to the model code either way.
     """
     if not isinstance(name, str) or not name:
         raise TypeError("op name must be a non-empty string")
@@ -118,7 +125,16 @@ def register_op(
         raise TypeError(f"op {name!r}: attrs must be oi.Attrs(...), got {attrs!r}")
     if shape is not None and not callable(shape):
         raise TypeError(f"op {name!r}: shape must be callable")
-    return Op(name, source, ins, outs, attrs, shape)
+    inplace = dict(inplace or {})
+    for o, i in inplace.items():
+        if not (isinstance(o, int) and isinstance(i, int) and 0 <= o < len(outs) and 0 <= i < len(ins)):
+            raise ValueError(
+                f"op {name!r}: inplace {{{o!r}: {i!r}}} must map an output index to an input index "
+                f"({len(outs)} outputs, {len(ins)} inputs)"
+            )
+    if len(set(inplace.values())) != len(inplace):
+        raise ValueError(f"op {name!r}: inplace maps two outputs to the same input")
+    return Op(name, source, ins, outs, attrs, shape, inplace)
 
 
 def _resolve_source(path: str, caller) -> str:
@@ -356,6 +372,30 @@ def trace(module: Module, inputs: dict[str, Input]) -> "Graph":
     })
 
 
+class MemoryPlan:
+    """Where a graph's activations live in the activation region (see Graph.memory_plan).
+
+    - `size`: bytes of activation region needed
+    - `lower_bound`: the most bytes alive at any one time; no plan fits in less
+    - `slots`: by tensor id, `(offset, capacity)` for activations, None for other tensors
+      (a view lives in its root tensor's slot)
+    - `inplace`: `(node, output, input)`: outputs written over their input
+    """
+
+    def __init__(self, size, lower_bound, slots, inplace):
+        self.size = size
+        self.lower_bound = lower_bound
+        self.slots = slots
+        self.inplace = inplace
+
+    def __repr__(self) -> str:
+        mib = 1 << 20
+        return (
+            f"<MemoryPlan: {self.size / mib:.1f} MiB (at best {self.lower_bound / mib:.1f} MiB), "
+            f"{sum(s is not None for s in self.slots)} activations, {len(self.inplace)} in place>"
+        )
+
+
 class Graph:
     """A traced graph. `validate`, `shapes` and `resolve_ops` are checked by the Rust side."""
 
@@ -385,6 +425,14 @@ class Graph:
         from . import _core
 
         return _core.graph_shapes(self.to_json(), T, B, P)
+
+    def memory_plan(self, T: int | None = None, B: int | None = None, P: int | None = None) -> "MemoryPlan":
+        """Plan the activation region for every step with 1 <= symbol <= the given maximum,
+        e.g. `g.memory_plan(T=8192, B=256)`. Kernel workspaces are not included."""
+        from . import _core
+
+        size, lower_bound, slots, pairs = _core.plan_memory(self.to_json(), T, B, P)
+        return MemoryPlan(size, lower_bound, slots, pairs)
 
     def resolve_ops(self) -> list[tuple[str, str]]:
         """Compile (cached) and load every op. Returns (name, compiled library path) per op."""

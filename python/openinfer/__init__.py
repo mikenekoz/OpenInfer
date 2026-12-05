@@ -2,7 +2,7 @@
 
 from ._core import __version__
 from .dim import B, Dim, P, T
-from .graph import Graph, Input, Module, ModuleList, Op, Parameter, Tensor, register_op, trace
+from .graph import Graph, Input, MemoryPlan, Module, ModuleList, Op, Parameter, Tensor, register_op, trace
 from .types import (
     Attrs,
     array,
@@ -27,7 +27,7 @@ from .types import (
 __all__ = [
     "__version__",
     "T", "B", "P", "Dim",
-    "Graph", "Input", "Module", "ModuleList", "Op", "Parameter", "Tensor", "register_op", "trace",
+    "Graph", "Input", "MemoryPlan", "Module", "ModuleList", "Op", "Parameter", "Tensor", "register_op", "trace",
     "Attrs", "array",
     "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f8e8m0", "f4e2m1",
     "i8", "u8", "i32", "i64", "i4", "u4", "bool_", "u32", "f64",

@@ -48,6 +48,13 @@ fn valid_graph() {
     assert_eq!(g.weights().collect::<Vec<_>>(), vec![("embed.weight", 1), ("norm.weight", 2)]);
     assert_eq!(g.outputs()["next_ids"], 6);
     assert_eq!(g.symbols(), vec![Sym::T]);
+    assert_eq!(g.root(5), 4);
+    assert_eq!(g.root(4), 4);
+    assert!(g.ops()[1].inplace.is_empty());
+
+    let mut v = tiny();
+    v["ops"][1]["inplace"] = json!([[0, 0]]);
+    assert_eq!(parse(&v).unwrap().ops()[1].inplace, vec![(0, 0)]);
 }
 
 #[test]
@@ -57,6 +64,23 @@ fn shapes_bind_symbols() {
     assert_eq!(s[0], vec![5]);
     assert_eq!(s[5], vec![5, 32]);
     assert!(g.shapes(&Bindings::default()).unwrap_err().to_string().contains("symbol T is not bound"));
+}
+
+#[test]
+fn max_shapes_bound_every_step() {
+    let mut v = tiny();
+    v["tensors"][6]["shape"] = json!(["T-1"]);
+    let g = parse(&v).unwrap();
+    let max = Bindings { t: Some(100), ..Default::default() };
+    let m = g.max_shapes(&max).unwrap();
+    assert_eq!(m[1], vec![1000, 64]);
+    assert_eq!(m[3], vec![100, 64]);
+    assert_eq!(m[6], vec![99]);
+    assert!(g.max_shapes(&Bindings::default()).unwrap_err().to_string().contains("symbol T is not bound"));
+
+    v["tensors"][6]["shape"] = json!(["0-T"]);
+    let e = parse(&v).unwrap().max_shapes(&max).unwrap_err().to_string();
+    assert!(e.contains("negative for every step"), "{e}");
 }
 
 #[test]
@@ -93,6 +117,8 @@ fn structural_errors() {
         (Box::new(|v| v["tensors"][5]["of"] = json!(6)), "not defined before it"),
         (Box::new(|v| v["tensors"][5]["strides"] = json!([1])), "1 strides for 2 dimensions"),
         (Box::new(|v| v["ops"][1]["attrs"][0][1] = json!("f16")), "unknown type"),
+        (Box::new(|v| v["ops"][1]["inplace"] = json!([[0, 2]])), "out of range"),
+        (Box::new(|v| v["ops"][1]["inplace"] = json!([[0, 0], [0, 1]])), "reuses an output"),
         (Box::new(|v| v["tensors"][0]["extra"] = json!(1)), "invalid graph JSON"),
     ];
     for (mutate, want) in cases {

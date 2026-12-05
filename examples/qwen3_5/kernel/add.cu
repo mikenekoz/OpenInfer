@@ -1,5 +1,7 @@
 // add (f32, f16, bf16)
 //   inputs: a, b (same numel)      outputs: c = a + b
+//   c may be the same memory as a (declared inplace={0: 0}): each element is read before it
+//   is written, and a / c are not __restrict__.
 #include "common.cuh"
 
 namespace oi {
@@ -13,8 +15,7 @@ inline unsigned grid_for(int64_t n) {
 }
 
 template <class T>
-__global__ void add_kernel(const T* __restrict__ a, const T* __restrict__ b, T* __restrict__ c,
-                           int64_t n) {
+__global__ void add_kernel(const T* a, const T* __restrict__ b, T* c, int64_t n) {
     for (int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; i < n;
          i += int64_t(gridDim.x) * blockDim.x)
         c[i] = from_f32<T>(to_f32(a[i]) + to_f32(b[i]));

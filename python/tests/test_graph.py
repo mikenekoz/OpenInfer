@@ -310,3 +310,39 @@ def test_save_load(tmp_path):
     g = tiny_graph()
     g.save(tmp_path / "g.json")
     assert oi.Graph.load(tmp_path / "g.json").data == g.data
+
+
+def test_inplace_declarations():
+    op = oi.register_op("a", source=K / "add.cu", inputs=[oi.bf16, oi.bf16], outputs=[oi.bf16], inplace={0: 0})
+    assert op.decl_json()["inplace"] == [[0, 0]]
+    assert argmax.decl_json()["inplace"] == []
+    with pytest.raises(ValueError, match="must map an output index to an input index"):
+        oi.register_op("a", source=K / "add.cu", inputs=[oi.bf16], outputs=[oi.bf16], inplace={0: 1})
+    with pytest.raises(ValueError, match="must map an output index"):
+        oi.register_op("a", source=K / "add.cu", inputs=[oi.bf16], outputs=[oi.bf16], inplace={1: 0})
+    with pytest.raises(ValueError, match="same input"):
+        oi.register_op("a", source=K / "add.cu", inputs=[oi.bf16], outputs=[oi.bf16, oi.bf16], inplace={0: 0, 1: 0})
+
+
+def test_memory_plan():
+    g = tiny_graph()  # embedding -> norm -> norm -> argmax over a slice; "hidden" is an output
+    plan = g.memory_plan(T=100)
+    out = g.data["outputs"]
+    block = 100 * 64 * 2
+    assert plan.slots[0] is None  # the ids input is not planned
+    assert plan.slots[out["hidden"]][1] == block
+    assert plan.size >= plan.lower_bound >= 2 * block
+    assert "MiB" in repr(plan)
+    with pytest.raises(ValueError, match="symbol T is not bound"):
+        g.memory_plan()
+
+
+def test_example_memory_plan_uses_inplace_adds():
+    g = load_example().trace()
+    plan = g.memory_plan(T=8192)
+    # Smoke: h = add(h, norm(h)) twice; both adds write over h
+    assert len(plan.inplace) == 2
+    for node, output, inp in plan.inplace:
+        assert plan.slots[output][0] == plan.slots[inp][0]
+    # [8192, 2560] bf16 blocks: the embedding output, a norm output and the head
+    assert plan.size <= 4 * 8192 * 2560 * 2

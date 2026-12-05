@@ -22,7 +22,8 @@ rmsnorm = oi.register_op(
     inputs=[BF16, BF16], outputs=[BF16],
     attrs=oi.Attrs(eps=oi.f32, weight_offset_one=oi.i32),
 )
-add = oi.register_op("add_bf16", source="kernel/add.cu", inputs=[BF16, BF16], outputs=[BF16])
+# the sum may be written over the first operand (the residual stream)
+add = oi.register_op("add_bf16", source="kernel/add.cu", inputs=[BF16, BF16], outputs=[BF16], inplace={0: 0})
 silu_mul = oi.register_op(
     "silu_mul_bf16", source="kernel/silu_mul.cu", inputs=[BF16], outputs=[BF16],
     shape=lambda gu: [gu[:-1] + [gu[-1] // 2]],
@@ -75,5 +76,6 @@ if __name__ == "__main__":
     g = trace()
     g.validate()
     print(g)
+    print(g.memory_plan(T=8192))
     for name, library in g.resolve_ops():
         print(f"  {name:16s} {library}")
