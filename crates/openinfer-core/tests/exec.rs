@@ -42,6 +42,10 @@ fn graph(outputs: Value) -> Graph {
 }
 
 fn executor(graph: Graph, slots: usize) -> Executor {
+    executor_with_buckets(graph, slots, vec![])
+}
+
+fn executor_with_buckets(graph: Graph, slots: usize, graph_buckets: Vec<Bindings>) -> Executor {
     let mut reg = OpRegistry::new();
     let ops = graph
         .ops()
@@ -53,7 +57,7 @@ fn executor(graph: Graph, slots: usize) -> Executor {
         .collect();
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let host = HostArena::reserve(1 << 20).unwrap();
-    let cfg = ExecConfig { max: Bindings { t: Some(8), ..Default::default() }, input_slots: slots };
+    let cfg = ExecConfig { max: Bindings { t: Some(8), ..Default::default() }, input_slots: slots, graph_buckets };
     let exec = Executor::new(graph, ops, &arena, &host, cfg).unwrap();
     let w: Vec<f32> = (10..18).map(|v| v as f32).collect();
     let region = exec.weight("w").unwrap();
@@ -157,7 +161,7 @@ fn ops_must_match_the_graph() {
     let affine = reg.register_library(g.ops()[1].clone(), &fixture("affine", None)).unwrap();
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let host = HostArena::reserve(1 << 20).unwrap();
-    let cfg = || ExecConfig { max: t(8), input_slots: 1 };
+    let cfg = || ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![] };
     let err = Executor::new(g.clone(), vec![affine, add], &arena, &host, cfg()).err().unwrap();
     assert!(err.to_string().contains("do not match"), "{err}");
     let err =
@@ -196,7 +200,8 @@ fn empty_executor(t_max: i64) -> Executor {
     let ops = vec![OpRegistry::new().register_library(graph.ops()[0].clone(), &fixture("add", None)).unwrap()];
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let host = HostArena::reserve(1 << 20).unwrap();
-    Executor::new(graph, ops, &arena, &host, ExecConfig { max: t(t_max), input_slots: 1 }).unwrap()
+    Executor::new(graph, ops, &arena, &host, ExecConfig { max: t(t_max), input_slots: 1, graph_buckets: vec![] })
+        .unwrap()
 }
 
 #[test]
@@ -221,4 +226,46 @@ fn empty_tensors() {
         let out = exec.finish(ticket).unwrap();
         assert_eq!(out.get::<f32>("y").unwrap(), x.iter().map(|v| v * 2.0).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn buckets_replay_and_eager_steps_agree() {
+    let mut exec = executor_with_buckets(graph(outputs()), 2, vec![t(4), t(2), t(4)]);
+    assert_eq!(exec.buckets().copied().collect::<Vec<_>>(), [t(2), t(4)]); // sorted, deduplicated
+    assert_eq!(exec.bucket_for(&t(1)), Some(t(2)));
+    assert_eq!(exec.bucket_for(&t(3)), Some(t(4)));
+    assert_eq!(exec.bucket_for(&t(4)), Some(t(4)));
+    assert_eq!(exec.bucket_for(&t(5)), None);
+    assert_eq!(exec.bucket_for(&Bindings { t: Some(1), b: Some(1), p: None }), None);
+
+    for x in [vec![1.0f32, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0], vec![8.0, 9.0]] {
+        let mut step = exec.begin(t(x.len() as i64)).unwrap();
+        step.set("x", &x).unwrap();
+        let ticket = step.submit().unwrap();
+        let out = exec.finish(ticket).unwrap();
+        let (y, z) = expected(&x);
+        assert_eq!(out.get::<f32>("y").unwrap(), y);
+        assert_eq!(out.get::<f32>("z").unwrap(), z);
+    }
+    // T = 4 and T = 2 are buckets, T = 3 is not
+    let stats = exec.stats();
+    assert_eq!((stats.graph_steps, stats.eager_steps), (2, 1));
+}
+
+#[test]
+fn buckets_must_be_in_range() {
+    let g = graph(outputs());
+    let mut reg = OpRegistry::new();
+    let ops = g
+        .ops()
+        .iter()
+        .map(|d| {
+            reg.register_library(d.clone(), &fixture(d.source.file_stem().unwrap().to_str().unwrap(), None)).unwrap()
+        })
+        .collect();
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![t(16)] };
+    let err = Executor::new(g, ops, &arena, &host, cfg).err().unwrap();
+    assert!(matches!(err, ExecError::OutOfRange { sym: "T", value: Some(16), max: 8 }), "{err}");
 }

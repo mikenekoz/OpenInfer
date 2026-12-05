@@ -1,5 +1,5 @@
 /* OpenInfer CUDA runtime shim: the framework's non-compute CUDA calls
- * (devices, memory, streams, events).
+ * (devices, memory, streams, events, CUDA Graphs).
  *
  * Linked into Rust at build time (openinfer-cuda-sys); not part of any kernel package.
  * Every function returns a cudaError_t value, 0 on success; see oirt_error_string().
@@ -59,6 +59,21 @@ int32_t oirt_event_record(void* event, void* stream);
 int32_t oirt_event_query(void* event);                  /* OIRT_OK done, OIRT_NOT_READY pending */
 int32_t oirt_event_synchronize(void* event);
 int32_t oirt_event_elapsed_ms(float* ms, void* start, void* end);
+
+/* CUDA Graphs: record the work enqueued on a stream once, replay it with one launch.
+ * Capture uses thread-local mode: only CUDA calls from the capturing thread can break it. */
+#define OIRT_CAPTURE_NONE        0
+#define OIRT_CAPTURE_ACTIVE      1
+#define OIRT_CAPTURE_INVALIDATED 2   /* something unsafe ran during capture (a sync, ...) */
+
+int32_t oirt_stream_begin_capture(void* stream);
+int32_t oirt_stream_capture_status(void* stream, int32_t* status);   /* OIRT_CAPTURE_* */
+int32_t oirt_stream_end_capture(void* stream, void** graph);         /* ends it even on error */
+int32_t oirt_graph_instantiate(void** exec, void* graph);
+int32_t oirt_graph_destroy(void* graph);
+int32_t oirt_graph_launch(void* exec, void* stream);
+int32_t oirt_graph_exec_destroy(void* exec);
+int32_t oirt_get_last_error(void);   /* returns and clears the calling thread's last error */
 
 #ifdef __cplusplus
 }

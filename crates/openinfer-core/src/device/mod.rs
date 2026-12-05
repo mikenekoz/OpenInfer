@@ -7,10 +7,12 @@
 
 mod arena;
 pub mod backend;
+mod graph;
 mod stream;
 
 pub use arena::{ArenaError, DeviceArena, HostArena};
-pub use backend::{BackendError, DeviceInfo};
+pub use backend::{BackendError, CaptureStatus, DeviceInfo};
+pub use graph::{CudaGraph, GRAPHS_RECORD_WORK};
 pub use stream::{Event, Stream};
 
 /// Make `ordinal` the calling thread's device. Called once, at startup, by the device thread.

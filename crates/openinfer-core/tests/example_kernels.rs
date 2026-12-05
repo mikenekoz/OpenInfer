@@ -307,17 +307,17 @@ fn compiled_ops_are_cached() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A small model from the example ops, run by the executor: embed, two norm + residual
-/// blocks (the adds write over the residual stream), a final norm and argmax over the last
-/// token's row (a view), and silu_mul over the hidden state. f32, against a CPU reference.
-#[test]
-fn executor_runs_a_model() {
-    use openinfer_api::graph::{Bindings, Graph};
-    use openinfer_core::exec::{ExecConfig, Executor};
-    use openinfer_core::graph::resolve_ops;
+const MODEL_H: usize = 256;
+const MODEL_V: usize = 1000;
 
-    const H: usize = 256;
-    const V: usize = 1000;
+/// A small model from the example ops: embed, two norm + residual blocks (the adds write
+/// over the residual stream), a final norm and argmax over the last token's row (a view), and
+/// silu_mul over the hidden state. f32. Every row only depends on its own token, except
+/// `next`, which reads the last row.
+fn model_graph() -> openinfer_api::graph::Graph {
+    use openinfer_api::graph::Graph;
+    const H: usize = MODEL_H;
+    const V: usize = MODEL_V;
     let src = |f: &str| format!("{KERNELS}/{f}");
     let norm_attrs = serde_json::json!([["eps", "f32"], ["weight_offset_one", "i32"]]);
     let norm = serde_json::json!({"eps": 1e-6, "weight_offset_one": 1});
@@ -358,29 +358,48 @@ fn executor_runs_a_model() {
         ],
         "outputs": {"next": 12, "mlp": 13, "hidden": 9},
     });
-    let graph = Graph::from_json(&g.to_string()).unwrap();
+    Graph::from_json(&g.to_string()).unwrap()
+}
 
-    let mut gpu = Gpu::new();
-    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
-    let cfg = ExecConfig { max: Bindings { t: Some(64), ..Default::default() }, input_slots: 2 };
-    let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
-    // both adds write over the residual stream
-    assert_eq!(exec.plan().inplace.len(), 2);
+/// The model's weights: (name, values).
+fn model_weights() -> Vec<(&'static str, Vec<f32>)> {
+    let mut w = vec![("embed", values::<f32>(MODEL_V * MODEL_H, 11))];
+    for (i, name) in ["norm1", "norm2", "final"].into_iter().enumerate() {
+        w.push((name, values::<f32>(MODEL_H, 12 + i as u64)));
+    }
+    w
+}
 
-    let embed = values::<f32>(V * H, 11);
-    let norms: Vec<Vec<f32>> = (0..3).map(|i| values::<f32>(H, 12 + i)).collect();
-    let fill = |exec: &Executor, name: &str, v: &[f32]| {
+fn fill_weights(gpu: &Gpu, exec: &openinfer_core::exec::Executor) {
+    for (name, v) in model_weights() {
         let staging = gpu.host.carve(v.len() as u64 * 4, MemTag::Staging).unwrap();
         unsafe {
             std::ptr::copy_nonoverlapping(v.as_ptr(), staging.as_ptr().cast(), v.len());
             backend::memcpy(exec.weight(name).unwrap().ptr(), staging.as_ptr() as u64, v.len() as u64 * 4).unwrap();
         }
-    };
-    fill(&exec, "embed", &embed);
-    for (name, w) in ["norm1", "norm2", "final"].iter().zip(&norms) {
-        fill(&exec, name, w);
     }
+}
 
+/// The model run by the executor, against a CPU reference; two steps of different sizes in
+/// flight at once.
+#[test]
+fn executor_runs_a_model() {
+    use openinfer_api::graph::Bindings;
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    const H: usize = MODEL_H;
+    let graph = model_graph();
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let cfg = ExecConfig { max: Bindings { t: Some(64), ..Default::default() }, input_slots: 2, graph_buckets: vec![] };
+    let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
+    // both adds write over the residual stream
+    assert_eq!(exec.plan().inplace.len(), 2);
+    fill_weights(&gpu, &exec);
+    let weights = model_weights();
+    let embed = &weights[0].1;
+    let norms: Vec<&Vec<f32>> = weights[1..].iter().map(|(_, v)| v).collect();
     // CPU reference
     let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
         let inv = 1.0 / ((x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64) as f32 + 1e-6).sqrt();
@@ -392,7 +411,7 @@ fn executor_runs_a_model() {
             let normed: Vec<f32> = h.chunks(H).flat_map(|row| rms(row, w)).collect();
             h.iter_mut().zip(normed).for_each(|(a, b)| *a += b);
         }
-        let last = rms(&h[h.len() - H..], &norms[2]);
+        let last = rms(&h[h.len() - H..], norms[2]);
         let mlp: Vec<f32> = h
             .chunks(H)
             .flat_map(|row| (0..H / 2).map(move |c| row[c] / (1.0 + (-row[c]).exp()) * row[H / 2 + c]))
@@ -458,8 +477,14 @@ fn executor_drops_with_steps_in_flight() {
     let ops = resolve_ops(&graph, &mut OpRegistry::new(), &compiler).unwrap();
     let dev = DeviceArena::with_capacity(0, 128 << 20).unwrap();
     let host = HostArena::reserve(64 << 20).unwrap();
-    let mut exec =
-        Executor::new(graph, ops, &dev, &host, ExecConfig { max: Bindings::default(), input_slots: 2 }).unwrap();
+    let mut exec = Executor::new(
+        graph,
+        ops,
+        &dev,
+        &host,
+        ExecConfig { max: Bindings::default(), input_slots: 2, graph_buckets: vec![] },
+    )
+    .unwrap();
     drop((dev, host)); // the executor's regions now hold the last handles
     let x = vec![1.0f32; n];
     for _ in 0..2 {
@@ -469,4 +494,110 @@ fn executor_drops_with_steps_in_flight() {
     }
     drop(exec);
     backend::device_synchronize().unwrap(); // no sticky error from a copy into freed memory
+}
+
+/// Steps replayed from a captured bucket give exactly (bit for bit) what launching node by
+/// node gives, including a batch padded up to a bucket.
+#[test]
+fn graphs_match_eager_steps() {
+    use openinfer_api::graph::Bindings;
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    let t = |t: i64| Bindings { t: Some(t), ..Default::default() };
+    let mut gpu = Gpu::new();
+    let graph = model_graph();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let make = |buckets: Vec<Bindings>| {
+        let cfg = ExecConfig { max: t(64), input_slots: 2, graph_buckets: buckets };
+        let exec = Executor::new(graph.clone(), ops.clone(), &gpu.dev, &gpu.host, cfg).unwrap();
+        fill_weights(&gpu, &exec);
+        exec
+    };
+    let mut eager = make(vec![]);
+    let mut graphs = make(vec![t(1), t(2), t(4), t(8)]);
+
+    let run = |exec: &mut Executor, ids: &[i32]| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut step = exec.begin(t(ids.len() as i64)).unwrap();
+        step.set("ids", ids).unwrap();
+        let ticket = step.submit().unwrap();
+        let out = exec.finish(ticket).unwrap();
+        let get = |name: &str| out.bytes(name).unwrap().to_vec();
+        (get("hidden"), get("mlp"), get("next"))
+    };
+
+    // a bucket size: identical
+    let ids = [3, 999, 0, 42];
+    assert_eq!(run(&mut graphs, &ids), run(&mut eager, &ids));
+    assert_eq!(graphs.stats().graph_steps, 1);
+
+    // 3 requests padded to the bucket of 4 with a filler token: the real rows are identical
+    // (rows are independent; `next` reads the last row, the filler's, so it is not compared)
+    let real = [7, 500, 1];
+    let bucket = graphs.bucket_for(&t(3)).unwrap();
+    assert_eq!(bucket, t(4));
+    let padded = [7, 500, 1, 0];
+    let (h_pad, m_pad, _) = run(&mut graphs, &padded);
+    let (h, m, _) = run(&mut eager, &real);
+    assert_eq!(&h_pad[..h.len()], &h[..]);
+    assert_eq!(&m_pad[..m.len()], &m[..]);
+
+    // not a bucket: node by node, also identical
+    let ids: Vec<i32> = (0..5).map(|i| i * 100).collect();
+    assert_eq!(run(&mut graphs, &ids), run(&mut eager, &ids));
+    let stats = graphs.stats();
+    assert_eq!((stats.graph_steps, stats.eager_steps), (2, 1));
+}
+
+/// An op that synchronizes in oi_run breaks the capture; the error names the node.
+#[test]
+fn capture_errors_name_the_op() {
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bad-ops");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("bad_sync.cu");
+    std::fs::write(
+        &source,
+        r#"#include <cuda_runtime.h>
+#include <openinfer/kernel_abi.h>
+// Copies its input with a blocking copy: not allowed while a CUDA graph is captured.
+OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi_tensor_t* out, int32_t,
+                         const void*, size_t, void*, size_t, void* stream) {
+    cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+    cudaMemcpy(out[0].data, in[0].data, in[0].shape[0] * 4, cudaMemcpyDeviceToDevice);
+    cudaGetLastError();
+    return OI_OK;
+}
+"#,
+    )
+    .unwrap();
+    let g = serde_json::json!({
+        "version": 1,
+        "ops": [{"name": "bad_sync", "source": source, "inputs": ["f32"], "outputs": ["f32"], "attrs": []}],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 1, "shape": ["T"], "dtype": "f32"},
+        ],
+        "nodes": [{"op": 0, "inputs": [0], "outputs": [1]}],
+        "outputs": {"y": 1},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let t = |t: i64| Bindings { t: Some(t), ..Default::default() };
+
+    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![t(2)] };
+    let err = Executor::new(graph.clone(), ops.clone(), &gpu.dev, &gpu.host, cfg).err().unwrap().to_string();
+    assert!(err.contains("node 0 (bad_sync)") && err.contains("cannot be captured"), "{err}");
+
+    // the failed capture left nothing behind: the same op runs fine without a graph
+    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![] };
+    let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
+    let mut step = exec.begin(t(3)).unwrap();
+    step.set("x", &[1.0f32, 2.0, 3.0]).unwrap();
+    let ticket = step.submit().unwrap();
+    assert_eq!(exec.finish(ticket).unwrap().get::<f32>("y").unwrap(), [1.0, 2.0, 3.0]);
 }

@@ -41,6 +41,18 @@ pub type Result<T> = std::result::Result<T, BackendError>;
 pub type RawStream = *mut std::ffi::c_void;
 /// Opaque event handle (`cudaEvent_t`).
 pub type RawEvent = *mut std::ffi::c_void;
+/// An instantiated CUDA Graph.
+pub type RawGraphExec = *mut std::ffi::c_void;
+
+/// Whether a stream is capturing work into a graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStatus {
+    None,
+    Active,
+    /// Something that cannot be captured (a synchronization, an allocation, ...) ran while
+    /// capturing; ending the capture will fail.
+    Invalidated,
+}
 
 pub use imp::*;
 
@@ -214,6 +226,58 @@ mod imp {
         let mut ms = 0.0;
         check("cudaEventElapsedTime", sys::oirt_event_elapsed_ms(&mut ms, start, end))?;
         Ok(ms)
+    }
+
+    /// Graphs replay the work captured into them.
+    pub const GRAPHS_RECORD_WORK: bool = true;
+
+    /// # Safety
+    /// `s` must be a live stream that is not capturing.
+    pub unsafe fn stream_begin_capture(s: RawStream) -> Result<()> {
+        check("cudaStreamBeginCapture", sys::oirt_stream_begin_capture(s))
+    }
+
+    /// # Safety
+    /// `s` must be a live stream.
+    pub unsafe fn stream_capture_status(s: RawStream) -> Result<CaptureStatus> {
+        let mut status = 0;
+        check("cudaStreamIsCapturing", sys::oirt_stream_capture_status(s, &mut status))?;
+        Ok(match status {
+            sys::OIRT_CAPTURE_ACTIVE => CaptureStatus::Active,
+            sys::OIRT_CAPTURE_INVALIDATED => CaptureStatus::Invalidated,
+            _ => CaptureStatus::None,
+        })
+    }
+
+    /// End the capture and instantiate the graph. The capture ends even when this fails.
+    ///
+    /// # Safety
+    /// `s` must be a live stream that is capturing.
+    pub unsafe fn stream_end_capture(s: RawStream) -> Result<RawGraphExec> {
+        let mut graph: *mut c_void = std::ptr::null_mut();
+        if let Err(e) = check("cudaStreamEndCapture", sys::oirt_stream_end_capture(s, &mut graph)) {
+            sys::oirt_get_last_error(); // a failed capture is not a sticky error: clear it
+            if !graph.is_null() {
+                sys::oirt_graph_destroy(graph);
+            }
+            return Err(e);
+        }
+        let mut exec: *mut c_void = std::ptr::null_mut();
+        let r = check("cudaGraphInstantiate", sys::oirt_graph_instantiate(&mut exec, graph));
+        sys::oirt_graph_destroy(graph); // the instantiated graph does not need its template
+        r.map(|_| exec)
+    }
+
+    /// # Safety
+    /// `exec` must be live, `s` a live stream of the device it was captured on.
+    pub unsafe fn graph_launch(exec: RawGraphExec, s: RawStream) -> Result<()> {
+        check("cudaGraphLaunch", sys::oirt_graph_launch(exec, s))
+    }
+
+    /// # Safety
+    /// `exec` must be live and no longer running.
+    pub unsafe fn graph_exec_destroy(exec: RawGraphExec) -> Result<()> {
+        check("cudaGraphExecDestroy", sys::oirt_graph_exec_destroy(exec))
     }
 }
 
@@ -420,5 +484,39 @@ mod imp {
             (Some(a), Some(b)) => Ok(b.saturating_duration_since(a).as_secs_f32() * 1e3),
             _ => Err(err("cudaEventElapsedTime", "event not recorded")),
         }
+    }
+
+    /// Fake graphs record nothing: everything runs while it is "captured", and replaying is
+    /// up to the caller (the executor re-issues its recorded launches).
+    pub const GRAPHS_RECORD_WORK: bool = false;
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn stream_begin_capture(_s: RawStream) -> Result<()> {
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn stream_capture_status(_s: RawStream) -> Result<CaptureStatus> {
+        Ok(CaptureStatus::Active)
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn stream_end_capture(_s: RawStream) -> Result<RawGraphExec> {
+        Ok(std::ptr::NonNull::<u8>::dangling().as_ptr().cast())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn graph_launch(_exec: RawGraphExec, _s: RawStream) -> Result<()> {
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn graph_exec_destroy(_exec: RawGraphExec) -> Result<()> {
+        Ok(())
     }
 }

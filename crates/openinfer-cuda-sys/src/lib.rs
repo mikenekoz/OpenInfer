@@ -12,6 +12,9 @@ mod ffi {
 
     pub const OIRT_OK: i32 = 0;
     pub const OIRT_NOT_READY: i32 = 600;
+    pub const OIRT_CAPTURE_NONE: i32 = 0;
+    pub const OIRT_CAPTURE_ACTIVE: i32 = 1;
+    pub const OIRT_CAPTURE_INVALIDATED: i32 = 2;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -52,6 +55,15 @@ mod ffi {
         pub fn oirt_event_query(event: *mut c_void) -> i32;
         pub fn oirt_event_synchronize(event: *mut c_void) -> i32;
         pub fn oirt_event_elapsed_ms(ms: *mut f32, start: *mut c_void, end: *mut c_void) -> i32;
+
+        pub fn oirt_stream_begin_capture(stream: *mut c_void) -> i32;
+        pub fn oirt_stream_capture_status(stream: *mut c_void, status: *mut i32) -> i32;
+        pub fn oirt_stream_end_capture(stream: *mut c_void, graph: *mut *mut c_void) -> i32;
+        pub fn oirt_graph_instantiate(exec: *mut *mut c_void, graph: *mut c_void) -> i32;
+        pub fn oirt_graph_destroy(graph: *mut c_void) -> i32;
+        pub fn oirt_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn oirt_graph_exec_destroy(exec: *mut c_void) -> i32;
+        pub fn oirt_get_last_error() -> i32;
     }
 }
 

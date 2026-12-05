@@ -11,8 +11,15 @@
 //! ```
 //!
 //! Up to K steps can be in flight: while the GPU runs step k the CPU can already fill and
-//! submit step k + 1 into another slot. A slot is reused only after its step was finished.
-//! Everything runs on one stream, so stream order keeps copies and kernels apart.
+//! submit step k + 1 into another host staging slot. A slot is reused only after its step was
+//! finished. Everything runs on one stream, so stream order keeps copies and kernels apart;
+//! that is also why one device input area is enough: step k + 1's copy into it is queued
+//! behind step k's kernels.
+//!
+//! CUDA Graph buckets: for every configured bucket (a full set of T / B / P values) `new`
+//! captures the node launches once. A step whose bindings equal a bucket replays that graph
+//! with one launch; any other step launches node by node. Padding a batch up to a bucket is
+//! the caller's job ([`Executor::bucket_for`]): only it knows what a filler request is.
 //!
 //! Lives on the device thread (`!Send`, like the streams and op instances it holds).
 
@@ -23,7 +30,9 @@ use openinfer_api::graph::{Bindings, Graph, GraphError, Sym, TensorId, TensorKin
 use openinfer_api::memory::{DeviceRegion, HostRegion, MemTag, DEFAULT_ALIGN};
 use openinfer_api::ops::{TensorDesc, TensorError};
 
-use crate::device::{ArenaError, BackendError, DeviceArena, Event, HostArena, Stream};
+use crate::device::{
+    ArenaError, BackendError, CaptureStatus, CudaGraph, DeviceArena, Event, HostArena, Stream, GRAPHS_RECORD_WORK,
+};
 use crate::memory::{plan_activations, ActivationPlan, PlanError};
 use crate::ops::{OpDef, OpError, OpInstance};
 
@@ -55,6 +64,8 @@ pub enum ExecError {
     StaleTicket,
     #[error("the executor stopped after an earlier error: {0}")]
     Stopped(String),
+    #[error("capturing the CUDA graph of bucket {bucket:?}: {message}")]
+    Capture { bucket: Bindings, message: String },
 }
 
 pub struct ExecConfig {
@@ -62,6 +73,33 @@ pub struct ExecConfig {
     pub max: Bindings,
     /// Input slots, K: how many steps can be in flight. At least 1.
     pub input_slots: usize,
+    /// Steps to capture as CUDA Graphs, each a full set of symbol values within `max`
+    /// (decode buckets are T = B = 1, 2, 4, ...). Duplicates are ignored.
+    pub graph_buckets: Vec<Bindings>,
+}
+
+/// How many steps ran each way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecStats {
+    /// Replayed from a captured bucket.
+    pub graph_steps: u64,
+    /// Launched node by node.
+    pub eager_steps: u64,
+}
+
+/// One node's launch with every descriptor filled in.
+struct Launch {
+    node: usize,
+    inputs: Vec<TensorDesc>,
+    outputs: Vec<TensorDesc>,
+}
+
+/// A captured bucket.
+struct Bucket {
+    step: Bindings,
+    /// The launches the graph holds; replayed by hand where graphs record nothing.
+    launches: Vec<Launch>,
+    graph: CudaGraph,
 }
 
 /// Where a tensor's memory is.
@@ -119,6 +157,9 @@ pub struct Executor {
     seq: u64,
     max: Bindings,
     stopped: Option<String>,
+    /// Sorted by (T, B, P).
+    buckets: Vec<Bucket>,
+    stats: ExecStats,
 }
 
 impl Executor {
@@ -205,12 +246,13 @@ impl Executor {
         let output_slot_bytes = align_up(output_slot_bytes);
 
         let k = cfg.input_slots as u64;
-        let dev_inputs = carve_dev(arena, k * input_slot_bytes, MemTag::Inputs)?;
+        // one device input area: steps use it in stream order (see the module docs)
+        let dev_inputs = carve_dev(arena, input_slot_bytes, MemTag::Inputs)?;
         let host_inputs = carve_host(host, k * input_slot_bytes)?;
         let host_outputs = carve_host(host, k * output_slot_bytes)?;
         let events = (0..cfg.input_slots).map(|_| Event::new(false)).collect::<Result<_, _>>()?;
 
-        Ok(Self {
+        let mut exec = Self {
             graph,
             plan,
             instances,
@@ -231,7 +273,100 @@ impl Executor {
             seq: 0,
             max: cfg.max,
             stopped: None,
-        })
+            buckets: Vec::new(),
+            stats: ExecStats::default(),
+        };
+        exec.capture(cfg.graph_buckets)?;
+        Ok(exec)
+    }
+
+    fn capture(&mut self, mut buckets: Vec<Bindings>) -> Result<(), ExecError> {
+        buckets.sort_by_key(key);
+        buckets.dedup();
+        for step in buckets {
+            check_range(&self.max, &step)?;
+            let shapes = self.graph.shapes(&step)?;
+            self.plan.check(&self.graph, &shapes)?;
+            let launches = self.launches(&step, &shapes)?;
+            let fail = |message: String| ExecError::Capture { bucket: step, message };
+
+            self.stream.begin_capture()?;
+            for l in &launches {
+                let op = || format!("node {} ({})", l.node, self.instances[l.node].def().name());
+                let r = unsafe {
+                    self.instances[l.node].launch(
+                        &l.inputs,
+                        &mut l.outputs.clone(),
+                        self.workspaces[l.node].as_ref(),
+                        &self.stream,
+                    )
+                };
+                let broken = matches!(self.stream.capture_status(), Ok(CaptureStatus::Invalidated));
+                if r.is_err() || broken {
+                    let _ = self.stream.end_capture(); // leave capture mode; the graph is unusable
+                    let why = match r {
+                        Err(e) => e.to_string(),
+                        Ok(()) => {
+                            "oi_run did something that cannot be captured: it may only enqueue work on its stream \
+                                   (no synchronization, allocation or blocking copy)"
+                                .into()
+                        }
+                    };
+                    return Err(fail(format!("{}: {why}", op())));
+                }
+            }
+            let graph = self.stream.end_capture().map_err(|e| fail(e.to_string()))?;
+            self.buckets.push(Bucket { step, launches, graph });
+        }
+        Ok(())
+    }
+
+    /// The smallest captured bucket a step fits in (every symbol at most the bucket's), to
+    /// pad the step up to. `None` if no bucket is large enough.
+    pub fn bucket_for(&self, step: &Bindings) -> Option<Bindings> {
+        let fits = |b: &Bindings| {
+            Sym::ALL.iter().all(|&s| match (step.get(s), b.get(s)) {
+                (None, None) => true,
+                (Some(v), Some(m)) => v <= m,
+                _ => false,
+            })
+        };
+        self.buckets.iter().map(|b| b.step).find(fits)
+    }
+
+    /// The captured buckets, smallest first.
+    pub fn buckets(&self) -> impl Iterator<Item = &Bindings> {
+        self.buckets.iter().map(|b| &b.step)
+    }
+
+    pub fn stats(&self) -> ExecStats {
+        self.stats
+    }
+
+    /// Every node's launch for one step.
+    fn launches(&self, step: &Bindings, shapes: &[Vec<i64>]) -> Result<Vec<Launch>, ExecError> {
+        let descs = |ids: &[TensorId]| ids.iter().map(|&id| self.desc(id, step, shapes)).collect::<Result<Vec<_>, _>>();
+        self.graph
+            .nodes()
+            .iter()
+            .enumerate()
+            .map(|(node, n)| Ok(Launch { node, inputs: descs(&n.inputs)?, outputs: descs(&n.outputs)? }))
+            .collect()
+    }
+
+    fn run(&self, launches: &[Launch]) -> Result<(), ExecError> {
+        for l in launches {
+            // addresses come from the plan, shapes were checked against it
+            unsafe {
+                self.instances[l.node].launch(
+                    &l.inputs,
+                    &mut l.outputs.clone(),
+                    self.workspaces[l.node].as_ref(),
+                    &self.stream,
+                )?
+            };
+        }
+        Ok(())
     }
 
     pub fn graph(&self) -> &Graph {
@@ -252,14 +387,7 @@ impl Executor {
         if let Some(why) = &self.stopped {
             return Err(ExecError::Stopped(why.clone()));
         }
-        for sym in Sym::ALL {
-            if let Some(max) = self.max.get(sym) {
-                let value = step.get(sym);
-                if !value.is_some_and(|v| (1..=max).contains(&v)) {
-                    return Err(ExecError::OutOfRange { sym: sym.name(), value, max });
-                }
-            }
-        }
+        check_range(&self.max, &step)?;
         let slot = (self.seq % self.slots.len() as u64) as usize;
         if self.slots[slot].is_some() {
             return Err(ExecError::SlotBusy { slots: self.slots.len() });
@@ -281,19 +409,20 @@ impl Executor {
         Ok(StepOutputs { exec: self, slot: ticket.slot, shapes: done.shapes })
     }
 
-    /// The descriptor of tensor `id` in a step using `slot`.
-    fn desc(&self, id: TensorId, slot: usize, step: &Bindings, shapes: &[Vec<i64>]) -> Result<TensorDesc, ExecError> {
+    /// The descriptor of tensor `id` in a step. Addresses do not depend on the step, so the
+    /// same descriptors serve a captured graph.
+    fn desc(&self, id: TensorId, step: &Bindings, shapes: &[Vec<i64>]) -> Result<TensorDesc, ExecError> {
         let t = &self.graph.tensors()[id];
         let shape = &shapes[id];
         Ok(match self.loc[id] {
             Loc::Fixed(addr) => unsafe { TensorDesc::from_raw(addr, shape, t.dtype)? },
             Loc::Input(offset) => {
-                let base = self.dev_inputs.as_ref().map_or(0, DeviceRegion::ptr) + slot as u64 * self.input_slot_bytes;
+                let base = self.dev_inputs.as_ref().map_or(0, DeviceRegion::ptr);
                 unsafe { TensorDesc::from_raw(base + offset, shape, t.dtype)? }
             }
             Loc::View(root) => {
                 let TensorKind::View { offset, strides, .. } = &t.kind else { unreachable!() };
-                let base = self.desc(root, slot, step, shapes)?.data();
+                let base = self.desc(root, step, shapes)?.data();
                 let bad = |e: openinfer_api::graph::ExprError| GraphError::Tensor { id, message: e.to_string() };
                 let offset = offset.eval(step).map_err(bad)?;
                 let strides: Vec<i64> = strides.iter().map(|s| s.eval(step)).collect::<Result<_, _>>().map_err(bad)?;
@@ -315,23 +444,30 @@ impl Executor {
         let host_out =
             self.host_outputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.output_slot_bytes;
         for e in &self.inputs {
-            let d = self.desc(e.id, slot, step, shapes)?;
+            let d = self.desc(e.id, step, shapes)?;
             // empty tensors may sit at address 0 (no region was carved): never copy them
             if d.storage_bytes() > 0 {
                 // the slot is free (its last step was finished), so nothing else uses it
                 unsafe { self.stream.copy_async(d.data(), host_in + e.offset, d.storage_bytes())? };
             }
         }
-        for (i, node) in self.graph.nodes().iter().enumerate() {
-            let ins: Vec<TensorDesc> =
-                node.inputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
-            let mut outs: Vec<TensorDesc> =
-                node.outputs.iter().map(|&id| self.desc(id, slot, step, shapes)).collect::<Result<_, _>>()?;
-            // addresses come from the plan, shapes were checked against it in begin
-            unsafe { self.instances[i].launch(&ins, &mut outs, self.workspaces[i].as_ref(), &self.stream)? };
+        match self.buckets.iter().find(|b| b.step == *step) {
+            Some(b) => {
+                // the bucket's descriptors were built from these same bindings
+                unsafe { b.graph.launch(&self.stream)? };
+                if !GRAPHS_RECORD_WORK {
+                    self.run(&b.launches)?;
+                }
+                self.stats.graph_steps += 1;
+            }
+            None => {
+                let launches = self.launches(step, shapes)?;
+                self.run(&launches)?;
+                self.stats.eager_steps += 1;
+            }
         }
         for e in &self.outputs {
-            let d = self.desc(e.id, slot, step, shapes)?;
+            let d = self.desc(e.id, step, shapes)?;
             if !is_contiguous(&d) {
                 return Err(ExecError::Output {
                     name: e.name.clone(),
@@ -514,6 +650,24 @@ impl std::fmt::Debug for StepOutputs<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StepOutputs").field("slot", &self.slot).finish()
     }
+}
+
+/// Every symbol `max` bounds must be in `1..=max`.
+fn check_range(max: &Bindings, step: &Bindings) -> Result<(), ExecError> {
+    for sym in Sym::ALL {
+        if let Some(m) = max.get(sym) {
+            let value = step.get(sym);
+            if !value.is_some_and(|v| (1..=m).contains(&v)) {
+                return Err(ExecError::OutOfRange { sym: sym.name(), value, max: m });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bucket order: by T, then B, then P.
+fn key(b: &Bindings) -> (Option<i64>, Option<i64>, Option<i64>) {
+    (b.t, b.b, b.p)
 }
 
 fn align_up(x: u64) -> u64 {

@@ -113,4 +113,45 @@ int32_t oirt_event_elapsed_ms(float* ms, void* start, void* end) {
     return rc(cudaEventElapsedTime(ms, as_event(start), as_event(end)));
 }
 
+int32_t oirt_stream_begin_capture(void* stream) {
+    return rc(cudaStreamBeginCapture(as_stream(stream), cudaStreamCaptureModeThreadLocal));
+}
+
+int32_t oirt_stream_capture_status(void* stream, int32_t* status) {
+    cudaStreamCaptureStatus s = cudaStreamCaptureStatusNone;
+    cudaError_t e = cudaStreamIsCapturing(as_stream(stream), &s);
+    switch (s) {
+        case cudaStreamCaptureStatusActive: *status = OIRT_CAPTURE_ACTIVE; break;
+        case cudaStreamCaptureStatusInvalidated: *status = OIRT_CAPTURE_INVALIDATED; break;
+        default: *status = OIRT_CAPTURE_NONE; break;
+    }
+    return rc(e);
+}
+
+int32_t oirt_stream_end_capture(void* stream, void** graph) {
+    cudaGraph_t g = nullptr;
+    cudaError_t e = cudaStreamEndCapture(as_stream(stream), &g);
+    *graph = g;
+    return rc(e);
+}
+
+int32_t oirt_graph_instantiate(void** exec, void* graph) {
+    cudaGraphExec_t x = nullptr;
+    cudaError_t e = cudaGraphInstantiate(&x, static_cast<cudaGraph_t>(graph), 0);
+    *exec = x;
+    return rc(e);
+}
+
+int32_t oirt_graph_destroy(void* graph) { return rc(cudaGraphDestroy(static_cast<cudaGraph_t>(graph))); }
+
+int32_t oirt_graph_launch(void* exec, void* stream) {
+    return rc(cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec), as_stream(stream)));
+}
+
+int32_t oirt_graph_exec_destroy(void* exec) {
+    return rc(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec)));
+}
+
+int32_t oirt_get_last_error(void) { return rc(cudaGetLastError()); }
+
 }  // extern "C"
