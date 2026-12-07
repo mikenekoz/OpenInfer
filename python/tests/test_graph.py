@@ -146,6 +146,25 @@ def test_views():
     assert g.shapes(T=3)[seen["k"].id] == [3, 2, 16]
 
 
+def test_unflatten_a_strided_slice():
+    seen = {}
+
+    class M(oi.Module):
+        def forward(self, x):
+            k = x.slice(1, 32, 16).unflatten(1, [2, 8])  # columns 32..48 of [T, 64] as [T, 2, 8]
+            seen["k"] = k
+            with pytest.raises(ValueError, match="unflatten"):
+                x.unflatten(1, [3, 20])
+            return argmax(k)
+
+    g = oi.trace(M(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    view = g.data["tensors"][seen["k"].id]
+    assert view["of"] == 0 and view["offset"] == 32 and view["strides"] == [64, 8, 1]
+    assert view["shape"] == ["T", 2, 8]
+    g.validate()
+    assert g.shapes(T=3)[seen["k"].id] == [3, 2, 8]
+
+
 def test_view_ignores_strides_of_size_one_dims():
     seen = {}
 
@@ -226,6 +245,11 @@ def test_register_errors():
         oi.Attrs(a=oi.bf16)
     with pytest.raises(ValueError, match="at least one output"):
         oi.register_op("x", source=K / "argmax.cu", inputs=[], outputs=[])
+    for bad in ["-lfoo", "a b", "", "x;y"]:
+        with pytest.raises(ValueError, match="library name"):
+            oi.register_op("x", source=K / "argmax.cu", inputs=[], outputs=[oi.f32], link=[bad])
+    op = oi.register_op("x", source=K / "argmax.cu", inputs=[], outputs=[oi.f32], link=["cublasLt"])
+    assert op.decl_json()["link"] == ["cublasLt"]
 
 
 def test_relative_source_is_relative_to_caller_file(tmp_path, monkeypatch):
@@ -267,20 +291,31 @@ def load_example():
 
 
 def test_example_traces():
-    g = load_example().trace()
+    mod = load_example()
+    g = mod.trace(mod.Config(layers=4))  # 3 Gated DeltaNet layers, then full attention
     g.validate()
     out = g.data["outputs"]
-    shapes = g.shapes(T=3, B=2)
-    assert shapes[out["oi.next_ids"]] == [2]
-    assert shapes[out["mlp"]] == [3, 1280]
+    assert list(out) == ["oi.next_ids"]
+    assert g.shapes(T=3, B=2)[out["oi.next_ids"]] == [2]
     assert [op["name"] for op in g.data["ops"]] == [
-        "embedding_bf16", "rmsnorm_bf16", "add_bf16", "kv_write_bf16", "paged_attention_bf16", "gather_rows_bf16",
-        "argmax_bf16", "silu_mul_bf16",
+        "embedding_bf16", "rmsnorm_bf16", "linear_bf16", "gdn_conv_bf16", "gdn_gates_bf16",
+        "gated_delta_rule_bf16", "rmsnorm_gated_bf16", "add_bf16", "silu_mul_bf16", "rope_bf16",
+        "kv_write_bf16", "paged_attention_bf16", "sigmoid_mul_bf16", "gather_rows_bf16", "linear_bf16_f32",
+        "argmax_f32",
     ]
-    assert [(t["group"], t["entry"], t["part"]) for t in g.data["tensors"] if t["kind"] == "cache"] == [
-        ("full_kv", "attn.cache", "k"), ("full_kv", "attn.cache", "v"),
-    ]
-    assert g.cache.data["groups"][0]["entries"][0]["parts"][0]["shape"] == [16, 10, 256]
+    groups = {grp["name"]: grp for grp in g.cache.data["groups"]}
+    assert [e["name"] for e in groups["full_kv"]["entries"]] == ["layers.3.mixer.cache"]
+    assert groups["full_kv"]["entries"][0]["parts"][0]["shape"] == [16, 4, 256]
+    assert [e["name"] for e in groups["delta_state"]["entries"]] == [f"layers.{i}.mixer.cache" for i in range(3)]
+    assert [p["shape"] for p in groups["delta_state"]["entries"][0]["parts"]] == [[3, 8192], [32, 128, 128]]
+    # q, k, v of a DeltaNet layer: column slices of the conv output, 8192 elements a row
+    views = [t for t in g.data["tensors"] if t["kind"] == "view" and t["strides"][0] == 8192 and len(t["shape"]) == 3]
+    assert [(v["offset"], v["shape"]) for v in views[:3]] == [
+        (0, ["T", 16, 128]), (2048, ["T", 16, 128]), (4096, ["T", 32, 128])]
+    # the debug graph also outputs every layer's hidden state and the logits
+    d = mod.trace(mod.Config(layers=4), debug=True)
+    assert list(d.data["outputs"]) == ["oi.next_ids", "hidden.0", "hidden.1", "hidden.2", "hidden.3", "logits"]
+    assert d.shapes(T=3, B=2)[d.data["outputs"]["logits"]] == [2, 248320]
 
 
 def test_resolve_reports_compile_errors(tmp_path, monkeypatch):
@@ -301,12 +336,13 @@ def test_resolve_reports_compile_errors(tmp_path, monkeypatch):
 @pytest.mark.skipif(not has_gpu(), reason="needs nvcc and a GPU")
 def test_example_ops_compile_and_load(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENINFER_CACHE_DIR", str(tmp_path / "cache"))
-    g = load_example().trace()
+    mod = load_example()
+    g = mod.trace(mod.Config(layers=4))
     resolved = g.resolve_ops()
     assert [name for name, _ in resolved] == [op["name"] for op in g.data["ops"]]
     libs = [Path(lib) for _, lib in resolved]
     assert all(lib.is_file() and lib.parent == tmp_path / "cache" / "ops" for lib in libs)
-    assert len(set(libs)) == 8  # one library per source file
+    assert len(set(libs)) == len(resolved) - 1  # one library per source file (linear twice)
     mtimes = [lib.stat().st_mtime_ns for lib in libs]
     # the second time everything comes from the cache
     assert g.resolve_ops() == resolved
@@ -345,11 +381,17 @@ def test_memory_plan():
 
 
 def test_example_memory_plan_uses_inplace_adds():
-    g = load_example().trace()
+    mod = load_example()
+    g = mod.trace(mod.Config(layers=4))
     plan = g.memory_plan(T=8192, B=256)
-    # Smoke: h = add(h, norm(h)) twice and h = add(h, attn(h)); every add writes over h
-    assert len(plan.inplace) == 3
+    names = [g.data["ops"][n["op"]]["name"] for n in g.data["nodes"]]
+    in_place = [names[node] for node, _, _ in plan.inplace]
+    # both residual adds of every layer write over h; so do the gated norms and rope
+    assert in_place.count("add_bf16") == 8
+    assert in_place.count("rmsnorm_gated_bf16") == 3 and in_place.count("rope_bf16") == 2
     for node, output, inp in plan.inplace:
         assert plan.slots[output][0] == plan.slots[inp][0]
-    # [8192, 2560] bf16 blocks: the embedding output, a norm output and the head
-    assert plan.size <= 4 * 8192 * 2560 * 2
+    # outputs are never overwritten: with debug outputs the adds that would overwrite them do not
+    d = mod.trace(mod.Config(layers=4), debug=True)
+    outs = set(d.data["outputs"].values())
+    assert not [i for _, _, i in d.memory_plan(T=64, B=4).inplace if i in outs]

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::abi::{self, DestroyFn, InitFn, OpFn, WorkspaceFn};
+use super::abi::{self, DestroyFn, InitFn, OpFn, PrepareFn, WorkspaceFn};
 use super::OpError;
 
 /// A loaded op library. Libraries are never unloaded, so the function pointers stay valid for
@@ -13,6 +13,7 @@ pub(crate) struct OpLibrary {
     pub run: OpFn,
     pub workspace: Option<WorkspaceFn>,
     pub init: Option<InitFn>,
+    pub prepare: Option<PrepareFn>,
     pub destroy: Option<DestroyFn>,
 }
 
@@ -34,10 +35,11 @@ impl OpLibrary {
             let run = *lib.get::<OpFn>(b"oi_run\0").map_err(|_| bad("missing oi_run".into()))?;
             let workspace = lib.get::<WorkspaceFn>(b"oi_workspace\0").ok().map(|f| *f);
             let init = lib.get::<InitFn>(b"oi_init\0").ok().map(|f| *f);
+            let prepare = lib.get::<PrepareFn>(b"oi_prepare\0").ok().map(|f| *f);
             let destroy = lib.get::<DestroyFn>(b"oi_destroy\0").ok().map(|f| *f);
             // Never unload: the function pointers point into the library.
             std::mem::forget(lib);
-            Ok(Self { path: path.to_owned(), run, workspace, init, destroy })
+            Ok(Self { path: path.to_owned(), run, workspace, init, prepare, destroy })
         }
     }
 }

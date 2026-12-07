@@ -5,6 +5,7 @@ from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
 from .dim import B, Dim, P, T
 from .weights import WeightExpr, WeightManifest, concat, src, weight_manifest
 from .graph import Graph, Input, MemoryPlan, Module, ModuleList, Op, Parameter, Step, StepInputs, Tensor, register_op, trace
+from .engine import Engine
 from .types import (
     Attrs,
     array,
@@ -27,7 +28,7 @@ from .types import (
 )
 
 __all__ = [
-    "__version__",
+    "__version__", "Engine",
     "T", "B", "P", "Dim",
     "WeightExpr", "WeightManifest", "concat", "src", "weight_manifest",
     "CacheGroup", "CachePart", "CacheEntry", "CacheSpec",

@@ -157,6 +157,8 @@ fn run(e: &mut Engine<RefDevice>, ids: &[ReqId]) -> Vec<Vec<u32>> {
         for o in e.step(now).unwrap() {
             out.entry(o.req).or_default().extend(o.token);
         }
+        // a step that could not run is retried and then advances: requests never stall
+        assert!(e.stalled_steps() < 2, "stalled with {} requests pending", e.pending());
         assert!(now < 10_000, "no progress");
     }
     ids.iter().map(|id| out.remove(id).unwrap_or_default()).collect()
@@ -228,6 +230,53 @@ fn memory_pressure_preempts_and_still_matches() {
         }
         assert_no_leaks(&mut e);
     }
+}
+
+#[test]
+fn a_step_that_only_preempts_is_progress() {
+    // a long prompt still in chunked prefill while a short one decodes; each fits the 10 kv units
+    // alone, not together: the decode step preempts the decoding request and runs nothing
+    let mut e = engine_with(true, 10, 4, false, 12);
+    let prompts = [prompt(1, 30), prompt(2, 3)];
+    let ids = [e.submit(request(&prompts[0], 4), 0).unwrap(), e.submit(request(&prompts[1], 30), 0).unwrap()];
+    let mut out: HashMap<ReqId, Vec<u32>> = HashMap::new();
+    let (mut now, mut preempt_only) = (100, 0);
+    while e.pending() > 0 {
+        now += 1;
+        let steps = e.device().steps;
+        for o in e.step(now).unwrap() {
+            out.entry(o.req).or_default().extend(o.token);
+        }
+        preempt_only += (e.device().steps == steps && e.stalled_steps() == 0) as u32;
+        assert!(e.stalled_steps() < 2 && now < 1000, "stalled with {} requests pending", e.pending());
+    }
+    assert!(preempt_only > 0, "the scenario did not happen");
+    assert_eq!(out[&ids[0]], expected(&prompts[0], 4, true));
+    assert_eq!(out[&ids[1]], expected(&prompts[1], 30, true));
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn an_idle_engine_is_not_stalled() {
+    let mut e = engine(true, 40, 8, true);
+    for now in 1..10 {
+        assert!(e.step(now).unwrap().is_empty());
+        assert_eq!(e.stalled_steps(), 0);
+    }
+    let p = prompt(3, 9);
+    let id = e.submit(request(&p, 5), 10).unwrap();
+    assert_eq!(run(&mut e, &[id]), vec![expected(&p, 5, true)]);
+}
+
+#[test]
+fn a_request_larger_than_the_cache_stalls() {
+    // 44 tokens need 11 pages; 8 units hold 7 besides the null one
+    let mut e = engine_with(false, 8, 4, false, 16);
+    e.submit(request(&prompt(1, 40), 4), 0).unwrap();
+    for now in 1..10 {
+        e.step(now).unwrap();
+    }
+    assert!(e.stalled_steps() >= 2);
 }
 
 #[test]

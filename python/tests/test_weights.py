@@ -169,14 +169,18 @@ def test_example_weights_against_the_checkpoint():
     spec.loader.exec_module(mod)
     m = mod.trace().weights
     m.validate()
-    names = sorted(t["name"] for t in m.data["targets"])
-    assert names == ["final_norm.weight", "model.language_model.embed_tokens.weight", "norms.0.weight", "norms.1.weight"]
+    targets = {t["name"]: t for t in m.data["targets"]}
+    assert len(targets) == 402  # 24 DeltaNet layers x 13, 8 attention layers x 11, embedding, final norm
+    assert targets["layers.0.mlp.gate_up.weight"]["shape"] == [18432, 2560]
+    assert targets["layers.0.mixer.dt_bias"]["dtype"] == "f32"
     path = checkpoint()
     if path is None:
         pytest.skip("no Qwen3.5-4B checkpoint")
+    # every text tensor of the checkpoint is used: what is left is the vision encoder and MTP head
     unused = m.check(path)
-    assert unused["model.visual"] == 297
+    assert unused == {"model.visual": 297, "mtp.fc": 1, "mtp.layers": 11, "mtp.norm": 1,
+                      "mtp.pre_fc_norm_embedding": 1, "mtp.pre_fc_norm_hidden": 1}
     # a recipe the checkpoint cannot satisfy names the problem
     m.data["targets"][0]["shape"] = [7]
-    with pytest.raises(ValueError, match="final_norm.weight"):
+    with pytest.raises(ValueError, match=m.data["targets"][0]["name"]):
         m.check(path)

@@ -232,7 +232,9 @@ add = oi.register_op("add_bf16", source="kernel/add.cu",
 
 - **函数名固定**：每个算子都导出 `oi_run` / `oi_workspace` / `oi_init` / `oi_destroy`，每个 `.so` 单独以 `RTLD_LOCAL` 加载，不会冲突。`oi_abi_version()` 由头文件定义，加载时检查，不兼容就拒绝加载并给出明确报错。
 - **Python 侧的声明是唯一依据**：名字、源文件、各输入输出的 dtype、attrs 的结构都由 `register_op` 给出。名字只是标签，框架不检查它和代码是否一致（写着 gelu、实际是 relu，是作者自己的错）。同一个源文件可以用不同名字注册多次，比如一个文件按运行时 dtype 分派，分别注册成 `rmsnorm_bf16`、`rmsnorm_f16`；它们共用一个编译结果。
-- **算子是纯计算**：不分配显存、不创建 stream。workspace 由显存规划器统一分配；通信器、IPC 缓冲区、cuBLAS handle 等资源由框架创建，经 `oi_context_t` 传入。
+- **算子是纯计算**：不分配显存、不创建 stream。workspace 由显存规划器统一分配；需要多 rank 协调的资源（通信器、IPC 缓冲区）由框架创建，经 `oi_context_t` 传入。只属于本机一张卡的库句柄（如 cuBLASLt handle）由算子自己在 `oi_init` 里按设备共享一份（引用计数，`oi_destroy` 归还），框架核心因此不链接这些库。
+- **链接库**：`register_op(..., link=["cublasLt"])` 声明算子要链接的库（只允许库名字符），计入编译缓存的 key。
+- **可选的 `oi_prepare`**：`int32_t oi_prepare(const oi_context_t*, const oi_tensor_t* inputs, int32_t n, const oi_tensor_t* outputs, int32_t m, const void* attrs, size_t len, size_t workspace_bytes)` 只给张量描述（形状、步长、dtype，不读写数据）。执行器在捕获每个 CUDA Graph 桶之前，对每个节点按该桶的形状调用一次，让算子在捕获之外做主机端的准备（如 GEMM 选算法并缓存）；eager 执行的形状由算子在 `oi_run` 里自己准备。不能拿真实数据做预热：图里有写缓存的算子，输入区的旧数据会写坏缓存。
 - **C 结构体**：首字段都是 `struct_size`，新字段只能追加在末尾（`oi_tensor_t` 例外：它在热路径上按数组传递，保持紧凑）。
 - **attrs**：按声明的字段顺序、C 结构体的自然对齐规则打包（标量 `i32/i64/u32/f32/f64/bool` 与定长数组）；没有 `struct_size` 头，算子应检查 `attrs_len == sizeof(结构体)`。
 - **校验**：构建执行计划时检查张量个数与 dtype 符合声明；**形状不做校验**。
@@ -304,8 +306,36 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 - **形状符号由框架定义**：`T`（本步 token 数）、`B`（本步序列数）、`P`（本步视觉 patch 数），执行器每步绑定。模型不声明自己的符号；其余维度都是常数。维度表达式支持 `+ - * //` 和括号。
 - **图的内容**：算子声明表（来自 `register_op`）、张量表（输入 / 权重 / 激活 / 视图 / 缓存，缓存见 7.4.4）、节点表、具名输出。一个模型可以导出多张图（文本步、视觉编码器）。
 - **激活是 SSA**：每个激活张量只被一个节点写一次；只有用到的权重进入图。
-- **视图**：`view`（只用于连续张量）和 `slice` 由框架处理，不需要算子；视图总是指向根张量（偏移 + 步长），目前只读，不能作为算子输出。越界在绑定形状时检查。
+- **视图**：`view`（只用于连续张量）、`slice` 与 `unflatten`（把步长为 1 的最后一维拆成多维，可用于按行跨步的张量，如 `[T, 8192]` 切出的 `[T, 2048]` 拆成 `[T, 16, 128]`）由框架处理，不需要算子；视图总是指向根张量（偏移 + 步长），目前只读，不能作为算子输出。越界在绑定形状时检查。算子在注释里写明接受哪些布局（如“最后一维连续、行可跨步”），在 `oi_run` 里检查。
 - **两层校验**：Python 侧在调用时就检查输入个数、dtype、attrs；Rust 侧解析 JSON 时再完整校验一遍（id 顺序、名字唯一、先写后读、dtype 与声明一致、attrs 能打包等），所以手写或改过的 JSON 也安全。
+
+#### 7.1.1 Qwen3.5-4B 文本模型（M0）
+
+目标：单卡跑通完整的文本模型，与 HuggingFace transformers 对齐。视觉编码器、MTP、`Sampler`、tokenizer、HTTP 服务在它之后。
+
+- **新增算子（4 个）**：
+  - `linear`：cuBLASLt，`y[M,N] = x[M,K] · W[N,K]ᵀ`，f32 累加，输出 bf16 或 f32（同一个源文件注册两次）；`x` 的行可跨步；workspace 32 MiB（串行的节点共用一块）；按设备共享 handle，按 `(M, N, K, 步长, dtype)` 缓存算法，捕获前经 `oi_prepare` 准备。
+  - `rope`：只转每个头的前 `rotary_dim` 维（Qwen3.5：64 / 256），NeoX 式 `rotate_half`，频率与 cos/sin 在 f32 里现算（HF 先把 cos/sin 转成 bf16，这点差异由容差覆盖）；位置接受 `[T]`，也接受以后视觉用的 `[3, T]`（按 `mrope_section` 与 interleaved 规则选轴）；原地写回 q、k。
+  - `sigmoid_mul`：全注意力的输出门 `o · sigmoid(gate)`，原地。
+  - `rmsnorm_gated`：线性注意力的输出 `rmsnorm(o, w) · silu(z)`，`w` 是普通的乘数（不是 `1 + w`，f32）；照 HF 的顺序：f32 里归一化，转回 bf16，乘 `w`，乘 `silu(z)`，转 bf16。
+- **全注意力层**：`input_layernorm` → `q`、`gate`、`k`、`v` 四个 GEMM（`q_proj` 用配方按头拆成 query 与 gate 两个权重）→ q / k 各自按头 `rmsnorm`（`1 + w`）→ `rope` → `kv_write` → `paged_attention`（scale = 1/16）→ `sigmoid_mul` → `o_proj` → 加残差。
+- **线性注意力层（Gated DeltaNet）**：`input_layernorm` → `in_proj_qkv`（checkpoint 里就是 q 2048 | k 2048 | v 4096）、`z`、`a`、`b` 四个 GEMM → `gdn_conv`（silu）→ `unflatten` 出按行跨步的 q `[T,16,128]`、k、v `[T,32,128]` → `gdn_gates`（`dt_bias` 由配方转成 f32）→ `gated_delta_rule`（`l2norm_qk`，scale = 1/√128；第 h 个 value 头用第 h/2 个 key 头）→ `rmsnorm_gated` → `out_proj` → 加残差。缓存：一个 state 组，每层 `conv [3, 8192] bf16` 与 `ssm [32, 128, 128] f32`，24 层一份约 49 MiB。
+- **MLP**：`gate+up` 由配方拼成 `[18432, 2560]`，一个 GEMM 后接 `silu_mul`，再 `down_proj`。
+- **lm_head**：与 embedding 共用同一个 `Parameter`；`gather_rows` 先挑出采样的行，再 final norm，再乘 embedding 的转置，logits 用 **f32**（248320 个候选在 20 附近 bf16 的间隔是 0.125，容易并列；采样也要 f32）。
+- **为 M1 的 TP 留好结构**：模型里用 `ColumnLinear(in, parts=[...])` 与 `RowLinear(...)`，每个 part 记下自己的配方、按头还是按通道切；M0 下就是一个本地 GEMM。M1 只改这两个模块：每个 part 各自切片再拼接，`RowLinear` 在加残差之前 allreduce。`conv1d.weight` 与 `in_proj_qkv` 按 q / k / v 三段同步切；KV 头只有 4 个，TP 大于 4 时要复制。各种 norm 的权重整份复制。
+- **融合推迟到 M1**：add + rmsnorm、qk_norm + rope + kv_write、更大的投影拼接，都等有了时间线再定。M1 的大头是把逐 token 的 DeltaNet 换成分块算法、注意力换成 FlashAttention 式实现。
+- **与 HF 对齐**：
+  - GPU 机器上另建 uv 环境装 torch 与 transformers（固定 5.27.0）。16 GB 放不下两份模型：HF 跑完把中间结果与 logits 写盘再退出，OpenInfer 读入比对。
+  - 模型带调试开关，把指定层的输出作为额外的具名输出导出；Python 侧有最小的 `oi.Engine`（加载图、配方、checkpoint，提交 token、执行一步，返回 token 与调试输出）。
+  - 排查时先让 HF 的 prefill 也走递归算法（两边计算顺序相同），再对照 HF 默认的分块算法。
+  - 验收（初值，先在固定的 prompt 集上校准再定死）：逐层隐状态相对 L2 第 0 层 ≤ 5e-3、第 31 层 ≤ 3e-2；teacher-forced logits 的 KL < 1e-3，HF 第一名领先第二名 0.3 以上的位置第一名 100% 相同；答案明确的 prompt 上 greedy 生成一致（分叉只允许发生在 HF 自己也接近的那一步）；OpenInfer 自身：同一个桶 eager 与 CUDA Graph 逐位相同，chunked prefill、前缀命中、混批与单条比在容差内一致且 token 相同。
+- **顺序**：框架小改动（`link=`、`oi_prepare`、`unflatten`、`gated_delta_rule` 支持行跨步）→ 4 个算子各自单测（`linear` 先在真机上测通捕获与重放）→ 32 层配方经 `manifest.check()` 校验，没用到的只剩 `model.visual` 与 `mtp` → 第 0 层、第 3 层单独对齐 → 32 层 + lm_head → 调度器与缓存各条路径。
+- **已实现（M0）与对齐结果**（RTX 5060 Ti，transformers 5.27.0，5 条 5–103 token 的 prompt；103 token 的那条按 64 的 checkpoint 步长分两步 prefill）：
+  - `examples/qwen3_5/`：`qwen3_5.py`（完整文本模型，`Config.from_checkpoint`，`debug=True` 导出各层隐状态与 logits）、`hf_reference.py`（HF 参照，可选递归 prefill、只取前 N 层、f32）、`compare_hf.py`（逐层、logits、teacher forcing、greedy）、`check_engine.py`（引擎各条路径与单条运行比 token）。Python 侧 `oi.Engine`（加载图、配方与 checkpoint，submit / step / generate，`last_outputs` 取调试输出）。
+  - 校准：前 4 层对照 HF 的 f32 结果，我们的误差（第 0 层相对 L2 3.0–4.5e-3）与 HF 自己 bf16 的误差（2.8–4.9e-3）同量级，logits 的 KL 还略小；HF 分块与递归算法之间只差约 3e-4。所以与 HF-bf16 之间约 4e-3 的差距是 bf16 舍入位置不同，不是实现错误。
+  - 32 层对照 HF-bf16：各层隐状态相对 L2 ≤ 2.8e-2（余弦 ≥ 0.99983）；最后位置 logits 的 KL ≤ 6e-4，teacher forcing 平均 KL ≤ 4.8e-4；greedy 32 步两条完全一致，另三条在第 10、24、30 步分叉：前两处 HF 自己的前两名 logits 完全相等（bf16 并列），第三处只差 0.125（该幅值下 bf16 的一个间隔）。
+  - Python 侧的 `step` 只在连续两步既没跑设备、也没抢占时才判定卡住（`Engine::stalled_steps`）：只抢占的一步释放了显存，是进展。
+  - 引擎自身：CUDA Graph decode、混批、混批 + CUDA Graph、分块 prefill（每步 48 token）、前缀命中与命中后加长的 prompt，与单条、eager、整段 prefill、无前缀缓存的结果逐 token 相同。
 
 ### 7.2 权重加载
 - **默认运行时切分**：直接读取 HuggingFace 原始 safetensors，每个 rank 只读自己需要的字节，在 CPU 上完成切分、转置、RoPE 重排、融合。
@@ -730,7 +760,11 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 源码级扩展为主，自建发行版 | 二进制 ABI 维护成本高 |
 | 二进制 ABI 只有算子一套 | 算子数量多、编译慢，需要独立分发；传输和存储交给 NIXL |
 | 传输 / 存储的二进制扩展走 NIXL | NIXL 已有 UCX、GDS、Mooncake 等后端和插件机制，主流推理框架都在用 |
-| 算子 ABI 带 `oi_context_t` 与可选 `init` / `destroy` | 通信器、IPC 缓冲区、cuBLAS handle 等资源需要由框架创建 |
+| 算子 ABI 带 `oi_context_t` 与可选 `init` / `destroy` | 通信器、IPC 缓冲区等需要多 rank 协调的资源由框架创建 |
+| cuBLASLt handle 由算子按设备共享，不经 `oi_context_t` | 框架核心不链接 cuBLAS；算子保持自包含；每个节点一个 handle 太多（约 250 个 linear 节点） |
+| 可选的 `oi_prepare`，捕获每个桶之前调用 | 选 GEMM 算法这类主机端准备不能放在捕获期间；拿真实数据预热会写坏缓存 |
+| M0 只拼 MLP 的 gate+up，其余投影分开 | 输出都是连续张量，现有算子不用改；唯一的跨步拆分（conv 之后的 q / k / v）用 `unflatten` |
+| logits 用 f32 | 词表大，bf16 在常见幅值上间隔 0.125，容易并列；采样要 f32 |
 | 框架不带算子；算子由模型作者在 Python 侧声明，一个源文件一个算子，由框架编译 | 声明与模型放在一起，唯一依据清楚；用户不写构建文件和注册代码；只编译、加载模型用到的算子，改一个算子只重编这一个 |
 | 显式并行模块 + `ParallelConfig` | 算子按形状特化，切分后的形状必须显式可见；不引入切分推导器 |
 | PyO3 进程内建图，Rust 负责服务 | 开发调试顺手，请求路径上没有 GIL |

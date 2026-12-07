@@ -1,5 +1,5 @@
 // gated_delta_rule (f32, f16, bf16): recurrent gated delta rule with per-sequence state
-//   inputs: q [T, Hk, Dk], k [T, Hk, Dk], v [T, Hv, Dv] (same float dtype),
+//   inputs: q [T, Hk, Dk], k [T, Hk, Dk], v [T, Hv, Dv] (same float dtype; row-strided),
 //           g [T, Hv] (f32), beta [T, Hv] (f32),
 //           cu_seqlens [B + 1], in_slots [B], out_slots [B] (i32)
 //   outputs: o [T, Hv, Dv] (same float dtype), state [U, Hv, Dk, Dv] (f32; padded leading stride)
@@ -26,7 +26,8 @@ __global__ void gated_delta_rule_kernel(const T* q, const T* k, const T* v, cons
                                         const float* beta, const int32_t* cu_seqlens,
                                         const int32_t* in_slots, const int32_t* out_slots, T* o,
                                         float* state, int64_t Hk, int64_t Hv,
-                                        int64_t Dk, int64_t Dv, int64_t units, int64_t state_stride,
+                                        int64_t Dk, int64_t Dv, int64_t q_stride, int64_t k_stride,
+                                        int64_t v_stride, int64_t units, int64_t state_stride,
                                         float scale, bool l2norm_qk) {
     extern __shared__ float smem[];
     float* q_s = smem;
@@ -61,11 +62,12 @@ __global__ void gated_delta_rule_kernel(const T* q, const T* k, const T* v, cons
     }
 
     for (int64_t t = start; t < end; ++t) {
-        const int64_t qk_base = (t * Hk + hk) * Dk;
+        const int64_t q_base = t * q_stride + hk * Dk;
+        const int64_t k_base = t * k_stride + hk * Dk;
         float q_ss = 0.f, k_ss = 0.f;
         for (int64_t ik = tid; ik < Dk; ik += kTileV) {
-            const float qv = to_f32(q[qk_base + ik]);
-            const float kv = to_f32(k[qk_base + ik]);
+            const float qv = to_f32(q[q_base + ik]);
+            const float kv = to_f32(k[k_base + ik]);
             q_s[ik] = qv;
             k_s[ik] = kv;
             q_ss += qv * qv;
@@ -82,8 +84,9 @@ __global__ void gated_delta_rule_kernel(const T* q, const T* k, const T* v, cons
         if (active_v) {
             const float decay = expf(g[t * Hv + h]);
             const float beta_t = beta[t * Hv + h];
-            const int64_t vo_idx = (t * Hv + h) * Dv + iv;
-            const float vt = to_f32(v[vo_idx]);
+            const int64_t v_idx = t * v_stride + h * Dv + iv;
+            const int64_t o_idx = (t * Hv + h) * Dv + iv;
+            const float vt = to_f32(v[v_idx]);
 
             float kv_mem = 0.f;
             for (int64_t ik = 0; ik < Dk; ++ik) {
@@ -99,7 +102,7 @@ __global__ void gated_delta_rule_kernel(const T* q, const T* k, const T* v, cons
                 S_s[ik * kTileV + tid] = s;
                 out_val += s * q_s[ik];
             }
-            o[vo_idx] = from_f32<T>(out_val);
+            o[o_idx] = from_f32<T>(out_val);
         }
         __syncthreads();
     }
@@ -109,6 +112,10 @@ __global__ void gated_delta_rule_kernel(const T* q, const T* k, const T* v, cons
             state_out[ik * Dv + iv] = S_s[ik * kTileV + tid];
         }
     }
+}
+
+inline bool is_row_strided_3d(const oi_tensor_t& t) {
+    return t.stride[2] == 1 && t.stride[1] == t.shape[2] && t.stride[0] >= t.shape[1] * t.shape[2];
 }
 
 template <class T>
@@ -132,9 +139,9 @@ int32_t run_gated_delta_rule(const oi_tensor_t* in, oi_tensor_t* out, float scal
         in_slots.shape[0] != B || out_slots.shape[0] != B || o.shape[0] != rows ||
         o.shape[1] != Hv || o.shape[2] != Dv || state.shape[1] != Hv || state.shape[2] != Dk ||
         state.shape[3] != Dv || !is_cache_part(state) ||
-        !is_contiguous(q) || !is_contiguous(k) || !is_contiguous(v) || !is_contiguous(g) ||
-        !is_contiguous(beta) || !is_contiguous(cu) || !is_contiguous(in_slots) ||
-        !is_contiguous(out_slots) || !is_contiguous(o))
+        !is_row_strided_3d(q) || !is_row_strided_3d(k) || !is_row_strided_3d(v) ||
+        !is_contiguous(g) || !is_contiguous(beta) || !is_contiguous(cu) ||
+        !is_contiguous(in_slots) || !is_contiguous(out_slots) || !is_contiguous(o))
         return OI_ERR_INVALID_ARG;
 
     if (B == 0 || Hv == 0 || Dv == 0) return OI_OK;
@@ -146,8 +153,8 @@ int32_t run_gated_delta_rule(const oi_tensor_t* in, oi_tensor_t* out, float scal
         static_cast<const float*>(g.data), static_cast<const float*>(beta.data),
         static_cast<const int32_t*>(cu.data), static_cast<const int32_t*>(in_slots.data),
         static_cast<const int32_t*>(out_slots.data), static_cast<T*>(o.data),
-        static_cast<float*>(state.data), Hk, Hv, Dk, Dv, state.shape[0], state.stride[0], scale,
-        l2norm_qk);
+        static_cast<float*>(state.data), Hk, Hv, Dk, Dv, q.stride[0], k.stride[0], v.stride[0],
+        state.shape[0], state.stride[0], scale, l2norm_qk);
     return launch_status();
 }
 

@@ -130,6 +130,10 @@ pub struct Engine<D: Device> {
     events: Vec<TimedEvent>,
     next_req: ReqId,
     next_event: u64,
+    /// Steps in a row that neither ran the device nor preempted (see [`Engine::stalled_steps`]).
+    stalled: u32,
+    /// Steps sent to the device.
+    device_steps: u64,
 }
 
 impl<D: Device> Engine<D> {
@@ -170,6 +174,8 @@ impl<D: Device> Engine<D> {
             events: Vec::new(),
             next_req: 0,
             next_event: 0,
+            stalled: 0,
+            device_steps: 0,
         })
     }
 
@@ -236,7 +242,20 @@ impl<D: Device> Engine<D> {
         let view = EngineView::new(&self.cfg, &self.kv, &self.layout, &self.requests);
         self.sched.on_events(now, &events, &view);
         let decision = self.sched.schedule(now, &view);
-        self.apply(decision, now)
+        let preempted = !decision.preempt.is_empty();
+        let steps = self.device_steps;
+        let outputs = self.apply(decision, now)?;
+        // an idle engine is not stalled: polling it must not count against the next request
+        let progressed = self.requests.is_empty() || preempted || self.device_steps != steps;
+        self.stalled = if progressed { 0 } else { self.stalled.saturating_add(1) };
+        Ok(outputs)
+    }
+
+    /// Steps in a row that neither ran the device nor preempted a request. One is normal: a
+    /// step that could not get its units requeues its admissions and lets the scheduler react.
+    /// With requests pending, two or more mean none of them can advance.
+    pub fn stalled_steps(&self) -> u32 {
+        self.stalled
     }
 
     fn apply(&mut self, d: Decision, now: Tick) -> Result<Vec<Output>, EngineError> {
@@ -287,6 +306,7 @@ impl<D: Device> Engine<D> {
 
         let leases = self.lease(&rows)?;
         let lowered = self.lower(&rows)?;
+        self.device_steps += 1;
         let next = self.device.run(&lowered);
         for (g, lease) in leases {
             self.kv.store_mut(g).end_lease(lease)?;

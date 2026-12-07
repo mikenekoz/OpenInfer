@@ -15,7 +15,7 @@ python-source = "python"
 module-name = "openinfer._core"
 
 [dependency-groups]
-dev = ["maturin>=1.5,<2", "pytest>=8"]
+dev = ["maturin>=1.5,<2", "pytest>=8", "numpy>=2"]
 
 [tool.uv]
 # the extension is built with `maturin develop` (scripts/test-python.sh), not by uv

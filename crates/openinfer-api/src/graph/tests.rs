@@ -55,6 +55,9 @@ fn valid_graph() {
     let mut v = tiny();
     v["ops"][1]["inplace"] = json!([[0, 0]]);
     assert_eq!(parse(&v).unwrap().ops()[1].inplace, vec![(0, 0)]);
+    assert!(parse(&v).unwrap().ops()[1].link.is_empty());
+    v["ops"][1]["link"] = json!(["cublasLt"]);
+    assert_eq!(parse(&v).unwrap().ops()[1].link, ["cublasLt"]);
 }
 
 #[test]
@@ -124,6 +127,7 @@ fn structural_errors() {
         (Box::new(|v| v["ops"][1]["attrs"][0][1] = json!("f16")), "unknown type"),
         (Box::new(|v| v["ops"][1]["inplace"] = json!([[0, 2]])), "out of range"),
         (Box::new(|v| v["ops"][1]["inplace"] = json!([[0, 0], [0, 1]])), "reuses an output"),
+        (Box::new(|v| v["ops"][1]["link"] = json!(["-Wl,evil"])), "not a library name"),
         (Box::new(|v| v["tensors"][0]["extra"] = json!(1)), "invalid graph JSON"),
     ];
     for (mutate, want) in cases {

@@ -11,6 +11,7 @@
  *     OI_EXPORT int32_t oi_run(...);         required
  *     OI_EXPORT size_t  oi_workspace(...);   optional: 0 bytes when absent
  *     OI_EXPORT int32_t oi_init(...);        optional: runs once per op instance
+ *     OI_EXPORT int32_t oi_prepare(...);     optional: runs before capture for each graph bucket
  *     OI_EXPORT void    oi_destroy(...);     optional: frees what oi_init created
  *
  * with the signatures declared below. oi_abi_version() is defined by this header.
@@ -116,6 +117,18 @@ OI_EXPORT int32_t oi_run(
 OI_EXPORT size_t  oi_workspace(const oi_tensor_t* max_inputs, int32_t n_inputs,
                                const void* attrs, size_t attrs_len);
 OI_EXPORT int32_t oi_init(const oi_init_args_t* args, void** op_state);
+
+/* Optional. Host-side preparation for one launch shape, outside any CUDA Graph capture: the
+ * framework calls it before capturing each graph bucket, once per node, with the tensors that
+ * bucket will launch with (shapes, strides, dtypes and addresses; it must not read or write the
+ * data, and must not enqueue work). Use it for work that must not happen during capture, e.g.
+ * choosing a GEMM algorithm for this shape and caching it in op_state. Shapes run eagerly are not
+ * prepared: oi_run prepares those itself. Returns OI_OK or an error code. */
+OI_EXPORT int32_t oi_prepare(const oi_context_t* ctx,
+                             const oi_tensor_t* inputs, int32_t n_inputs,
+                             const oi_tensor_t* outputs, int32_t n_outputs,
+                             const void* attrs, size_t attrs_len, size_t workspace_bytes);
+
 OI_EXPORT void    oi_destroy(void* op_state);
 
 /* Defined here, so op files need not: the framework checks it when loading. Weak, so it is

@@ -1,5 +1,8 @@
 //! [`ExecutorDevice`]: runs lowered steps on an executor (synchronously, on its thread).
 
+use std::collections::BTreeMap;
+
+use openinfer_api::dtype::DType;
 use openinfer_api::graph::Bindings;
 
 use super::core::{Device, EngineError};
@@ -8,6 +11,15 @@ use crate::exec::Executor;
 
 pub struct ExecutorDevice {
     exec: Executor,
+    debug_outputs: Vec<(String, DType)>,
+    last_outputs: BTreeMap<String, HostOutput>,
+}
+
+/// A named output of the last device step, including any bucket padding.
+pub struct HostOutput {
+    pub shape: Vec<i64>,
+    pub dtype: DType,
+    pub bytes: Vec<u8>,
 }
 
 impl ExecutorDevice {
@@ -19,11 +31,23 @@ impl ExecutorDevice {
         if let Some((name, _)) = exec.graph().inputs().find(|(n, _)| !n.starts_with("oi.")) {
             return Err(EngineError::Config(format!("graph input {name:?} is not a framework-defined input")));
         }
-        Ok(Self { exec })
+        let debug_outputs = exec
+            .graph()
+            .outputs()
+            .iter()
+            .filter(|(name, _)| name.as_str() != NEXT_IDS)
+            .map(|(name, &id)| (name.clone(), exec.graph().tensors()[id].dtype))
+            .collect();
+        Ok(Self { exec, debug_outputs, last_outputs: BTreeMap::new() })
     }
 
     pub fn executor(&self) -> &Executor {
         &self.exec
+    }
+
+    /// Extra graph outputs from the last run. Empty before the first run.
+    pub fn last_outputs(&self) -> &BTreeMap<String, HostOutput> {
+        &self.last_outputs
     }
 }
 
@@ -57,6 +81,15 @@ impl Device for ExecutorDevice {
         }
         let ticket = inputs.submit().map_err(err)?;
         let out = self.exec.finish(ticket).map_err(err)?;
+        for (name, dtype) in &self.debug_outputs {
+            let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostOutput {
+                shape: Vec::new(),
+                dtype: *dtype,
+                bytes: Vec::new(),
+            });
+            out.shape(name).map_err(err)?.clone_into(&mut host.shape);
+            out.bytes(name).map_err(err)?.clone_into(&mut host.bytes);
+        }
         Ok(out.get::<i32>(NEXT_IDS).map_err(err)?.to_vec())
     }
 }

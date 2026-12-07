@@ -1,0 +1,92 @@
+"""Run a traced text model on the calling thread."""
+
+import os
+
+from . import _core
+from .cache import CacheSpec
+from .graph import Graph
+
+
+class Engine:
+    """Load a traced graph and its checkpoint into a single device arena of `memory` bytes.
+
+    Steps allow up to `max_tokens` tokens (2048) and `max_rows` sequences (64). By default,
+    decode captures powers of two through 64 that fit both limits. Pass `decode_buckets=[]`
+    for eager execution. Each state group gets `state_units` units (default 4 * max_rows).
+    Paged groups split the remaining memory. Prefix caching defaults to enabled on device 0.
+    """
+
+    def __init__(self, graph: Graph, checkpoint, *, memory: int, max_seq_len: int, **kw):
+        cache = graph.cache if graph.cache is not None else CacheSpec.build([])
+        self._engine = _core.Engine(
+            graph.to_json(), cache.to_json(), graph.weights.to_json(), os.fspath(checkpoint),
+            memory=memory, max_seq_len=max_seq_len, **kw,
+        )
+        self._deferred = []
+
+    def submit(self, prompt: list[int], max_new_tokens: int, stop=(), priority: int = 0) -> int:
+        return self._engine.submit(prompt, max_new_tokens, stop, priority)
+
+    def step(self) -> list[tuple[int, int | None, str | None]]:
+        """Run one scheduling round and return (request id, token, finish reason) events."""
+        events = self._engine.step()
+        if self._deferred:
+            events = self._deferred + events
+            self._deferred = []
+        return events
+
+    def cancel(self, req: int) -> None:
+        """Cancel a request. Its completion event is returned by the next step."""
+        self._engine.cancel(req)
+
+    def pending(self) -> int:
+        return self._engine.pending()
+
+    def info(self) -> dict:
+        """Memory usage in bytes, cache units, captured buckets, load report and step counts."""
+        return self._engine.info()
+
+    def last_outputs(self) -> dict:
+        """Extra named outputs of the last device step, including any bucket padding."""
+        try:
+            import numpy as np
+        except ImportError as e:
+            raise ImportError("Install numpy to read debug outputs with Engine.last_outputs()") from e
+
+        dtypes = {"bf16": np.uint16, "f32": np.float32, "i32": np.int32, "f16": np.float16,
+                  "i64": np.int64, "i8": np.int8, "u8": np.uint8, "bool": np.bool_}
+        outputs = {}
+        for name, (shape, dtype, raw) in self._engine.last_outputs().items():
+            if dtype not in dtypes:
+                raise ValueError(f"unsupported debug output dtype {dtype!r} for {name!r}")
+            values = np.frombuffer(raw, dtype=dtypes[dtype])
+            if dtype == "bf16":
+                values = (values.astype(np.uint32) << 16).view(np.float32)
+            outputs[name] = values.reshape(shape)
+        return outputs
+
+    def generate(self, prompts: list[list[int]], max_new_tokens: int, stop=()) -> list[list[int]]:
+        """Generate in prompt order. Events for other requests are saved for the next step()."""
+        tokens = []
+        active = {}
+        deferred = []
+        try:
+            for prompt in prompts:
+                req = self.submit(prompt, max_new_tokens, stop)
+                active[req] = []
+                tokens.append(active[req])
+            while active:
+                for event in self.step():
+                    req, token, finish = event
+                    if req not in active:
+                        deferred.append(event)
+                        continue
+                    if token is not None:
+                        active[req].append(token)
+                    if finish is not None:
+                        del active[req]
+        finally:
+            self._deferred.extend(deferred)
+            for req in active:
+                self.cancel(req)
+        return tokens

@@ -83,6 +83,13 @@ inline bool valid_kv_caches(const oi_tensor_t& k, const oi_tensor_t& v) {
 
 inline int64_t last_dim(const oi_tensor_t& t) { return t.ndim > 0 ? t.shape[t.ndim - 1] : 1; }
 
+inline bool same_shape(const oi_tensor_t& a, const oi_tensor_t& b) {
+    if (a.ndim != b.ndim) return false;
+    for (int32_t i = 0; i < a.ndim; ++i)
+        if (a.shape[i] != b.shape[i]) return false;
+    return true;
+}
+
 // Every tensor's dtype matches the declaration. Cheap host-side guard against a Python
 // declaration that disagrees with the kernel.
 inline bool dtypes_are(const oi_tensor_t* ts, int32_t n, int32_t code) {

@@ -11,16 +11,21 @@ use crate::ops::{Compiler, OpDef, OpError, OpRegistry};
 /// Compile every op source the graph uses (in parallel, cached) and register its ops. The
 /// result is indexed like [`Graph::ops`], so `node.op` indexes it directly.
 pub fn resolve_ops(graph: &Graph, registry: &mut OpRegistry, compiler: &Compiler) -> Result<Vec<Arc<OpDef>>, OpError> {
-    let mut sources: Vec<&PathBuf> = graph.ops().iter().map(|d| &d.source).collect();
-    sources.sort();
-    sources.dedup();
+    // one build per source and set of link libraries
+    let mut builds: Vec<(&PathBuf, &[String])> = graph.ops().iter().map(|d| (&d.source, d.link.as_slice())).collect();
+    builds.sort();
+    builds.dedup();
     let built: Vec<Result<PathBuf, OpError>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = sources.iter().map(|src| s.spawn(move || compiler.compile(src))).collect();
+        let jobs: Vec<_> = builds.iter().map(|&(src, link)| s.spawn(move || compiler.compile(src, link))).collect();
         jobs.into_iter().map(|j| j.join().expect("op compilation panicked")).collect()
     });
-    let mut libraries = HashMap::with_capacity(sources.len());
-    for (src, lib) in sources.into_iter().zip(built) {
-        libraries.insert(src, lib?);
+    let mut libraries = HashMap::with_capacity(builds.len());
+    for (key, lib) in builds.into_iter().zip(built) {
+        libraries.insert(key, lib?);
     }
-    graph.ops().iter().map(|decl| registry.register_library(decl.clone(), &libraries[&decl.source])).collect()
+    graph
+        .ops()
+        .iter()
+        .map(|decl| registry.register_library(decl.clone(), &libraries[&(&decl.source, decl.link.as_slice())]))
+        .collect()
 }

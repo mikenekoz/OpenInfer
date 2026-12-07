@@ -24,6 +24,7 @@ fn decl(op: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSc
         outputs: outputs.into(),
         attrs,
         inplace: vec![],
+        link: vec![],
     }
 }
 
@@ -89,6 +90,7 @@ fn register_and_launch() {
 
     let op = add.instantiate(0, no_attrs()).unwrap();
     assert_eq!(op.workspace_bytes(&[ta, tb]), 0);
+    op.prepare(&[ta, tb], &[tc], 0).unwrap();
     let stream = Stream::new(0).unwrap();
     unsafe { op.launch(&[ta, tb], &mut [tc], None, &stream).unwrap() };
     stream.synchronize().unwrap();
@@ -129,7 +131,7 @@ fn attrs_reach_the_kernel() {
 }
 
 #[test]
-fn init_workspace_destroy() {
+fn init_workspace_prepare_destroy() {
     let path = fixture("counter", None);
     let lib = unsafe { libloading::Library::new(&path) }.unwrap();
     let destroyed = unsafe { *lib.get::<unsafe extern "C" fn() -> i32>(b"fixture_destroyed_count\0").unwrap() };
@@ -153,9 +155,82 @@ fn init_workspace_destroy() {
     unsafe { op.launch(&[tx], &mut tout, None, &stream).unwrap() };
     assert_eq!(read(), 42);
 
+    let err = op.prepare(&[tx], &tout, 39).unwrap_err();
+    assert!(matches!(err, OpError::Prepare { ref name, code: 1 } if name == "counter_i32"), "{err}");
+    op.prepare(&[tx], &tout, 40).unwrap();
+    unsafe { op.launch(&[tx], &mut tout, None, &stream).unwrap() };
+    assert_eq!(read(), 51);
+
     let before = unsafe { destroyed() };
     drop(op);
     assert_eq!(unsafe { destroyed() }, before + 1);
+}
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn capture_prepares_each_node_before_launching_the_bucket() {
+    use std::cell::RefCell;
+
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::device::DeviceArena;
+    use openinfer_core::exec::{ExecConfig, ExecError, Executor};
+    use serde_json::json;
+
+    // The fake backend runs the CPU op during capture. Each node's start attr is its index.
+    thread_local! { static CALLS: RefCell<Vec<(u8, i32, i64, usize)>> = const { RefCell::new(Vec::new()) }; }
+    extern "C" fn record(call: u8, node: i32, elements: i64, workspace: usize) {
+        CALLS.with_borrow_mut(|v| v.push((call, node, elements, workspace)));
+    }
+    let graph = Graph::from_json(
+        &json!({
+            "version": 1,
+            "ops": [{"name": "counter", "source": source("counter"), "inputs": ["i32"], "outputs": ["i32"],
+                     "attrs": [["start", "i32"]]}],
+            "tensors": [
+                {"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "i32"},
+                {"kind": "activation", "id": 1, "shape": [1], "dtype": "i32"},
+                {"kind": "activation", "id": 2, "shape": ["T//4+1"], "dtype": "i32"}
+            ],
+            "nodes": [
+                {"op": 0, "inputs": [0], "outputs": [1], "attrs": {"start": 0}},
+                {"op": 0, "inputs": [1], "outputs": [2], "attrs": {"start": 1}}
+            ],
+            "outputs": {"y": 2}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = fixture("counter", None);
+    let op = OpRegistry::new().register_library(graph.ops()[0].clone(), &path).unwrap();
+    let lib = unsafe { libloading::Library::new(&path) }.unwrap();
+    type Observe = unsafe extern "C" fn(extern "C" fn(u8, i32, i64, usize));
+    unsafe { lib.get::<Observe>(b"fixture_observe\0").unwrap()(record) };
+
+    let dev = DeviceArena::with_capacity(0, 1 << 16).unwrap();
+    let host = HostArena::reserve(1 << 16).unwrap();
+    let t = |n| Bindings { t: Some(n), ..Default::default() };
+    let build = |graph_buckets| {
+        let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets };
+        Executor::new(graph.clone(), vec![op.clone()], &dev, &host, cfg)
+    };
+    let mut exec = build(vec![t(1), t(2)]).unwrap();
+    let bucket = |n| [(b'P', 0, n, 16), (b'P', 1, 1, 4), (b'R', 0, n, 16), (b'R', 1, 1, 4)];
+    assert_eq!(CALLS.take(), [bucket(1), bucket(2)].concat());
+
+    let mut step = exec.begin(t(3)).unwrap();
+    step.set("x", &[0i32; 3]).unwrap();
+    let ticket = step.submit().unwrap();
+    exec.finish(ticket).unwrap();
+    assert_eq!(CALLS.take(), [(b'R', 0, 3, 16), (b'R', 1, 1, 4)]);
+
+    // At T=4 the second node's output grows to two elements, which prepare rejects.
+    let err = build(vec![t(4)]).err().unwrap();
+    assert!(
+        matches!(err, ExecError::Capture { bucket, ref message }
+        if bucket == t(4) && message == "node 1 (counter): op \"counter\": prepare returned 1 (OI_ERR_INVALID_ARG)"),
+        "{err}"
+    );
+    assert_eq!(CALLS.take(), [(b'P', 0, 4, 16)]);
 }
 
 #[test]

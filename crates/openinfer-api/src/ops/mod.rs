@@ -32,4 +32,14 @@ pub struct OpDecl {
     /// is the same memory as that input. The memory planner may then give both one slot (it
     /// does when the input is not needed afterwards); it never has to.
     pub inplace: Vec<(usize, usize)>,
+    /// Libraries the op links against (`cublasLt` for `-lcublasLt`): names of letters, digits,
+    /// `_`, `+`, `-` and `.` only.
+    pub link: Vec<String>,
+}
+
+/// Whether `name` may be given to the linker as `-l<name>`: it cannot be read as another flag.
+pub fn valid_link_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.'))
 }

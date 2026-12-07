@@ -208,6 +208,41 @@ fn runs_a_step() {
 }
 
 #[test]
+fn executor_device_keeps_extra_outputs_from_the_last_step() {
+    use openinfer_api::dtype::DType;
+    use openinfer_core::engine::{device::ExecutorDevice, lower::Lowered, Device};
+
+    let g = json!({
+        "version": 1, "ops": [], "nodes": [],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 1, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}
+        ],
+        "outputs": {"oi.next_ids": 1, "tokens": 0}
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let arena = DeviceArena::with_capacity(0, 4096).unwrap();
+    let host = HostArena::reserve(4096).unwrap();
+    let cfg = ExecConfig { max: Bindings { t: Some(4), b: Some(1), p: None }, input_slots: 1, graph_buckets: vec![] };
+    let exec = Executor::new(graph, vec![], &arena, &host, cfg).unwrap();
+    let mut device = ExecutorDevice::new(exec).unwrap();
+    assert!(device.last_outputs().is_empty());
+    for tokens in [vec![11i32, 12, 13], vec![42]] {
+        let len = tokens.len() as i64;
+        let step = Lowered {
+            bindings: Bindings { t: Some(len), b: Some(1), p: None },
+            inputs: vec![("oi.token_ids".into(), tokens.clone()), ("oi.seq_lens".into(), vec![len as i32])],
+        };
+        assert_eq!(device.run(&step).unwrap(), [len as i32]);
+        assert_eq!(device.last_outputs().len(), 1);
+        let out = &device.last_outputs()["tokens"];
+        assert_eq!(out.shape, [len]);
+        assert_eq!(out.dtype, DType::I32);
+        assert_eq!(out.bytes, tokens.into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn steps_overlap_in_slots() {
     let mut exec = executor(graph(outputs()), 2);
     let submit = |exec: &mut Executor, x: &[f32]| {

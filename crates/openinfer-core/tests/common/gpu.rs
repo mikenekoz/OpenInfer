@@ -75,6 +75,18 @@ impl Gpu {
     }
 
     pub fn op(&mut self, file: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSchema) -> Arc<OpDef> {
+        self.op_linked(file, name, inputs, outputs, attrs, &[])
+    }
+
+    pub fn op_linked(
+        &mut self,
+        file: &str,
+        name: &str,
+        inputs: &[DType],
+        outputs: &[DType],
+        attrs: AttrSchema,
+        link: &[&str],
+    ) -> Arc<OpDef> {
         let decl = OpDecl {
             name: name.into(),
             source: PathBuf::from(format!("{KERNELS}/{file}")),
@@ -82,6 +94,7 @@ impl Gpu {
             outputs: outputs.into(),
             attrs,
             inplace: vec![],
+            link: link.iter().map(|s| s.to_string()).collect(),
         };
         self.reg.register(decl, &self.compiler).unwrap()
     }

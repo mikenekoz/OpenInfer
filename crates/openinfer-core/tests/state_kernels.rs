@@ -822,6 +822,109 @@ fn gated_delta_rule_matches_reference() {
 }
 
 #[test]
+fn gated_delta_rule_row_strided_qkv() {
+    let mut gpu = Gpu::new();
+    let op = gdr_op::<bf16>(&mut gpu);
+    let (rows, hk, hv, dk, dv, units) = (6usize, 2usize, 4usize, 32usize, 32usize, 4usize);
+    let unit_numel = hv * dk * dv;
+    let q_cols = hk * dk;
+    let v_cols = hv * dv;
+    let row_stride = 2 * q_cols + v_cols;
+    let cu = [0i32, 4, 6];
+    let in_slots = [-1i32, 2];
+    let out_slots = [1i32, 2];
+    let scale = 1.0 / (dk as f32).sqrt();
+
+    let q = values_in::<bf16>(rows * q_cols, 100, -1.5, 1.5);
+    let k = values_in::<bf16>(rows * q_cols, 101, -1.5, 1.5);
+    let v = values_in::<bf16>(rows * v_cols, 102, -1.5, 1.5);
+    let mut qkv = vec![0.0f32; rows * row_stride];
+    for t in 0..rows {
+        let row = t * row_stride;
+        qkv[row..row + q_cols].copy_from_slice(&q[t * q_cols..(t + 1) * q_cols]);
+        qkv[row + q_cols..row + 2 * q_cols].copy_from_slice(&k[t * q_cols..(t + 1) * q_cols]);
+        qkv[row + 2 * q_cols..row + row_stride].copy_from_slice(&v[t * v_cols..(t + 1) * v_cols]);
+    }
+    let g = values_in::<f32>(rows * hv, 103, -1.5, -0.05);
+    let beta = values_in::<f32>(rows * hv, 104, 0.05, 0.95);
+    let slot2 = values_in::<f32>(unit_numel, 105, -0.5, 0.5);
+
+    let (dqkv, _) = gpu.upload::<bf16>(&qkv, &[rows as i64, row_stride as i64]);
+    let elem = std::mem::size_of::<bf16>() as u64;
+    let tq = unsafe {
+        TensorDesc::from_raw_strided(
+            dqkv.ptr(),
+            &[rows as i64, hk as i64, dk as i64],
+            &[row_stride as i64, dk as i64, 1],
+            DType::BF16,
+        )
+    }
+    .unwrap();
+    let tk = unsafe {
+        TensorDesc::from_raw_strided(
+            dqkv.ptr() + (q_cols as u64) * elem,
+            &[rows as i64, hk as i64, dk as i64],
+            &[row_stride as i64, dk as i64, 1],
+            DType::BF16,
+        )
+    }
+    .unwrap();
+    let tv = unsafe {
+        TensorDesc::from_raw_strided(
+            dqkv.ptr() + ((2 * q_cols) as u64) * elem,
+            &[rows as i64, hv as i64, dv as i64],
+            &[row_stride as i64, dv as i64, 1],
+            DType::BF16,
+        )
+    }
+    .unwrap();
+    let (_dg, tg) = gpu.upload::<f32>(&g, &[rows as i64, hv as i64]);
+    let (_db, tb) = gpu.upload::<f32>(&beta, &[rows as i64, hv as i64]);
+    let (_dcu, tcu) = gpu.upload_i32(&cu, &[3]);
+    let (_din, tin) = gpu.upload_i32(&in_slots, &[2]);
+    let (_dout, tout) = gpu.upload_i32(&out_slots, &[2]);
+    let (do_reg, to) = gpu.empty(&[rows as i64, hv as i64, dv as i64], DType::BF16);
+    let (ds, ts, mut want_state, stride0) =
+        make_padded_cache::<f32>(&gpu, units, &[hv as i64, dk as i64, dv as i64], &[(2, &slot2)]);
+
+    gpu.run(
+        &op,
+        [("scale", scale.into()), ("l2norm_qk", 1i32.into())],
+        &[tq, tk, tv, tg, tb, tcu, tin, tout],
+        &[to, ts],
+    );
+    let want_o = gdr_ref(
+        &q,
+        &k,
+        &v,
+        &g,
+        &beta,
+        &cu,
+        &in_slots,
+        &out_slots,
+        hk,
+        hv,
+        dk,
+        dv,
+        units,
+        stride0,
+        scale,
+        true,
+        &mut want_state,
+    );
+    assert_close("gdr strided qkv o", &gpu.download::<bf16>(&do_reg, rows * v_cols), &want_o);
+    assert_f32_cache_eq(
+        "gdr strided qkv state",
+        &gpu.download::<f32>(&ds, want_state.len()),
+        &want_state,
+        &out_slots,
+        units,
+        unit_numel,
+        stride0,
+    );
+}
+
+#[test]
 fn state_ops_split_equivalence() {
     let mut gpu = Gpu::new();
     check_split_equivalence::<f32>(&mut gpu);

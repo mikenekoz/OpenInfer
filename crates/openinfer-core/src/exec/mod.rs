@@ -455,10 +455,18 @@ impl Executor {
             self.plan.check(&self.graph, &shapes)?;
             let launches = self.launches(&step, &shapes)?;
             let fail = |message: String| ExecError::Capture { bucket: step, message };
+            let node_error =
+                |n: usize, why: String| fail(format!("node {n} ({}): {why}", self.instances[n].def().name()));
+
+            for l in &launches {
+                let bytes = self.workspaces[l.node].as_ref().map_or(0, DeviceRegion::len);
+                self.instances[l.node]
+                    .prepare(&l.inputs, &l.outputs, bytes)
+                    .map_err(|e| node_error(l.node, e.to_string()))?;
+            }
 
             self.stream.begin_capture()?;
             for l in &launches {
-                let op = || format!("node {} ({})", l.node, self.instances[l.node].def().name());
                 let r = unsafe {
                     self.instances[l.node].launch(
                         &l.inputs,
@@ -478,7 +486,7 @@ impl Executor {
                                 .into()
                         }
                     };
-                    return Err(fail(format!("{}: {why}", op())));
+                    return Err(node_error(l.node, why));
                 }
             }
             let graph = self.stream.end_capture().map_err(|e| fail(e.to_string()))?;

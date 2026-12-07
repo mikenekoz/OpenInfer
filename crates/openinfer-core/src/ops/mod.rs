@@ -51,6 +51,8 @@ pub enum OpError {
     Attr { name: String, source: AttrError },
     #[error("op {name:?}: init returned {code} ({})", abi::code_name(*.code))]
     Init { name: String, code: i32 },
+    #[error("op {name:?}: prepare returned {code} ({})", abi::code_name(*.code))]
+    Prepare { name: String, code: i32 },
     #[error("op {name:?}: launch returned {code} ({})", abi::code_name(*.code))]
     Launch { name: String, code: i32 },
     #[error(transparent)]
@@ -71,7 +73,7 @@ impl OpRegistry {
 
     /// Compile the declaration's source (cached) and register the op.
     pub fn register(&mut self, decl: OpDecl, compiler: &Compiler) -> Result<Arc<OpDef>, OpError> {
-        let library = compiler.compile(&decl.source)?;
+        let library = compiler.compile(&decl.source, &decl.link)?;
         self.register_library(decl, &library)
     }
 
@@ -88,7 +90,8 @@ impl OpRegistry {
             let same = d.inputs == decl.inputs
                 && d.outputs == decl.outputs
                 && d.attrs == decl.attrs
-                && d.inplace == decl.inplace;
+                && d.inplace == decl.inplace
+                && d.link == decl.link;
             return if same { Ok(def.clone()) } else { Err(OpError::ConflictingDecl { name: decl.name, path }) };
         }
 
@@ -220,6 +223,37 @@ impl OpInstance {
         }
     }
 
+    fn context(&self) -> abi::Context {
+        abi::Context {
+            struct_size: std::mem::size_of::<abi::Context>() as u32,
+            comm: std::ptr::null_mut(),
+            op_state: self.state,
+        }
+    }
+
+    /// Let the kernel prepare for launching with these tensors (`oi_prepare`; nothing when it
+    /// defines none). Outside capture, on the device thread.
+    pub fn prepare(&self, inputs: &[TensorDesc], outputs: &[TensorDesc], workspace_bytes: u64) -> Result<(), OpError> {
+        let Some(prepare) = self.def.lib.prepare else { return Ok(()) };
+        let code = unsafe {
+            prepare(
+                &self.context(),
+                inputs.as_ptr(),
+                inputs.len() as i32,
+                outputs.as_ptr(),
+                outputs.len() as i32,
+                self.attrs.as_ptr(),
+                self.attrs.len(),
+                workspace_bytes as usize,
+            )
+        };
+        if code == abi::OI_OK {
+            Ok(())
+        } else {
+            Err(OpError::Prepare { name: self.def.decl.name.clone(), code })
+        }
+    }
+
     /// Enqueue the kernel on `stream`. Does not wait for it.
     ///
     /// # Safety
@@ -244,17 +278,12 @@ impl OpInstance {
             };
             return Err(OpError::Arity { name: decl.name.clone(), what, expected, got });
         }
-        let ctx = abi::Context {
-            struct_size: std::mem::size_of::<abi::Context>() as u32,
-            comm: std::ptr::null_mut(),
-            op_state: self.state,
-        };
         let (ws_ptr, ws_len) = match workspace {
             Some(r) => (r.ptr() as *mut c_void, r.len() as usize),
             None => (std::ptr::null_mut(), 0),
         };
         let code = (self.def.lib.run)(
-            &ctx,
+            &self.context(),
             inputs.as_ptr(),
             inputs.len() as i32,
             outputs.as_mut_ptr(),

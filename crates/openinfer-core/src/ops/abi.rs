@@ -36,6 +36,17 @@ pub type WorkspaceFn =
 
 pub type InitFn = unsafe extern "C" fn(args: *const InitArgs, op_state: *mut *mut c_void) -> i32;
 
+pub type PrepareFn = unsafe extern "C" fn(
+    ctx: *const Context,
+    inputs: *const TensorDesc,
+    n_inputs: i32,
+    outputs: *const TensorDesc,
+    n_outputs: i32,
+    attrs: *const c_void,
+    attrs_len: usize,
+    workspace_bytes: usize,
+) -> i32;
+
 pub type DestroyFn = unsafe extern "C" fn(op_state: *mut c_void);
 
 pub type AbiVersionFn = unsafe extern "C" fn() -> u32;

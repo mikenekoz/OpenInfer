@@ -132,12 +132,16 @@ fn compiled_ops_are_cached() {
     let _ = std::fs::remove_dir_all(&dir);
     let compiler = Compiler::detect().unwrap().with_cache_dir(dir.clone());
     let src = PathBuf::from(format!("{KERNELS}/add.cu"));
-    let lib = compiler.compile(&src).unwrap();
+    let lib = compiler.compile(&src, &[]).unwrap();
     let mtime = std::fs::metadata(&lib).unwrap().modified().unwrap();
-    assert_eq!(compiler.compile(&src).unwrap(), lib);
+    assert_eq!(compiler.compile(&src, &[]).unwrap(), lib);
     assert_eq!(std::fs::metadata(&lib).unwrap().modified().unwrap(), mtime);
     // a different file gets its own library
-    assert_ne!(compiler.compile(&PathBuf::from(format!("{KERNELS}/argmax.cu"))).unwrap(), lib);
+    assert_ne!(compiler.compile(&PathBuf::from(format!("{KERNELS}/argmax.cu")), &[]).unwrap(), lib);
+    // linking another library is another build
+    let linked = compiler.compile(&src, &["cublasLt".to_string()]).unwrap();
+    assert_ne!(linked, lib);
+    assert_eq!(compiler.compile(&src, &["cublasLt".to_string()]).unwrap(), linked);
 
     // paths with spaces work, and editing an included header rebuilds the op
     let spaced = dir.join("my kernels");
@@ -145,12 +149,12 @@ fn compiled_ops_are_cached() {
     for f in ["add.cu", "common.cuh"] {
         std::fs::copy(format!("{KERNELS}/{f}"), spaced.join(f)).unwrap();
     }
-    let first = compiler.compile(&spaced.join("add.cu")).unwrap();
-    assert_eq!(compiler.compile(&spaced.join("add.cu")).unwrap(), first);
+    let first = compiler.compile(&spaced.join("add.cu"), &[]).unwrap();
+    assert_eq!(compiler.compile(&spaced.join("add.cu"), &[]).unwrap(), first);
     let header = spaced.join("common.cuh");
     let text = std::fs::read_to_string(&header).unwrap();
     std::fs::write(&header, format!("{text}\n// edited\n")).unwrap();
-    assert_ne!(compiler.compile(&spaced.join("add.cu")).unwrap(), first);
+    assert_ne!(compiler.compile(&spaced.join("add.cu"), &[]).unwrap(), first);
 
     // a compile error carries nvcc's message
     let bad = dir.join("bad.cu");
@@ -159,7 +163,7 @@ fn compiled_ops_are_cached() {
         "#include <openinfer/kernel_abi.h>\nOI_EXPORT int32_t oi_run(void) { return undefined_name; }\n",
     )
     .unwrap();
-    let err = compiler.compile(&bad).unwrap_err().to_string();
+    let err = compiler.compile(&bad, &[]).unwrap_err().to_string();
     assert!(err.contains("failed to compile") && err.contains("undefined_name"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

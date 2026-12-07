@@ -75,9 +75,14 @@ impl Compiler {
         &self.cache_dir
     }
 
-    /// Compile `source` (or find it in the cache) and return the shared library's path.
-    pub fn compile(&self, source: &Path) -> Result<PathBuf, OpError> {
+    /// Compile `source` linked against the libraries `link` (`cublasLt` for `-lcublasLt`; looked
+    /// up in the CUDA toolkit first), or find it in the cache, and return the shared library's
+    /// path.
+    pub fn compile(&self, source: &Path, link: &[String]) -> Result<PathBuf, OpError> {
         let fail = |message: String| OpError::Compile { file: source.to_owned(), message };
+        if let Some(bad) = link.iter().find(|l| !openinfer_api::ops::valid_link_name(l)) {
+            return Err(fail(format!("link library {bad:?} is not a library name")));
+        }
         let source = source.canonicalize().map_err(|e| fail(e.to_string()))?;
         let fail = |message: String| OpError::Compile { file: source.clone(), message };
 
@@ -91,6 +96,16 @@ impl Compiler {
         args.extend(["-gencode".into(), gencode]);
         args.push(format!("-I{}", include.display()));
         args.push(format!("-I{}", source.parent().unwrap_or(Path::new("/")).display()));
+        let mut libs: Vec<String> = Vec::new();
+        if !link.is_empty() {
+            // the toolkit's libraries, found again at load time without LD_LIBRARY_PATH
+            let lib_dir = self.nvcc.parent().and_then(Path::parent).map(|root| root.join("lib64"));
+            if let Some(dir) = lib_dir.filter(|d| d.is_dir()) {
+                libs.push(format!("-L{}", dir.display()));
+                libs.push(format!("-Xlinker=-rpath,{}", dir.display()));
+            }
+            libs.extend(link.iter().map(|l| format!("-l{l}")));
+        }
         let link: [&str; 6] = ["-shared", "-Xcompiler", "-fPIC,-fvisibility=hidden", "-cudart", "shared", "-o"];
 
         // every file the source depends on, for the cache key
@@ -104,7 +119,7 @@ impl Compiler {
             return Err(fail(String::from_utf8_lossy(&deps.stderr).into_owned()));
         }
         let mut h = Sha256::new();
-        for part in [CACHE_FORMAT, &self.nvcc_version, &args.join("\u{1}"), &link.join("\u{1}")] {
+        for part in [CACHE_FORMAT, &self.nvcc_version, &args.join("\u{1}"), &link.join("\u{1}"), &libs.join("\u{1}")] {
             h.update(part.as_bytes());
             h.update([0]);
         }
@@ -132,6 +147,7 @@ impl Compiler {
             .args(link)
             .arg(&tmp)
             .arg(&source)
+            .args(&libs)
             .output()
             .map_err(|e| fail(format!("cannot run {}: {e}", self.nvcc.display())))?;
         if !built.status.success() {

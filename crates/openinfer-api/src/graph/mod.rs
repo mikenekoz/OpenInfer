@@ -302,6 +302,8 @@ struct RawOp {
     /// `[[output, input], ...]`
     #[serde(default)]
     inplace: Vec<(usize, usize)>,
+    #[serde(default)]
+    link: Vec<String>,
 }
 
 /// `"f32"` or `["i32", 3]`
@@ -408,6 +410,9 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
                 )));
             }
         }
+        if let Some(bad) = op.link.iter().find(|l| !crate::ops::valid_link_name(l)) {
+            return Err(err(format!("link library {bad:?} is not a library name")));
+        }
         ops.push(OpDecl {
             inputs: dtypes(&op.inputs)?,
             outputs: dtypes(&op.outputs)?,
@@ -415,6 +420,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             name: op.name,
             source: op.source,
             inplace: op.inplace,
+            link: op.link,
         });
     }
 

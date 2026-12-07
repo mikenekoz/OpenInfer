@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 from typing import Callable
@@ -34,8 +35,9 @@ def _current() -> "_Builder | None":
 class Op:
     """A kernel op declared by the model author. Call it on tensors inside `trace`."""
 
-    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace, writes=()):
+    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace, writes=(), link=()):
         self.name = name
+        self.link = list(link)
         self.inplace = inplace
         self.writes = list(writes)
         self.source = source
@@ -52,6 +54,7 @@ class Op:
             "outputs": [t.name for t in self.outputs],
             "attrs": self.attrs.to_json(),
             "inplace": [[o, i] for o, i in sorted(self.inplace.items())],
+            "link": self.link,
         }
 
     def __call__(self, *inputs, out=None, **attrs):
@@ -122,6 +125,7 @@ def register_op(
     shape: Callable | None = None,
     inplace: dict[int, int] | None = None,
     writes: list[int] | None = None,
+    link: list[str] | None = None,
 ) -> Op:
     """Declare an op. This declaration is the only source of truth for the op's signature.
 
@@ -140,6 +144,8 @@ def register_op(
     - `writes`: outputs that are cache parts the op writes (and may read), e.g. KV the step
       appends or a recurrent state it updates. The caller passes them as `out=[part, ...]`;
       they are not returned. Read-only cache parts are ordinary inputs.
+    - `link`: libraries the op links against, e.g. `["cublasLt"]` for `-lcublasLt` (found in
+      the CUDA toolkit first).
     """
     if not isinstance(name, str) or not name:
         raise TypeError("op name must be a non-empty string")
@@ -169,7 +175,11 @@ def register_op(
         raise ValueError(f"op {name!r}: writes {writes!r} must be distinct output indices ({len(outs)} outputs)")
     if set(writes) & set(inplace):
         raise ValueError(f"op {name!r}: an output cannot be both a cache write and in place")
-    return Op(name, source, ins, outs, attrs, shape, inplace, writes)
+    link = list(link or [])
+    for lib in link:
+        if not (isinstance(lib, str) and re.fullmatch(r"[A-Za-z0-9_+.][A-Za-z0-9_+.-]*", lib)):
+            raise ValueError(f"op {name!r}: link {lib!r} must be a library name like 'cublasLt'")
+    return Op(name, source, ins, outs, attrs, shape, inplace, writes, link)
 
 
 def _resolve_source(path: str, caller) -> str:
@@ -231,6 +241,20 @@ class Tensor:
         shape = list(self.shape)
         shape[dim] = length
         return self._builder.new_view(self, shape, self._offset + start * self._strides[dim], self._strides)
+
+    def unflatten(self, dim: int, sizes) -> "Tensor":
+        """Dimension `dim` split into `sizes` (their product is its length). Works on strided
+        tensors too, e.g. a column slice `[T, 2048]` of a `[T, 8192]` tensor as `[T, 16, 128]`."""
+        if not -self.ndim <= dim < self.ndim:
+            raise IndexError(f"unflatten dim {dim} out of range for {self.ndim} dimensions")
+        dim %= self.ndim
+        sizes = _dim.check_shape(sizes, "unflatten")
+        if not sizes or not _dim.same(_dim.numel(sizes), self.shape[dim]):
+            raise ValueError(f"cannot unflatten dim {dim} of {_fmt(self.shape)} into {_fmt(sizes)}")
+        inner = [s * self._strides[dim] for s in _dim.contiguous_strides(sizes)]
+        shape = self.shape[:dim] + list(sizes) + self.shape[dim + 1:]
+        strides = self._strides[:dim] + inner + self._strides[dim + 1:]
+        return self._builder.new_view(self, shape, self._offset, strides)
 
     def __repr__(self) -> str:
         return f"Tensor(id={self.id}, shape={_fmt(self.shape)}, dtype={self.dtype.name})"

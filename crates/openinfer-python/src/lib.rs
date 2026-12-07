@@ -3,6 +3,10 @@
 //! Graphs and cache specs cross the boundary as JSON strings (see `openinfer_api::graph` and
 //! `openinfer_api::cache`).
 
+mod engine;
+
+use std::sync::Arc;
+
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
@@ -11,7 +15,7 @@ use openinfer_core::api::graph::{Bindings, Graph};
 use openinfer_core::api::weights::WeightManifest;
 use openinfer_core::graph::resolve_ops;
 use openinfer_core::memory::plan_activations;
-use openinfer_core::ops::{Compiler, OpRegistry};
+use openinfer_core::ops::{Compiler, OpDef, OpError, OpRegistry};
 use openinfer_core::weights::Checkpoint;
 
 fn parse(json: &str) -> PyResult<Graph> {
@@ -78,12 +82,13 @@ fn graph_shapes(json: &str, t: Option<i64>, b: Option<i64>, p: Option<i64>) -> P
 fn resolve_graph_ops(py: Python<'_>, json: &str) -> PyResult<Vec<(String, String)>> {
     let graph = parse(json)?;
     let err = |e: openinfer_core::ops::OpError| PyRuntimeError::new_err(e.to_string());
-    let defs = py.detach(|| {
-        let compiler = Compiler::detect()?;
-        resolve_ops(&graph, &mut OpRegistry::new(), &compiler)
-    });
+    let defs = py.detach(|| compile_ops(&graph));
     let defs = defs.map_err(err)?;
     Ok(defs.iter().map(|d| (d.name().to_owned(), d.library().display().to_string())).collect())
+}
+
+fn compile_ops(graph: &Graph) -> Result<Vec<Arc<OpDef>>, OpError> {
+    resolve_ops(graph, &mut OpRegistry::new(), &Compiler::detect()?)
 }
 
 /// Plan the activation region for steps with 1 <= symbol <= the given maximum (no
@@ -109,6 +114,8 @@ fn plan_memory(
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("CUDA", cfg!(feature = "cuda"))?;
+    m.add_class::<engine::Engine>()?;
     m.add("GRAPH_VERSION", openinfer_core::api::graph::GRAPH_VERSION)?;
     m.add("CACHE_SPEC_VERSION", openinfer_core::api::cache::CACHE_SPEC_VERSION)?;
     m.add_function(wrap_pyfunction!(validate_graph, m)?)?;
