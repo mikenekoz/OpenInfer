@@ -114,6 +114,8 @@ class CacheGroup:
     def entry(self, *, name: str | None = None, layers=(), **parts: CachePart) -> CacheEntry:
         if not parts:
             raise ValueError(f"cache group {self.name!r}: an entry needs at least one part")
+        if name is not None and (not isinstance(name, str) or not name):
+            raise ValueError(f"cache group {self.name!r}: an entry name must be a non-empty str, got {name!r}")
         for key, p in parts.items():
             if not isinstance(p, CachePart):
                 raise TypeError(f"cache part {key!r}: expected oi.CachePart(shape, dtype), got {p!r}")

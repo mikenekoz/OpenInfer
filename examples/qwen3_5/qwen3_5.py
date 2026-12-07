@@ -52,6 +52,7 @@ gather_rows = oi.register_op(
     shape=lambda x, indices: [[indices[0], x[1]]],
 )
 
+HF = "model.language_model"  # checkpoint name prefix of the text model
 BLOCK = 16  # tokens per KV block
 MAX_BLOCKS = 64  # block table width: up to BLOCK * MAX_BLOCKS tokens per sequence
 
@@ -60,8 +61,8 @@ MAX_BLOCKS = 64  # block table width: up to BLOCK * MAX_BLOCKS tokens per sequen
 
 
 class RMSNorm(oi.Module):
-    def __init__(self, hidden: int, eps: float = 1e-6):
-        self.weight = oi.Parameter([hidden], BF16)
+    def __init__(self, hidden: int, source: str, eps: float = 1e-6):
+        self.weight = oi.Parameter([hidden], BF16, source=oi.src(source))
         self.eps = eps
 
     def forward(self, x):
@@ -92,10 +93,12 @@ class Smoke(oi.Module):
     cache, greedy pick over each sampling row's hidden state (no lm_head yet)."""
 
     def __init__(self, vocab: int = 248320, hidden: int = 2560, layers: int = 2):
-        self.embed_tokens = oi.Parameter([vocab, hidden], BF16, name="model.language_model.embed_tokens.weight")
-        self.norms = oi.ModuleList(RMSNorm(hidden) for _ in range(layers))
+        self.embed_tokens = oi.Parameter([vocab, hidden], BF16, name=f"{HF}.embed_tokens.weight")
+        self.norms = oi.ModuleList(
+            RMSNorm(hidden, f"{HF}.layers.{i}.input_layernorm.weight") for i in range(layers)
+        )
         self.attn = SmokeAttention(oi.CacheGroup.paged("full_kv", block_size=BLOCK), layer=layers)
-        self.final_norm = RMSNorm(hidden)
+        self.final_norm = RMSNorm(hidden, f"{HF}.norm.weight")
 
     def forward(self, step: oi.Step):
         h = embedding(step.token_ids, self.embed_tokens)

@@ -8,9 +8,11 @@ use pyo3::prelude::*;
 
 use openinfer_core::api::cache::CacheSpec;
 use openinfer_core::api::graph::{Bindings, Graph};
+use openinfer_core::api::weights::WeightManifest;
 use openinfer_core::graph::resolve_ops;
 use openinfer_core::memory::plan_activations;
 use openinfer_core::ops::{Compiler, OpRegistry};
+use openinfer_core::weights::Checkpoint;
 
 fn parse(json: &str) -> PyResult<Graph> {
     Graph::from_json(json).map_err(|e| PyValueError::new_err(e.to_string()))
@@ -38,6 +40,29 @@ fn validate_graph(json: &str, cache: Option<&str>) -> PyResult<()> {
 #[pyfunction]
 fn validate_cache_spec(json: &str) -> PyResult<()> {
     parse_cache(json).map(|_| ())
+}
+
+fn parse_manifest(json: &str) -> PyResult<WeightManifest> {
+    WeightManifest::from_json(json).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Parse a weight manifest and check its structure.
+#[pyfunction]
+fn validate_weight_manifest(json: &str) -> PyResult<()> {
+    parse_manifest(json).map(|_| ())
+}
+
+/// Check a weight manifest against a checkpoint's headers (no tensor data is read). Returns
+/// the unused checkpoint tensors counted by name prefix.
+#[pyfunction]
+fn check_weight_manifest(json: &str, checkpoint: &str) -> PyResult<Vec<(String, usize)>> {
+    let manifest = parse_manifest(json)?;
+    let ckpt = Checkpoint::open(std::path::Path::new(checkpoint)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    openinfer_core::weights::check_sources(&manifest, &ckpt).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    manifest
+        .infer(&|k| ckpt.get(k).map(|e| (e.shape.clone(), e.dtype)))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(openinfer_core::weights::unused(&manifest, &ckpt).into_iter().collect())
 }
 
 /// Concrete shape of every tensor, by tensor id, with the step symbols bound.
@@ -88,6 +113,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CACHE_SPEC_VERSION", openinfer_core::api::cache::CACHE_SPEC_VERSION)?;
     m.add_function(wrap_pyfunction!(validate_graph, m)?)?;
     m.add_function(wrap_pyfunction!(validate_cache_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_weight_manifest, m)?)?;
+    m.add_function(wrap_pyfunction!(check_weight_manifest, m)?)?;
+    m.add("WEIGHT_MANIFEST_VERSION", openinfer_core::api::weights::WEIGHT_MANIFEST_VERSION)?;
     m.add_function(wrap_pyfunction!(graph_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_graph_ops, m)?)?;
     m.add_function(wrap_pyfunction!(plan_memory, m)?)?;

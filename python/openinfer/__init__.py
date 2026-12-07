@@ -3,6 +3,7 @@
 from ._core import __version__
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
 from .dim import B, Dim, P, T
+from .weights import WeightExpr, WeightManifest, concat, src, weight_manifest
 from .graph import Graph, Input, MemoryPlan, Module, ModuleList, Op, Parameter, Step, StepInputs, Tensor, register_op, trace
 from .types import (
     Attrs,
@@ -28,6 +29,7 @@ from .types import (
 __all__ = [
     "__version__",
     "T", "B", "P", "Dim",
+    "WeightExpr", "WeightManifest", "concat", "src", "weight_manifest",
     "CacheGroup", "CachePart", "CacheEntry", "CacheSpec",
     "Graph", "Input", "MemoryPlan", "Module", "ModuleList", "Op", "Parameter", "Step", "StepInputs", "Tensor",
     "register_op", "trace",

@@ -148,6 +148,7 @@ dependencies = [
  "libloading",
  "openinfer-api",
  "openinfer-cuda-sys",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror",

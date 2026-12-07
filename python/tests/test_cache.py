@@ -197,6 +197,19 @@ def test_entry_names_are_per_trace():
     assert {t["entry"] for t in g.data["tensors"] if t["kind"] == "cache"} == {"layers.0.cache", "layers.1.cache"}
     assert layers[1].cache.name is None
 
+    # traced alone with root=: named from the whole model, and the whole model's cache spec
+    model = Two()
+    model.layers[1].parent = model  # a back-reference: walked once, not forever
+    part = oi.trace(layers[1], inputs=args, root=model)
+    assert part.cache.data == g.cache.data
+    assert {t["entry"] for t in part.data["tensors"] if t["kind"] == "cache"} == {"layers.1.cache"}
+    del model.layers[1].parent
+
+
+def test_empty_entry_name():
+    with pytest.raises(ValueError, match="non-empty str"):
+        oi.CacheGroup.paged("kv", block_size=16).entry(name="", k=oi.CachePart([16, 2, 8], BF16))
+
 
 def test_cache_part_is_not_an_output():
     class M(oi.Module):

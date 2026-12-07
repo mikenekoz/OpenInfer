@@ -9,3 +9,4 @@ pub mod exec;
 pub mod graph;
 pub mod memory;
 pub mod ops;
+pub mod weights;

@@ -382,3 +382,63 @@ fn buckets_must_be_in_range() {
     let err = Executor::new(g, ops, &arena, &host, cfg).err().unwrap();
     assert!(matches!(err, ExecError::OutOfRange { sym: "T", value: Some(16), max: 8 }), "{err}");
 }
+
+#[test]
+fn executors_share_weights_activations_and_a_stream() {
+    use std::rc::Rc;
+
+    use openinfer_api::memory::MemTag;
+    use openinfer_core::device::Stream;
+    use openinfer_core::exec::{ExecPlan, Shared};
+    use openinfer_core::weights::WeightStore;
+
+    let mut reg = OpRegistry::new();
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let plan = |g: Graph, reg: &mut OpRegistry| {
+        let ops = g
+            .ops()
+            .iter()
+            .map(|d| {
+                let name = d.source.file_stem().unwrap().to_str().unwrap().to_owned();
+                reg.register_library(d.clone(), &fixture(&name, None)).unwrap()
+            })
+            .collect();
+        let cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![] };
+        ExecPlan::new(g, ops, 0, cfg, None).unwrap()
+    };
+    // two graphs reading the same weight `w`
+    let (a, b) = (plan(graph(outputs()), &mut reg), plan(graph(json!({"y": 2})), &mut reg));
+    let weights = Arc::new(WeightStore::carve(&arena, &[a.graph(), b.graph()]).unwrap());
+    assert_eq!(weights.entries().len(), 1);
+    let act = arena.carve(a.activation_bytes().max(b.activation_bytes()), MemTag::Activations).unwrap();
+    let inputs = arena.carve(a.input_bytes().max(b.input_bytes()), MemTag::Inputs).unwrap();
+    let stream = Rc::new(Stream::new(0).unwrap());
+    let shared = || Shared {
+        weights: weights.clone(),
+        activations: Some(act.clone()),
+        inputs: Some(inputs.clone()),
+        caches: None,
+        stream: stream.clone(),
+    };
+
+    // too small a region is refused
+    let small = Shared { activations: Some(act.slice(0, 16).unwrap()), ..shared() };
+    let c = plan(graph(outputs()), &mut reg);
+    let e = Executor::bind(c, &host, small).err().unwrap();
+    assert!(e.to_string().contains("the activation region has 16 bytes"), "{e}");
+
+    let mut ea = Executor::bind(a, &host, shared()).unwrap();
+    let mut eb = Executor::bind(b, &host, shared()).unwrap();
+    assert_eq!(ea.weight("w").unwrap().ptr(), eb.weight("w").unwrap().ptr());
+    let w: Vec<f32> = (10..18).map(|v| v as f32).collect();
+    unsafe { backend::memcpy(weights.weight("w").unwrap().ptr(), w.as_ptr() as u64, 32).unwrap() };
+
+    let x = [1.0f32, 2.0, 3.0];
+    for exec in [&mut ea, &mut eb] {
+        let mut step = exec.begin(t(3)).unwrap();
+        step.set("x", &x).unwrap();
+        let ticket = step.submit().unwrap();
+        assert_eq!(exec.finish(ticket).unwrap().get::<f32>("y").unwrap(), expected(&x).0);
+    }
+}

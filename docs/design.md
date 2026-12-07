@@ -312,6 +312,49 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 - **可选预处理缓存**：首次加载时自动生成按显存布局存放的缓存，以后启动时顺序读取、一次拷贝到显存。缓存 key 包括模型、TP 配置、dtype、框架版本，任一变化即失效并重新生成。
 - 由于出错时采用崩溃重启（7.10），加载速度直接决定故障时的服务中断时长。
 
+#### 7.2.1 配方：权重从 checkpoint 怎么来
+
+模型作者在 `Parameter` 旁边声明它的来源；rank 进程不运行 Python，所以控制进程按 rank 把它编译成数据（`WeightManifest`），随图下发：
+
+```python
+g = oi.src(f"{hf}.mlp.gate_proj.weight").slice(0, lo, hi)          # this rank's rows
+u = oi.src(f"{hf}.mlp.up_proj.weight").slice(0, lo, hi)
+self.gate_up = oi.Parameter([2 * (hi - lo), 2560], oi.bf16, source=oi.concat([g, u], dim=0))
+self.dt_bias = oi.Parameter([32], oi.f32, source=oi.src(f"{hf}.linear_attn.dt_bias").cast(oi.f32))
+self.norm = oi.Parameter([2560], oi.bf16, name="model.language_model.norm.weight")  # no source: same name
+```
+
+- **内置操作只有 6 种**：取 checkpoint 张量、切片、拼接、reshape、permute、cast。转置、交错 / 反交错（如 Qwen3.5 的 `q_proj` 里 query 与输出门按头交错）、RoPE 重排都由它们组合。**不做算术**：`1 + w` 这类留给 kernel（rmsnorm 的 `weight_offset_one`），预先加好再存成 BF16 会丢精度；配方也不至于长成一门语言。
+- **扩展点 `Repack`**：特殊重排与量化（如生成量化数值和 block scales 两个输出）交给注册的 Rust 组件；配方里写组件名、参数、输入和输出个数。M0 不实现，格式先留好。
+- **序列化**：扁平的操作表，后面的操作按 `(操作号, 第几个输出)` 引用前面的输出（可共享中间结果、支持多输出）；`targets` 把每个权重名对应到一个输出，按名字与各图的 `Weight` 张量对上，同 `CacheSpec` 一样随图下发。
+- **不写 `source`**：读 checkpoint 里与参数同名的张量。
+- **名字**：从组装好的整个模型的根算属性路径（`trace(part, root=model)` 时权重和缓存条目都按 `model` 起算，缓存声明也取整个模型的），所以同一个 `Parameter` 在文本图、MTP、视觉、replay 里名字都一样；一个参数有多条路径（如 embedding 与输出层共用）或没有路径时，必须显式写 `name=`。控制进程校验：一个对象只对应一个名字，不同对象不重名。
+
+#### 7.2.2 存放：`WeightStore`
+
+- 一整块连续显存，**最先切出**，装下所有启用的图用到的权重的并集；对每张图校验形状和 dtype；各执行器按名字绑定。共用的权重（如 embedding 与输出层）只占一份。
+- 执行器拆成两阶段：**规划**（实例化算子、问 workspace、规划激活区，不切显存）与**绑定并捕获**（用共享的权重、共享的激活区 —— 同一条 stream 上串行执行的图取最大值 —— 共享的输入区、缓存池和 stream，最后捕获 CUDA Graph）。切显存的顺序因此是：权重 → 输入区与激活区 → 剩下的按比例给 KV。
+
+#### 7.2.3 加载流水线
+
+- **先校验，再读数据**：解析所有分片的文件头（偏移、长度用检查过的算术），完整校验配方：每个源张量存在、推导出的形状和 dtype 与每张图一致、每个权重恰好生成一次、目标字节恰好覆盖。报错指明 rank、图、权重、配方里哪一步、checkpoint 张量与分片。
+- **按需读取**：用 `pread`，不用 `mmap`。从目标往回推出每个源张量要读的字节区间：按行切分是连续的一段；按列切分（TP 下的行并行权重）是每行一段，**相隔很近的跨步读取合并**（间隔不超过 128 KiB 时按约 4 MiB 一批整块读进来，再在内存里挑出需要的部分，避免成千上万次小读；间隔更大才逐行读），相邻区间合并。
+- **有界的暂存**：锁页暂存区 4 块 × 16 MiB，在设备线程上临时分配，加载完释放（`HostArena` 只增不放，不用它）；变换用的普通内存预算 256 MiB；都可配置。能流式处理的变换（切片、拼接、保持外维的 reshape、cast）按块直接写进锁页块；整张 permute 之类先在预算内求值，再分块上传。只有设备线程调用 CUDA，上传和读盘重叠。
+- **报告**：没被任何图用到的 checkpoint 张量按前缀汇总（如只跑文本时 `model.visual.* (297)`）。所有拷贝成功完成后，权重才算就绪。
+
+#### 7.2.4 已实现的部分（M0）
+
+- `openinfer_api::weights`：`WeightManifest`（JSON v1、结构校验、`infer` 按顺序推导每个操作的形状和 dtype 并对照目标）。`infer` 的规则与求值、读取完全一致，能通过校验的配方加载时不会再失败：cast 只在 f32 / f16 / bf16 之间（或同类型）；4 bit 等打包类型的 permute 必须保持最后一维不动、且最后一维的长度占整字节，切片与拼接在任何一维上都要落在整字节上（只有一直切到张量末尾的那一段可以在半个字节处结束）。
+- `openinfer_core::weights`：`Checkpoint`（目录 + 索引 / 单文件；完整校验文件头；本构建不支持的 dtype 不让整个 checkpoint 打不开，只记下名字和 dtype，配方用到时报错、没用到时计入未使用；`read_box` 按连续段读取并合并相近的跨步读取）、`Evaluator`（任意目标的任意区域，按区域往回推出各输入要读的区域；reshape 映射不了整行时在预算内求值整个输入）、`WeightStore`、`load`（先校验，再按不超过 16 MiB 的整行块求值、经 4 块锁页暂存异步上传）。
+- 执行器拆成 `ExecPlan::new`（不切显存）与 `Executor::bind(plan, host, Shared { weights, activations, inputs, caches, stream })`；原来的 `new` / `with_caches` / `with_stream` 保留为单图的简便写法。
+- Python：`oi.src` / `oi.concat` 与 `.slice / .reshape / .permute / .transpose / .cast`，`Parameter(source=...)`，`trace(..., root=model)`，`graph.weights` 与 `oi.weight_manifest(*graphs)`（相同的子表达式共用一个操作），`manifest.check(checkpoint)` 只读文件头完成全部校验并报告没用到的张量。
+- 还没做：多卡切分的便捷写法、`Repack`、预处理缓存、加载时的多线程求值。
+
+#### 7.2.5 以后
+
+- 预处理缓存：每个 rank 一个文件（文件头 + 清单 + 与显存布局一致的权重字节），顺序读进锁页块再上传。认定 checkpoint 没变默认用（大小、修改时间、safetensors 文件头的 hash），可选内容 hash；读缓存时按块校验 checksum。临时文件写完后原子改名。
+- `Repack` 组件与量化 checkpoint、LoRA、不重启更新权重（WeightStore 带代数，与前缀缓存的命名空间联动）。
+
 ### 7.3 显存规划
 - 分配顺序：**权重（固定）→ 输入区（K 个 slot）→ 激活区（规划后的峰值）→ 剩余按比例全部给 KV**。
 - **激活区**（`openinfer_core::memory`）：建图后在 CPU 上静态规划，每个激活张量和每个节点的 workspace 得到固定偏移，所有步、所有 CUDA Graph 桶共用这一份布局。
@@ -715,6 +758,8 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | M0 分开发射 P/D，M1 加合并式调度器 | M0 便于与原型对照；合并式作为第二种实现，触发 trait 提取 |
 | decode 按桶预录制 CUDA Graph，prefill 不用 graph | 避免线上录制造成延迟尖峰；prefill 计算密集，发射开销可忽略 |
 | 权重默认运行时切分 + 可选预处理缓存 | 开箱即用，同时缩短重启时间 |
+| 权重配方写在 `Parameter` 旁边，只有结构变换与 cast，扩展走 Rust 组件 | rank 进程不运行 Python；配方是可校验、可哈希的数据，不会长成一门语言；不做算术以免丢精度 |
+| 一个 WeightStore 最先切出，执行器拆成规划与绑定两阶段 | 多张图共用权重和激活区；KV 能按真正剩下的显存来分 |
 | 非法决策 / panic 一律崩溃，外部重启 | 不带着可疑状态继续运行；规则简单 |
 | rank 故障整实例重启，不做局部恢复 | 局部恢复复杂度极高，收益有限 |
 | 只发源码，安装时为本机架构编译 | 避免分发矩阵；生成原生代码 |

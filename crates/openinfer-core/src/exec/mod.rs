@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use openinfer_api::cache::CacheRef;
+use openinfer_api::cache::{CacheRef, CacheSpec};
 use openinfer_api::graph::{Bindings, Graph, GraphError, Sym, TensorId, TensorKind};
 use openinfer_api::memory::{DeviceRegion, HostRegion, MemTag, DEFAULT_ALIGN};
 use openinfer_api::ops::{TensorDesc, TensorError};
@@ -42,6 +42,7 @@ use crate::device::{
 };
 use crate::memory::{plan_activations, ActivationPlan, PlanError};
 use crate::ops::{OpDef, OpError, OpInstance};
+use crate::weights::{WeightError, WeightStore};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
@@ -57,6 +58,8 @@ pub enum ExecError {
     Backend(#[from] BackendError),
     #[error(transparent)]
     Tensor(#[from] TensorError),
+    #[error(transparent)]
+    Weight(#[from] WeightError),
     #[error("{0}")]
     Config(String),
     #[error("symbol {sym} = {value:?} is outside the planned range 1..={max}")]
@@ -92,6 +95,123 @@ pub struct ExecStats {
     pub graph_steps: u64,
     /// Launched node by node.
     pub eager_steps: u64,
+}
+
+/// Memory an executor binds to, carved by the caller and possibly shared with other executors.
+pub struct Shared {
+    pub weights: Arc<WeightStore>,
+    /// At least [`ExecPlan::activation_bytes`].
+    pub activations: Option<DeviceRegion>,
+    /// The device input area: at least [`ExecPlan::input_bytes`].
+    pub inputs: Option<DeviceRegion>,
+    pub caches: Option<Arc<CachePools>>,
+    pub stream: Rc<Stream>,
+}
+
+/// A graph planned for execution, before any device memory is carved: its op instances, the
+/// workspace each node needs, the activation plan and the input / output layouts.
+pub struct ExecPlan {
+    graph: Graph,
+    cfg: ExecConfig,
+    instances: Vec<OpInstance>,
+    ws_bytes: Vec<u64>,
+    plan: ActivationPlan,
+    inputs: Vec<Entry>,
+    input_slot_bytes: u64,
+    outputs: Vec<Entry>,
+    output_slot_bytes: u64,
+}
+
+impl ExecPlan {
+    /// Plan `graph` on `device`. `ops` are its resolved ops in op order. With cache tensors,
+    /// `cache_spec` must declare them; workspaces are asked with a one-unit pool and checked
+    /// again with the real pools at [`Executor::bind`].
+    pub fn new(
+        graph: Graph,
+        ops: Vec<Arc<OpDef>>,
+        device: u32,
+        cfg: ExecConfig,
+        cache_spec: Option<&CacheSpec>,
+    ) -> Result<Self, ExecError> {
+        if cfg.input_slots == 0 {
+            return Err(ExecError::Config("input_slots must be at least 1".into()));
+        }
+        if ops.len() != graph.ops().len() || ops.iter().zip(graph.ops()).any(|(d, decl)| d.decl() != decl) {
+            return Err(ExecError::Config("ops do not match the graph's op declarations".into()));
+        }
+        let mut cache_of = HashMap::new();
+        match cache_spec {
+            Some(spec) => cache_of.extend(graph.resolve_caches(spec)?),
+            None => {
+                if let Some((id, _)) = graph.caches().next() {
+                    return Err(ExecError::Config(format!(
+                        "tensor {id} is a cache tensor; create the executor with_caches"
+                    )));
+                }
+            }
+        }
+        let tensors = graph.tensors();
+        let max_shapes = graph.max_shapes(&cfg.max)?;
+        let max_bytes = |id: TensorId| -> Result<u64, ExecError> {
+            let numel: i64 = max_shapes[id].iter().product();
+            tensors[id]
+                .dtype
+                .storage_bytes(numel as u64)
+                .ok_or_else(|| ExecError::Config(format!("tensor {id} is too large")))
+        };
+
+        // ops and their workspaces (asked with the largest input shapes; kernels read only
+        // the shapes, so the addresses are left null; a cache part as a one-unit pool)
+        let mut instances = Vec::with_capacity(graph.nodes().len());
+        let mut ws_bytes = Vec::with_capacity(graph.nodes().len());
+        for node in graph.nodes() {
+            let inst = ops[node.op].instantiate(device, node.attrs.iter().cloned())?;
+            let max_inputs: Vec<TensorDesc> = node
+                .inputs
+                .iter()
+                .map(|&id| match cache_of.get(&id) {
+                    Some(_) => {
+                        let shape: Vec<i64> = std::iter::once(1).chain(max_shapes[id].iter().copied()).collect();
+                        unsafe { TensorDesc::from_raw(0, &shape, tensors[id].dtype) }
+                    }
+                    None => unsafe { TensorDesc::from_raw(0, &max_shapes[id], tensors[id].dtype) },
+                })
+                .collect::<Result<_, _>>()?;
+            ws_bytes.push(inst.workspace_bytes(&max_inputs));
+            instances.push(inst);
+        }
+        let plan = plan_activations(&graph, &cfg.max, &ws_bytes)?;
+
+        let (mut inputs, mut input_slot_bytes) = (Vec::new(), 0u64);
+        for (name, id) in graph.inputs() {
+            let offset = align_up(input_slot_bytes);
+            input_slot_bytes = offset + max_bytes(id)?;
+            inputs.push(Entry { name: name.to_owned(), id, offset });
+        }
+        let input_slot_bytes = align_up(input_slot_bytes);
+        let (mut outputs, mut output_slot_bytes) = (Vec::new(), 0u64);
+        for (name, &id) in graph.outputs() {
+            let offset = align_up(output_slot_bytes);
+            output_slot_bytes = offset + max_bytes(id)?;
+            outputs.push(Entry { name: name.clone(), id, offset });
+        }
+        let output_slot_bytes = align_up(output_slot_bytes);
+        Ok(Self { graph, cfg, instances, ws_bytes, plan, inputs, input_slot_bytes, outputs, output_slot_bytes })
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    /// Bytes of activations and workspaces.
+    pub fn activation_bytes(&self) -> u64 {
+        self.plan.size
+    }
+
+    /// Bytes of the device input area.
+    pub fn input_bytes(&self) -> u64 {
+        self.input_slot_bytes
+    }
 }
 
 /// One node's launch with every descriptor filled in.
@@ -151,7 +271,7 @@ pub struct Executor {
     workspaces: Vec<Option<DeviceRegion>>,
     stream: Rc<Stream>,
     loc: Vec<Loc>,
-    weights: HashMap<String, DeviceRegion>,
+    weights: Arc<WeightStore>,
     _activations: Option<DeviceRegion>,
     caches: Option<Arc<CachePools>>,
     // per-slot buffers: device inputs, host inputs, host outputs
@@ -212,19 +332,33 @@ impl Executor {
         caches: Option<Arc<CachePools>>,
         stream: Rc<Stream>,
     ) -> Result<Self, ExecError> {
-        if stream.device() != arena.device() {
-            return Err(ExecError::Config(format!(
-                "the stream is on device {} but the arena on device {}",
-                stream.device(),
-                arena.device()
-            )));
-        }
-        if cfg.input_slots == 0 {
-            return Err(ExecError::Config("input_slots must be at least 1".into()));
-        }
-        if ops.len() != graph.ops().len() || ops.iter().zip(graph.ops()).any(|(d, decl)| d.decl() != decl) {
-            return Err(ExecError::Config("ops do not match the graph's op declarations".into()));
-        }
+        let plan = ExecPlan::new(graph, ops, arena.device(), cfg, caches.as_ref().map(|c| c.spec()))?;
+        // this graph alone: its own weights, activations and input area
+        let weights = Arc::new(WeightStore::carve(arena, &[plan.graph()])?);
+        let activations = carve_dev(arena, plan.activation_bytes(), MemTag::Activations)?;
+        let inputs = carve_dev(arena, plan.input_bytes(), MemTag::Inputs)?;
+        Self::bind(plan, host, Shared { weights, activations, inputs, caches, stream })
+    }
+
+    /// Bind a planned graph to memory carved by the caller, then capture its CUDA Graph
+    /// buckets. Several executors can share all of it: `activations` and `inputs` must be at
+    /// least [`ExecPlan::activation_bytes`] and [`ExecPlan::input_bytes`]; executors sharing
+    /// them must share `stream` too, so their steps never overlap.
+    pub fn bind(plan: ExecPlan, host: &Arc<HostArena>, shared: Shared) -> Result<Self, ExecError> {
+        let ExecPlan { graph, cfg, instances, ws_bytes, plan, inputs, input_slot_bytes, outputs, output_slot_bytes } =
+            plan;
+        let Shared { weights, activations, inputs: dev_inputs, caches, stream } = shared;
+        let short = |what: &str, have: Option<&DeviceRegion>, need: u64| {
+            let len = have.map_or(0, DeviceRegion::len);
+            if len < need {
+                Err(ExecError::Config(format!("the {what} region has {len} bytes, the graph needs {need}")))
+            } else {
+                Ok(())
+            }
+        };
+        short("activation", activations.as_ref(), plan.size)?;
+        short("input", dev_inputs.as_ref(), input_slot_bytes)?;
+        weights.check(&graph)?;
         let mut cache_of = HashMap::new();
         match &caches {
             Some(pools) => cache_of.extend(graph.resolve_caches(pools.spec())?),
@@ -236,79 +370,49 @@ impl Executor {
                 }
             }
         }
-        let device = arena.device();
-        let tensors = graph.tensors();
+        // workspaces were planned with placeholder pool sizes: they must still fit
         let max_shapes = graph.max_shapes(&cfg.max)?;
-        let max_bytes = |id: TensorId| -> Result<u64, ExecError> {
-            let numel: i64 = max_shapes[id].iter().product();
-            tensors[id]
-                .dtype
-                .storage_bytes(numel as u64)
-                .ok_or_else(|| ExecError::Config(format!("tensor {id} is too large")))
-        };
-
-        // ops and their workspaces (asked with the largest input shapes; kernels read only
-        // the shapes, so the addresses are left null)
-        let mut instances = Vec::with_capacity(graph.nodes().len());
-        let mut ws_bytes = Vec::with_capacity(graph.nodes().len());
-        for node in graph.nodes() {
-            let inst = ops[node.op].instantiate(device, node.attrs.iter().cloned())?;
-            let max_inputs: Vec<TensorDesc> = node
-                .inputs
-                .iter()
-                .map(|&id| match (cache_of.get(&id), &caches) {
-                    (Some(&r), Some(pools)) => cache_desc(pools, r, tensors[id].dtype),
-                    _ => unsafe { TensorDesc::from_raw(0, &max_shapes[id], tensors[id].dtype) },
-                })
-                .collect::<Result<_, _>>()?;
-            ws_bytes.push(inst.workspace_bytes(&max_inputs));
-            instances.push(inst);
+        if let Some(pools) = &caches {
+            for (n, node) in graph.nodes().iter().enumerate() {
+                if !node.inputs.iter().any(|id| cache_of.contains_key(id)) {
+                    continue;
+                }
+                let descs: Vec<TensorDesc> = node
+                    .inputs
+                    .iter()
+                    .map(|&id| match cache_of.get(&id) {
+                        Some(&r) => cache_desc(pools, r, graph.tensors()[id].dtype),
+                        None => unsafe { TensorDesc::from_raw(0, &max_shapes[id], graph.tensors()[id].dtype) },
+                    })
+                    .collect::<Result<_, _>>()?;
+                let need = instances[n].workspace_bytes(&descs);
+                if need > ws_bytes[n] {
+                    return Err(ExecError::Config(format!(
+                        "node {n}: needs {need} bytes of workspace with the real cache pools, {} were planned",
+                        ws_bytes[n]
+                    )));
+                }
+            }
         }
-        let plan = plan_activations(&graph, &cfg.max, &ws_bytes)?;
 
-        // regions
-        let activations = if plan.size > 0 { Some(arena.carve(plan.size, MemTag::Activations)?) } else { None };
         let act_base = activations.as_ref().map_or(0, DeviceRegion::ptr);
         let workspaces =
             plan.workspaces.iter().map(|s| s.and_then(|s| activations.as_ref()?.slice(s.offset, s.capacity))).collect();
-
-        let mut loc = Vec::with_capacity(tensors.len());
-        let mut weights = HashMap::new();
-        let (mut inputs, mut input_slot_bytes) = (Vec::new(), 0u64);
-        for (id, t) in tensors.iter().enumerate() {
-            loc.push(match &t.kind {
-                TensorKind::Weight { name } => {
-                    if t.shape.iter().any(|d| !d.symbols().is_empty()) {
-                        return Err(ExecError::Config(format!("weight {name:?} has a symbolic shape")));
-                    }
-                    let r = arena.carve(max_bytes(id)?.max(1), MemTag::Weights)?;
-                    let addr = r.ptr();
-                    weights.insert(name.clone(), r);
-                    Loc::Fixed(addr)
-                }
-                TensorKind::Input { name } => {
-                    let offset = align_up(input_slot_bytes);
-                    input_slot_bytes = offset + max_bytes(id)?;
-                    inputs.push(Entry { name: name.clone(), id, offset });
-                    Loc::Input(offset)
-                }
+        let tensors = graph.tensors();
+        let loc = tensors
+            .iter()
+            .enumerate()
+            .map(|(id, t)| match &t.kind {
+                // an empty weight has no memory
+                TensorKind::Weight { name } => Loc::Fixed(weights.weight(name).map_or(0, |r| r.ptr())),
+                TensorKind::Input { .. } => Loc::Input(inputs.iter().find(|e| e.id == id).expect("laid out").offset),
                 TensorKind::Activation { .. } => Loc::Fixed(act_base + plan.tensors[id].expect("planned").offset),
                 TensorKind::View { of, .. } => Loc::View(*of),
                 TensorKind::Cache { .. } => Loc::Cache(cache_of[&id]),
-            });
-        }
-        let input_slot_bytes = align_up(input_slot_bytes);
-        let (mut outputs, mut output_slot_bytes) = (Vec::new(), 0u64);
-        for (name, &id) in graph.outputs() {
-            let offset = align_up(output_slot_bytes);
-            output_slot_bytes = offset + max_bytes(id)?;
-            outputs.push(Entry { name: name.clone(), id, offset });
-        }
-        let output_slot_bytes = align_up(output_slot_bytes);
+            })
+            .collect();
 
         let k = cfg.input_slots as u64;
-        // one device input area: steps use it in stream order (see the module docs)
-        let dev_inputs = carve_dev(arena, input_slot_bytes, MemTag::Inputs)?;
         let host_inputs = carve_host(host, k * input_slot_bytes)?;
         let host_outputs = carve_host(host, k * output_slot_bytes)?;
         let events = (0..cfg.input_slots).map(|_| Event::new(false)).collect::<Result<_, _>>()?;
@@ -450,8 +554,13 @@ impl Executor {
     }
 
     /// A weight's device memory, by name, to upload its data into.
-    pub fn weight(&self, name: &str) -> Option<&DeviceRegion> {
-        self.weights.get(name)
+    pub fn weight(&self, name: &str) -> Option<DeviceRegion> {
+        self.weights.weight(name)
+    }
+
+    /// The weight store the graph's weights are bound to.
+    pub fn weights(&self) -> &Arc<WeightStore> {
+        &self.weights
     }
 
     /// Start a step: take the next input slot and bind the step's symbols.

@@ -16,6 +16,7 @@ from typing import Callable
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
 from .types import Attrs, ScalarType, check_dtype, i32
+from .weights import WeightExpr, WeightManifest, weight_manifest
 
 GRAPH_VERSION = 1
 
@@ -248,15 +249,22 @@ class Input:
 
 
 class Parameter:
-    """A weight. Its name comes from its attribute path in the module tree unless given."""
+    """A weight. Its name comes from its attribute path in the module tree unless given;
+    `source` says how it is made from checkpoint tensors (`oi.src(...)`; default: the checkpoint
+    tensor of its own name)."""
 
-    def __init__(self, shape, dtype: ScalarType, name: str | None = None):
+    def __init__(self, shape, dtype: ScalarType, name: str | None = None, source: WeightExpr | None = None):
         self.shape = _dim.check_shape(shape, "Parameter")
         for d in self.shape:
             if not isinstance(d, int):
                 raise ValueError("parameter shapes must be concrete ints")
         self.dtype = check_dtype(dtype, "Parameter")
+        if name is not None and (not isinstance(name, str) or not name):
+            raise ValueError(f"Parameter name must be a non-empty str, got {name!r}")
         self.name = name
+        if source is not None and not isinstance(source, WeightExpr):
+            raise TypeError(f"Parameter source must be an oi.src(...) expression, got {source!r}")
+        self.source = source
 
     def __repr__(self) -> str:
         return f"Parameter({self.name!r}, {_fmt(self.shape)}, {self.dtype.name})"
@@ -279,14 +287,14 @@ class Module:
     def named_parameters(self, prefix: str = ""):
         """(name, parameter) for every parameter in the tree, each once, in definition order."""
         seen: set[int] = set()
-        yield from _walk(self, prefix, seen, Parameter)
+        yield from _walk(self, prefix, seen, Parameter, ())
 
     def named_cache_entries(self, prefix: str = ""):
         """(name, entry) for every cache entry in the tree, each once, in definition order. The
         name is the entry's attribute path unless it was given one; entries are not changed, so
         the same layer traced on its own and inside a model gets the right name each time."""
         seen: set[int] = set()
-        yield from _walk(self, prefix, seen, CacheEntry)
+        yield from _walk(self, prefix, seen, CacheEntry, ())
 
 
 class ModuleList(Module):
@@ -311,7 +319,43 @@ class ModuleList(Module):
         self._items.append(m)
 
 
-def _walk(module: Module, prefix: str, seen: set[int], kind):
+def _param_names(root: Module) -> dict[int, str]:
+    """`id(parameter) -> name` for every parameter under `root`: its given name, else its one
+    attribute path. A parameter reachable by several paths needs a given name, and two
+    parameters cannot have the same name."""
+    paths: dict[int, set[str]] = {}
+    objs: dict[int, Parameter] = {}
+
+    def visit(m: Module, prefix: str, on_path: set[int]):
+        if id(m) in on_path:
+            return
+        items = enumerate(m._items) if isinstance(m, ModuleList) else vars(m).items()
+        for key, v in items:
+            name = f"{prefix}{key}"
+            if isinstance(v, Parameter):
+                paths.setdefault(id(v), set()).add(name)
+                objs[id(v)] = v
+            elif isinstance(v, Module):
+                visit(v, name + ".", on_path | {id(m)})
+
+    visit(root, "", set())
+    names: dict[int, str] = {}
+    owner: dict[str, Parameter] = {}
+    for i, ps in paths.items():
+        p = objs[i]
+        if p.name is None and len(ps) > 1:
+            raise ValueError(f"parameter at {sorted(ps)} has several paths; give it a name=")
+        name = p.name or next(iter(ps))
+        if owner.setdefault(name, p) is not p:
+            raise ValueError(f"two different parameters are named {name!r}")
+        names[i] = name
+    return names
+
+
+def _walk(module: Module, prefix: str, seen: set[int], kind, path: tuple[int, ...]):
+    if id(module) in path:  # a back-reference (a child holding its parent): already walked
+        return
+    path = (*path, id(module))
     items = enumerate(module._items) if isinstance(module, ModuleList) else vars(module).items()
     for key, v in items:
         name = f"{prefix}{key}"
@@ -320,7 +364,7 @@ def _walk(module: Module, prefix: str, seen: set[int], kind):
                 seen.add(id(v))
                 yield (v.name or name), v
         elif isinstance(v, Module):
-            yield from _walk(v, name + ".", seen, kind)
+            yield from _walk(v, name + ".", seen, kind, path)
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +380,7 @@ class _Builder:
         self.param_names = param_names
         self.entry_names = entry_names
         self.params: dict[int, Tensor] = {}
+        self.used: dict[str, Parameter] = {}
         self.inputs: dict[str, Tensor] = {}
         self.caches: dict[int, Tensor] = {}
 
@@ -360,6 +405,8 @@ class _Builder:
                 name = self.param_names.get(id(x)) or x.name
                 if name is None:
                     raise ValueError(f"{what}: parameter {x!r} is not part of the traced module and has no name")
+                if self.used.setdefault(name, x) is not x:
+                    raise ValueError(f"{what}: two different parameters are named {name!r}")
                 t = self.new_tensor("weight", x.shape, x.dtype, name=name)
                 self.params[id(x)] = t
             return t
@@ -478,11 +525,20 @@ def _group_name(group) -> str:
     raise TypeError(f"expected a CacheGroup or its name, got {group!r}")
 
 
-def trace(module: Module, inputs: "dict[str, Input] | StepInputs", base_block_size: int | None = None) -> "Graph":
+def trace(
+    module: Module,
+    inputs: "dict[str, Input] | StepInputs",
+    base_block_size: int | None = None,
+    root: Module | None = None,
+) -> "Graph":
     """Run `module(**inputs)` on symbolic tensors and record the graph.
 
     `inputs`: named graph inputs (`forward(**inputs)`), or `StepInputs` (`forward(step)` with
     the framework-defined inputs; see `StepInputs`).
+
+    `root`: the whole model, when `module` is a part of it traced on its own (an MTP head, a
+    vision encoder): weights and cache entries are named by their paths from `root`, and the
+    cache spec is `root`'s, so every graph agrees.
 
     `forward` returns a tensor (exported as "output") or a dict of named tensors. The cache
     entries of the module tree make up the model's cache spec (`Graph.cache`, None if there
@@ -491,9 +547,12 @@ def trace(module: Module, inputs: "dict[str, Input] | StepInputs", base_block_si
     """
     if _current() is not None:
         raise RuntimeError("oi.trace cannot be nested")
-    entries = list(module.named_cache_entries())
+    # names, of weights and cache entries alike, are paths from the whole model; so is the cache
+    # spec: every graph of a model shares it
+    whole = module if root is None else root
+    entries = list(whole.named_cache_entries())
     cache = CacheSpec.build(entries, base_block_size) if entries else None
-    names = {id(p): n for n, p in module.named_parameters()}
+    names = _param_names(whole)
     b = _Builder(names, {id(e): n for n, e in entries})
     _state.builder = b
     try:
@@ -525,7 +584,7 @@ def trace(module: Module, inputs: "dict[str, Input] | StepInputs", base_block_si
         "tensors": b.tensors,
         "nodes": b.nodes,
         "outputs": outputs,
-    }, cache)
+    }, cache, b.used)
 
 
 class MemoryPlan:
@@ -556,9 +615,16 @@ class Graph:
     """A traced graph. `validate`, `shapes` and `resolve_ops` are checked by the Rust side.
     `cache` is the model's cache spec, or None."""
 
-    def __init__(self, data: dict, cache: CacheSpec | None = None):
+    def __init__(self, data: dict, cache: CacheSpec | None = None, params: dict | None = None):
         self.data = data
         self.cache = cache
+        # weight name -> Parameter, for the weight manifest (not saved with the graph)
+        self.params = params or {}
+
+    @property
+    def weights(self) -> WeightManifest:
+        """The recipes of this graph's weights (`oi.weight_manifest(g1, g2, ...)` for several)."""
+        return weight_manifest(self)
 
     def to_json(self, indent: int | None = None) -> str:
         return json.dumps(self.data, indent=indent)

@@ -19,6 +19,9 @@ pub mod cache;
 /// Prefix matching: request paths, block keys, the PrefixIndex trait.
 pub mod prefix;
 
+/// Weight manifests: graph weights as recipes over checkpoint tensors.
+pub mod weights;
+
 /// Block store: physical block allocation, reference counts, leases.
 pub mod blocks {}
 

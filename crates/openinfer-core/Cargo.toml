@@ -16,6 +16,9 @@ openinfer-cuda-sys = { workspace = true, optional = true }
 thiserror.workspace = true
 libloading.workspace = true
 sha2.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 half.workspace = true
