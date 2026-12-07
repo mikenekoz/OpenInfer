@@ -248,7 +248,7 @@ add = oi.register_op("add_bf16", source="kernel/add.cu",
 |---|---|---|
 | `Scheduler` | 每一步调度哪些请求、各多少 token | 分开发射（M0）/ 合并式 chunked prefill（M1） |
 | `KvLayout` | KV 在显存里怎么放 | 由模型的缓存声明给出（`CacheSpec`，见 7.4.1）；池的排布 LayerPartMajor / UnitMajor |
-| `PrefixIndex` | 哪些块存的是哪段前缀 | none / radix（/ hash） |
+| `PrefixIndex` | 请求路径上哪些边界在缓存里 | none / hash（/ radix） |
 | `StorageTier` | KV 存在哪几级 | HBM（/ 主机内存 / NIXL 存储） |
 | `TierPolicy` | 级间何时写下、何时预取 | （M3：write-through 等） |
 | `Transport` | 字节怎么搬 | cuda_copy / nccl（/ NIXL） |
@@ -411,9 +411,12 @@ oi.CacheManager(state_restore=oi.Replay())                     # recompute state
 
 - **每个 (组, 存储层级) 一个块存储**，单元等大，没有池内碎片。单元状态：Free → Mutable（独占、可写）→ Sealed（不可变，可被多个序列共享、可进前缀索引）；另有 Null。
 - **live state 与 checkpoint 在同一个 State 池里**。kernel 每行收 `in_slot` 和 `out_slot`：decode 时 `in == out` 原地更新；从 checkpoint 分叉时 `in != out`，不需要先拷贝。同一个 CUDA Graph 两种情况都能跑。显存在「并发序列」和「缓存的 checkpoint」之间自然流动；准入时保留 live 槽位的余量，可选的 checkpoint 永远不挤占已接纳的序列。
-- **只有一个前缀索引**：按 `base_block_size` 做链式 hash（前缀 key 带上模型、权重、缓存声明版本等命名空间），每个节点挂着各组在这个边界上的单元。驱逐时考虑组间耦合：不留下前缀 KV 已被驱逐的孤儿 checkpoint。
-- **查询即租用**：`match_prefix(namespace, tokens, max_usable_len)` 返回带租约的 `ResumePlan`，避免查到之后被驱逐。`max_usable_len` 是参数（正常生成时为 prompt 长度 − 1，留一个 token 出 logits），不写死在索引里。
-- **完成后才发布**：新写的块和 checkpoint 在本步 GPU 完成（多 rank 时所有 rank 完成）之前保持 Mutable，完成后才 Sealed 并进入索引。
+- **只有一个前缀索引，而且它只管拓扑**：`PrefixIndex` 只回答「请求路径上哪些边界（`base_block_size` 的倍数）在缓存里」，返回各边界的 `BoundaryId`；它不认识单元、引用计数和缓存声明。每个边界上存了哪些组的单元（在这里结束的页、在这个位置的 checkpoint）、能不能从这里恢复、淘汰谁，都由 KV 管理器决定。所以 hash、radix 等不同实现共用同一套正确性规则，写新实现只需要回答「怎么找边界」。索引是前缀封闭的：边界按路径顺序加入，只能删叶子。
+- **key**：按 `base_block_size` 链式 SHA-256，保留完整 256 位（截断后一旦碰撞，相同的后缀会一直碰撞下去）。命名空间包含权重 digest、与 TP 无关的缓存布局指纹、`base_block_size`、adapter 组合和可选的 salt。多模态内容以（区间、模态、digest）计入它覆盖的每个块。每个请求的 key 在块写满时算一次（`RequestPath`），之后的探查、准入和逐 chunk 发布都复用。
+- **可用长度不单调**（48 处没有 checkpoint、64 处有；滑窗在更远处重新满足），从上限往下逐个试，0 总是可行。规则由缓存声明和启动时的恢复模式编译成 `RestoreRules`，`best_resume` 是唯一的实现。
+- **探查与获取分开**：`probe` 只看，不持有任何东西，也不更新最近使用时间，供调度器估算。`acquire` 对计划里的每个单元各 retain 一次（失败时全部回滚），这些引用归请求所有，被索引淘汰也不会失效。租约只给正在跑的 GPU 步和传输用。`cap` 是参数（正常生成时为 prompt 长度 − 1，留一个 token 出 logits）。
+- **完成后才发布**：新写的块和 checkpoint 在本步 GPU 完成（多 rank 时所有 rank 完成）之前保持 Mutable，完成后才 Sealed 并发布；缓存为每个挂上的单元持有一个引用。同一前缀被两个请求同时算出时，后发布的收到 `Duplicate`，可以换用已缓存的单元。checkpoint 只挂在请求能恢复的位置（`checkpoint_align` 与恢复步长的公倍数），并且它之前的全历史页都在，不留孤儿。当前恢复模式用不到的组（FromCheckpoint 下的 replay 源组、Replay 下的 State 组）不缓存，发布即报错。缓存的引用先于边界建立，单元不能被持有时不会留下空边界。
+- **淘汰**：只释放仅被缓存持有、且没有租约的单元。页随整个叶子边界一起走，最久未用的先走（页离开前面的页就没用，所以从路径末尾删），只动路径上有目标组单元的叶子；State 组的 checkpoint 可以单独淘汰。
 
 #### 7.4.4 图与执行
 
@@ -453,6 +456,12 @@ class Attention(oi.Module):
 **kernel 看到的缓存张量**：一个 part 是 `[单元数, *单元形状]`，`stride[0]` 是单元步长（可能大于单元大小，因为单元按对齐补齐），其余维度连续。kernel 必须按 `stride[0]` 寻址。示例算子：
 - `kv_write`：把本步的 K / V 写进 `slot = unit * block_size + offset`，slot 为 -1 的是补齐行。
 - `paged_attention`：GQA 因果注意力；`kv_lens` 包含本步写入的 token。
+
+**前缀匹配**（`openinfer_api::prefix`、`openinfer_core::cache::{index, resume, manager}`）：
+- `RequestPath`：请求的 token、多模态区间和块 key，块写满时算一次 key。`NamespaceKey::new` 按 7.4.3 的字段生成命名空间。
+- `PrefixIndex` trait：`match_path`（只读）、`intern`（按路径顺序）、`forget`（只删叶子）。内置 `NoneIndex`（不缓存，也不算 hash）和 `HashIndex`（按 key 二分，确定性的 hasher）。
+- `RestoreRules` + `best_resume`：按缓存声明和启动参数 `StateRestore::{FromCheckpoint { every }, Replay}` 算出最长可恢复位置，以及每组恢复用的页、checkpoint 或 replay 起点。
+- `KvManager`：持有各组的 `BlockStore`、每个边界上各组的单元、索引；`probe` / `acquire` / `release` / `publish` / `evict`。目前只有一个层级（显存）。
 
 每步元数据目前就是普通的图输入，名字由模型自己定（示例用 `slots`、`block_table`、`cu_seqlens`、`kv_lens`、`in_slots`、`out_slots`）。调度器接入时再固定为框架定义的输入。
 
@@ -624,6 +633,9 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 一个 rank 一个进程、一张卡；进程内只有设备线程调用 CUDA | rank 进程之间互不影响，rank 故障时整个实例退出；CUDA 当前设备不用来回切换 |
 | `KvLayout` 与 `PrefixIndex` 分开 | 分页和 radix tree 回答的是不同问题，可以组合 |
 | 模型的全部缓存用一份 `CacheSpec` 声明：Paged 组 / State 组 + 可选的派生关系，组 → 条目 → part | 面向所有模型（Transformer、MLA、滑窗、SSM、混合）；框架不解读字节，量化、latent、稀疏摘要等研究只改 part |
+| 前缀索引只管拓扑，可恢复性、单元与淘汰归 KV 管理器 | 正确性规则只有一份，hash、radix 等实现只回答「怎么找边界」 |
+| 前缀 key 用完整 256 位链式 SHA-256 | 链式 key 一旦截断碰撞，相同的后缀会一直碰撞；多 16 字节换跨实例共享的身份唯一 |
+| 获取前缀时 retain，租约只给 GPU 步和传输 | 只有租约的单元被淘汰后进入待回收状态，无法再被持有 |
 | State 的恢复方式（checkpoint / replay）是启动参数 | 运行时规则确定，只分配所需的池；replay 让混合模型的前缀命中粒度回到按块 |
 | live state 与 checkpoint 共用一个池，kernel 收 `in_slot` / `out_slot` | 分叉和封存不拷贝几十 MB；显存在并发与缓存之间流动；同一个 CUDA Graph 通用 |
 | 分组由作者显式命名，不按形状自动归组 | 形状相同的组生命周期可能不同，形状不同的层也可能需要共用一张表 |

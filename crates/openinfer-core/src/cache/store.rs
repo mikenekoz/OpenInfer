@@ -124,6 +124,11 @@ impl BlockStore {
         Ok(self.unit(u)?.refs)
     }
 
+    /// Active leases on a unit.
+    pub fn leases(&self, u: UnitId) -> Result<u32, BlockError> {
+        Ok(self.unit(u)?.leases)
+    }
+
     /// A free unit, now `Mutable` with one holder: the caller.
     pub fn alloc(&mut self) -> Result<UnitId, BlockError> {
         let i = self.free.pop().ok_or(BlockError::Exhausted { capacity: self.capacity() })?;
@@ -292,6 +297,7 @@ mod tests {
         let mut s = BlockStore::new(2, false);
         let u = s.alloc().unwrap();
         let r = s.lease(u, false).unwrap();
+        assert_eq!(s.leases(u).unwrap(), 1);
         assert_eq!(s.lease(u, true).unwrap_err(), BlockError::Leased { unit: u.0, leases: 1 });
         assert!(!s.end_lease(r).unwrap());
         let w = s.lease(u, true).unwrap();

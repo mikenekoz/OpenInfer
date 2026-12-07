@@ -16,6 +16,9 @@ pub mod memory;
 /// Cache spec: every buffer a model keeps across steps (paged and per-sequence state groups).
 pub mod cache;
 
+/// Prefix matching: request paths, block keys, the PrefixIndex trait.
+pub mod prefix;
+
 /// Block store: physical block allocation, reference counts, leases.
 pub mod blocks {}
 

@@ -7,6 +7,9 @@
 //! zeroed here and never allocated, so padding rows can read it. State groups have no null
 //! unit (kernels see `in_slot == -1` instead).
 
+pub mod index;
+pub mod manager;
+pub mod resume;
 mod store;
 
 use std::sync::Arc;
