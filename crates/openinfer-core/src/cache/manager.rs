@@ -17,7 +17,7 @@
 //! Single tier (device memory) for now. Time is an input (`now`), so decisions are deterministic.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 use openinfer_api::cache::{CacheSpec, GroupId, GroupKind};
 use openinfer_api::prefix::{BoundaryId, InternOutcome, Pos, PrefixError, PrefixIndex, PrefixPath};
@@ -98,6 +98,8 @@ pub struct KvManager {
     index: Box<dyn PrefixIndex>,
     slots: Vec<Slot>,
     free_slots: Vec<u32>,
+    /// Every unit attached to a boundary.
+    cached: HashSet<(GroupId, UnitId)>,
 }
 
 impl KvManager {
@@ -106,7 +108,11 @@ impl KvManager {
         let spec = pools.spec().clone();
         let rules = RestoreRules::new(&spec, restore)?;
         let stores = pools.pools().iter().map(|p| p.store()).collect();
-        Ok(Self { spec, rules, stores, index, slots: Vec::new(), free_slots: Vec::new() })
+        Ok(Self { spec, rules, stores, index, slots: Vec::new(), free_slots: Vec::new(), cached: HashSet::new() })
+    }
+
+    pub fn spec(&self) -> &CacheSpec {
+        &self.spec
     }
 
     pub fn rules(&self) -> &RestoreRules {
@@ -125,6 +131,11 @@ impl KvManager {
     /// For allocating, sealing, leasing and releasing a request's own units.
     pub fn store_mut(&mut self, group: GroupId) -> &mut BlockStore {
         &mut self.stores[group]
+    }
+
+    /// Whether the cache holds `unit` (it is attached to a boundary).
+    pub fn is_cached(&self, group: GroupId, unit: UnitId) -> bool {
+        self.cached.contains(&(group, unit))
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -247,6 +258,7 @@ impl KvManager {
                     Some(&(_, existing)) => PublishOutcome::Duplicate(existing),
                     None => {
                         record.units.push((p.group, p.unit));
+                        self.cached.insert((p.group, p.unit));
                         PublishOutcome::Accepted
                     }
                 }
@@ -261,6 +273,44 @@ impl KvManager {
             self.stores[p.group].release(p.unit)?;
         }
         Ok(outcome)
+    }
+
+    /// How many units of `group` `evict(group, u32::MAX)` would free right now. Changes nothing.
+    pub fn evictable(&self, group: GroupId) -> u32 {
+        if self.is_state(group) {
+            return self
+                .live_records()
+                .flat_map(|(_, r)| &r.units)
+                .filter(|&&(g, u)| g == group && self.only_cached(g, u))
+                .count() as u32;
+        }
+
+        // With no eviction limit, leaf order does not affect which parents become leaves.
+        let mut children = vec![0; self.slots.len()];
+        let mut leaves = Vec::new();
+        for (id, r) in self.live_records() {
+            children[id.index as usize] = r.children;
+            if r.children == 0 {
+                leaves.push(id);
+            }
+        }
+
+        let mut freed = 0;
+        while let Some(id) = leaves.pop() {
+            let r = self.record(id);
+            if !r.units.iter().all(|&(g, u)| self.only_cached(g, u)) || !self.on_path(id, group) {
+                continue;
+            }
+            freed += u32::from(r.units.iter().any(|&(g, _)| g == group));
+            if let Some(parent) = r.parent {
+                let remaining = &mut children[parent.index as usize];
+                *remaining -= 1;
+                if *remaining == 0 {
+                    leaves.push(parent);
+                }
+            }
+        }
+        freed
     }
 
     /// Free up to `want` units of `group`; returns how many were freed.
@@ -281,6 +331,7 @@ impl KvManager {
                     break;
                 }
                 self.record_mut(id).units.retain(|&(g, _)| g != group);
+                self.cached.remove(&(group, u));
                 freed += self.stores[group].release(u)? as u32;
                 self.forget_empty_leaves(id)?;
             }
@@ -301,6 +352,7 @@ impl KvManager {
             }
             let parent = record.parent;
             for (g, u) in std::mem::take(&mut self.record_mut(id).units) {
+                self.cached.remove(&(g, u));
                 let now_free = self.stores[g].release(u)?;
                 if g == group && now_free {
                     freed += 1;

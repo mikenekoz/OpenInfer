@@ -311,3 +311,82 @@ fn a_unit_that_cannot_be_held_creates_no_boundary() {
     assert_eq!(m.stats(), CacheStats::default());
     assert!(m.store_mut(KV).end_lease(lease).unwrap());
 }
+
+fn assert_evictable(m: &mut KvManager, group: GroupId, expected: u32) {
+    let predicted = m.evictable(group);
+    assert_eq!(predicted, expected);
+    assert_eq!(m.evict(group, u32::MAX).unwrap(), predicted);
+}
+
+#[test]
+fn evictable_stops_at_a_held_middle_page() {
+    let mut m = manager(false, Box::new(HashIndex::new()));
+    let units = prefill(&mut m, KV, 4);
+    m.publish(&path(64, &[]).path(), &pages(&units), 1).unwrap();
+    m.release(&[(KV, units[0]), (KV, units[2]), (KV, units[3])]).unwrap();
+
+    assert_evictable(&mut m, KV, 2);
+    m.release(&[(KV, units[1])]).unwrap();
+    assert_evictable(&mut m, KV, 2);
+}
+
+#[test]
+fn evictable_excludes_held_and_leased_checkpoints() {
+    let mut m = manager(true, Box::new(HashIndex::new()));
+    let a = path(96, &[]);
+    let kv = prefill(&mut m, KV, 6);
+    let ck = prefill(&mut m, STATE, 3);
+    let mut units = pages(&kv);
+    units.extend([32, 64, 96].into_iter().zip(&ck).map(|(pos, &unit)| Published { pos, group: STATE, unit }));
+    m.publish(&a.path(), &units, 1).unwrap();
+    m.release(&[(STATE, ck[0]), (STATE, ck[1]), (STATE, ck[2])]).unwrap();
+    let plan = m.acquire(&a.path(), 64, ReplayBase::Initial, 2).unwrap();
+    let lease = m.store_mut(STATE).lease(ck[2], false).unwrap();
+
+    assert_evictable(&mut m, STATE, 1);
+    m.release(&plan.held).unwrap();
+    m.store_mut(STATE).end_lease(lease).unwrap();
+    assert_evictable(&mut m, STATE, 2);
+}
+
+#[test]
+fn evictable_peels_across_page_groups() {
+    const OTHER: GroupId = 1;
+    let mut m = manager_with(vec![paged("kv", 16), paged("other", 16)], EVERY_32);
+    let (a, b) = (path(48, &[]), path(0, &[500; 16]));
+    let kv = prefill(&mut m, KV, 2);
+    let other = prefill(&mut m, OTHER, 3);
+    let mut units = pages(&kv);
+    units.extend([
+        Published { pos: 16, group: OTHER, unit: other[0] },
+        Published { pos: 48, group: OTHER, unit: other[1] },
+    ]);
+    m.publish(&a.path(), &units, 1).unwrap();
+    m.publish(&b.path(), &[Published { pos: 16, group: OTHER, unit: other[2] }], 1).unwrap();
+    m.release(&[(KV, kv[0]), (KV, kv[1]), (OTHER, other[0]), (OTHER, other[1]), (OTHER, other[2])]).unwrap();
+    let lease = m.store_mut(OTHER).lease(other[0], false).unwrap();
+
+    assert_evictable(&mut m, KV, 1);
+    m.store_mut(OTHER).end_lease(lease).unwrap();
+    assert_evictable(&mut m, KV, 1);
+    assert_evictable(&mut m, OTHER, 1);
+}
+
+#[test]
+fn evictable_windowed_leaf_pins_shared_ancestors() {
+    let mut group = paged("kv", 16);
+    group["coverage"] = json!({"window": 16});
+    let mut m = manager_with(vec![group], EVERY_32);
+    let (a, b) = (path(48, &[]), path(32, &[500; 16]));
+    let kv = prefill(&mut m, KV, 3);
+    let sibling = prefill(&mut m, KV, 1)[0];
+    m.publish(&a.path(), &pages(&kv), 1).unwrap();
+    m.publish(&b.path(), &[Published { pos: 48, group: KV, unit: sibling }], 1).unwrap();
+    m.release(&[(KV, kv[0]), (KV, kv[1]), (KV, kv[2]), (KV, sibling)]).unwrap();
+    let plan = m.acquire(&a.path(), 48, ReplayBase::Initial, 2).unwrap();
+    assert_eq!(plan.held, vec![(KV, kv[2])]);
+
+    assert_evictable(&mut m, KV, 1);
+    m.release(&plan.held).unwrap();
+    assert_evictable(&mut m, KV, 3);
+}

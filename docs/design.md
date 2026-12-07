@@ -423,7 +423,7 @@ oi.CacheManager(state_restore=oi.Replay())                     # recompute state
 - 图的张量新增一类 `Cache { group, entry, part }`：池在捕获 CUDA Graph 之前切好，地址固定。只读时放在节点的 inputs，被写时放在 outputs；不受 SSA 单写者约束，激活规划器忽略它。算子 ABI 不变。
 - 每步的元数据作为框架定义的输入：`positions`、`cu_seqlens_q`、`cached_lens`；每个 Paged 组的 `block_table`、`write_slots`；每个 State 组的 `in_slots`、`out_slots`，以及块内 checkpoint 的位置与目标槽位。kernel 专用的格式由图里的算子从这些输入推导。
 - **补齐行没有缓存副作用**：所有写用 -1 屏蔽。Paged 组保留 0 号空块供读（每块很小）；State 组不保留空单元（太大），用 `in_slot = -1` 表示零初始状态或空行。
-- chunked prefill 跨过 checkpoint 位置时，调度器在发射前预留目标单元；kernel 支持块内输出（`mid_chunk` 能力）就直接写出，否则在该位置切分 chunk。
+- checkpoint 在一步结束时封存（7.5.4）：调度器让 chunk 结束在间隔点上；以后 kernel 支持块内输出（`mid_chunk` 能力）时，再在发射前预留目标单元、块内直接写出。
 - 推测解码：验证期间不改原来的 state，新状态写到另一个单元；部分接受时从原 state 前进到实际提交的位置（Replay 模式用 replay 图，否则重新前向），并截断 Paged 组的暂存长度。
 - 多 rank：各 rank 先算出各组可行的单元数，取最小值后再切池、捕获图；记录哪些组在 rank 之间是复制的（如 TP 大于 KV head 数），搬运时去重。
 
@@ -463,11 +463,79 @@ class Attention(oi.Module):
 - `RestoreRules` + `best_resume`：按缓存声明和启动参数 `StateRestore::{FromCheckpoint { every }, Replay}` 算出最长可恢复位置，以及每组恢复用的页、checkpoint 或 replay 起点。
 - `KvManager`：持有各组的 `BlockStore`、每个边界上各组的单元、索引；`probe` / `acquire` / `release` / `publish` / `evict`。目前只有一个层级（显存）。
 
-每步元数据目前就是普通的图输入，名字由模型自己定（示例用 `slots`、`block_table`、`cu_seqlens`、`kv_lens`、`in_slots`、`out_slots`）。调度器接入时再固定为框架定义的输入。
+每步元数据目前就是普通的图输入，名字由模型自己定（示例用 `slots`、`block_table`、`cu_seqlens`、`kv_lens`、`in_slots`、`out_slots`）。调度器接入时改为 7.5.4 的框架定义输入。
 
 ### 7.5 调度与控制约定
 - 第一版只实现**中心控制器**。
 - **prefill 与 decode**：M0 内置调度器分开发射（与原型一致，便于对照）；`StepPlan` 从一开始就能表达混合 batch；M1 加入合并式调度器作为第二种实现，届时提取 `Scheduler` trait。
+
+#### 7.5.1 线程与职责
+
+| 部分 | 在哪里 | 负责 |
+|---|---|---|
+| HTTP / tokenizer / detokenizer | 其他线程 | 解析请求、建 `RequestPath`（块 key 只算一次）、增量解码与流式输出 |
+| **控制线程**（rank 0，一个） | CPU | 请求表、KV 管理器、调度器、校验、翻译成张量、补齐；唯一能判定请求结束的地方（EOS、长度、停止字符串都在这里裁定） |
+| 设备线程（每个 rank 一个） | 唯一调用 CUDA 的线程 | 只做 `begin / set / submit / finish`，把结果交回控制线程 |
+
+- **策略与机制分开**：调度器只做逻辑决策（哪些请求、各推进几个 token、抢占谁、在哪里留 checkpoint），看不到物理单元。引擎负责其余一切：校验计划（不合法即崩溃）；先 acquire 前缀、再淘汰；一步所需的各组单元原子分配，不够时淘汰，仍不够就整体放弃这一步，绝不发半步；选桶、补齐、生成张量。所以每个调度实验都继承同一套缓存与补齐的正确性。
+- **只有纯 decode 步（T == B）查 CUDA Graph 桶**：`bucket_for` 按「每个符号不超过桶」匹配，prefill `(T=64, B=1)` 会错误命中 decode 桶 `(64, 64)`。prefill 和混合步按实际形状逐个发射。
+- 多 rank 时，控制线程把同一份编号的步（含有序的块操作和逻辑单元号）发给每个 rank；设备地址和执行器的 ticket 只在各 rank 本地。
+
+#### 7.5.2 调度器接口
+
+```rust
+trait Scheduler {
+    fn on_events(&mut self, now: Tick, events: &[TimedEvent], view: &View<'_>); // every event batch
+    fn schedule(&mut self, now: Tick, view: &View<'_>) -> Decision;              // when a slot is free
+}
+struct Decision { preempt: Vec<ReqId>, step: Option<StepPlan> }
+struct StepPlan { admit: Vec<(ReqId, Pos /* prefix cap */)>, rows: Vec<Row> }
+struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
+```
+
+- 事件：到达、取消（含超时）、步提交、步完成（所有 rank 完成、效果已应用）、`Tick`；带内核时间戳和序号。
+- **一行就是「某个请求推进几个 token」**，没有 prefill / decode 标志。起始位置、是否采样、token 从哪里来都由引擎从权威状态推出（推进到生成前沿的行才采样），避免两个数据源。M0 分开发射与 M1 合并式 chunked prefill 只是两种出计划的方式。
+- **View**：每个请求三种长度（已知的 token、已排进计划的、GPU 已完成的）、状态（Waiting / Running / Preempted / Draining）、到达时间、优先级、剩余输出；每组预算 `{总数, 空闲, 真正可淘汰}`（按淘汰规则模拟得出：滑窗组的旧祖先页、或同一边界上有被持有的 checkpoint 时，实际腾不出来）；`probe`（可复用长度与 replay 代价）与 `quote`（一步要多少单元），与引擎共用同一份计算。
+
+#### 7.5.3 显存与进度保证
+
+- **启动时**：最长的请求单独运行时，每个组（含分叉、replay 需要的额外单元）都放得下，否则启动报错；超过单请求上限的请求在入口拒绝。
+- **准入**：调度器按水位决定是否接纳；准入时 `acquire` 前缀，实际拿到的前缀比 probe 短时重新规划。`demand` 把准入时会被持有的、原本可淘汰的前缀单元也算进去（持有后它们不再可淘汰）。
+- **一步放弃时**（单元仍然不够）：撤销这一步的准入，请求恢复原来的状态，引擎发 `Requeued` 事件，调度器把它们按原顺序放回各自队列的最前面。否则调度器以为已经准入，请求就从队列里丢了。
+- **抢占**：不够时按后到先抢的顺序重算抢占，最老的可运行请求受保护、不被抢；每抢一个，把它释放的单元（只有它持有的变为空闲，只与缓存共享的变为可淘汰，View 的 `freed_by`）算回可用量，够了就停；被抢的请求先等它在飞的步完成，再释放单元，保留已接受的 token，恢复时重算已知部分，不重复采样、不重复输出。换出到主机内存以后再做。
+
+#### 7.5.4 框架定义的输入
+
+模型只用这些输入（统一 `oi.` 前缀），启动时校验 dtype 和形状：
+
+| 输入 | 含义 | 补齐行 |
+|---|---|---|
+| `oi.token_ids[T]`、`oi.positions[T]` | 打包的 token、绝对位置 | 0 |
+| `oi.cu_seqlens_q[B+1]` | 每个请求本步 token 的起止 | 每个补齐行 1 个假 token |
+| `oi.seq_lens[B]` | 包含本步 token 的总长度（本步之前的长度 = `seq_lens - q_len`） | 1 |
+| `oi.sample_indices[B]` | 每个采样行最后一个 token 的下标，在 lm_head 之前先挑出来 | 不采样 |
+| `oi.cache.<g>.block_table[B, M]`、`oi.cache.<g>.write_slots[T]` | Paged 组的块表与写入位置（`unit * block_size + offset`） | 读空块 0，写 -1 |
+| `oi.cache.<g>.in_slots[B]`、`oi.cache.<g>.out_slots[B]` | State 组的读写单元，-1 表示零初始状态 / 不写 | -1 |
+| `oi.sample.*` | 每请求的采样参数与随机数种子（按请求和输出位置派生，重新组 batch 不改变抽样结果） | 不推进随机数 |
+
+- **采样器在建图时接在主图后面**：它仍是 abc.py 里可选的组件，logits 不出显存，执行器不用改。单独成图（logits 留在显存给下一张图）等结构化输出时再做。
+- **checkpoint**（FromCheckpoint 模式）：一步正好结束在配置的间隔点（`every` 与恢复步长的公倍数）上且 `checkpoint_at_end` 时，GPU 完成后把这一步的 live state 封存为 checkpoint 并发布，下一步分叉到新的单元；所有 State 组在同一位置一起封存。下一步要用的新单元在提交时就拿到（必要时淘汰一个旧 checkpoint），拿不到就不封存、继续原地更新：运行中的请求永远不会因为 checkpoint 等单元（否则 State 池很紧时，每个请求都持有自己的 checkpoint、都在等新单元，会互相卡死）。chunk 在哪里结束由调度器决定。
+
+#### 7.5.5 已实现的部分（M0）
+
+- `openinfer_core::engine`：`Engine`（`submit` / `cancel` / `step`，同步，一次一步）、`Device` trait 与 `ExecutorDevice`、`lower`（框架输入与补齐）、`SplitScheduler`（M0：prefill / decode 分开发射、decode 连续步数上限、每行不超过本步剩余的 token 额度（长 prompt 分几步推进，不会堵住队头）、按 stride 切 chunk 并留 checkpoint、后到先抢的重算抢占）。
+- `KvManager::evictable(group)`：按淘汰规则只读模拟出的可淘汰单元数，供预算使用。
+- `RestoreRules::checkpoint_stride()`：`every` 与恢复步长的最小公倍数。
+- `Executor::with_stream`：多个执行器共用一条 stream。
+- Python：`oi.StepInputs` / `oi.Step`，模型 `forward(step)` 用到哪个框架输入就创建哪个；示例新增 `gather_rows` 算子，Smoke 模型改用框架输入、输出 `oi.next_ids`。
+- 还没做：控制线程与设备线程分开（现在在调用线程上同步执行）、HTTP 服务、Replay 恢复模式、采样参数输入、停止字符串。
+
+#### 7.5.6 流水与以后
+
+- M0 同步：一个请求同一时刻最多一个步在飞，下一步等采样结果回来。
+- **一个执行器改动**：同一设备线程上的多个执行器（replay 图、主图）共用一条 stream，图之间按 stream 顺序衔接，不需要 CPU 等待。
+- 以后（K 步流水）：暂存区直接交给控制线程填、输出留在显存、非阻塞的 `try_finish`、在设备上把采样结果回填成下一步的输入；块存储要支持按 stream 顺序的租约（现在写租约是独占的，同一序列的下一步拿不到）。
+- 重复发布（两个请求同时算出同一前缀）时，请求继续用自己的页，之后的请求获取前缀时用已缓存的那份。
 - 策略类组件（调度、KV 策略）遵循**事件驱动**约定：输入事件 + 只读状态，输出决策；内核持有权威状态。这是内部约定，不是对外 ABI。
 - **时间和随机数都作为输入**：事件带内核打的时间戳，另有周期性 `Tick` 事件；SDK 提供固定种子的 HashMap 和由事件派生种子的随机数。默认确定，先不做强制校验。
 - 为将来的多拓扑预留的不变量：每一步所有 rank 拿到同一份计划和块操作；块操作在各 rank 上的执行顺序一致。
@@ -484,7 +552,7 @@ class Attention(oi.Module):
 - **CUDA Graph 分桶**：decode 按桶列表（可配置，如 batch 1、2、4、…、256）在启动时预录制，实际 batch 向上补齐、空位用指向空块的假请求填充；运行时不再录制。prefill 和混合 batch 不使用 graph，直接逐个发射。分桶策略属于执行器，可替换。
   - 桶是一组完整的符号取值（`ExecConfig::graph_buckets: Vec<Bindings>`），执行器不区分 decode；decode 的「T = B = n」由上层展开。
   - `Executor::new` 末尾逐个桶捕获（ThreadLocal 模式），图里只有节点的 kernel；输入、输出的拷贝在图外照常发射。某一步的 T/B/P 恰好等于某个桶就重放，否则逐个发射；两条路径的结果逐位一致。
-  - 补齐由调用方（调度器）负责：只有它知道假请求该怎么填。执行器提供 `bucket_for(step)` 给出能容纳这一步的最小桶，补出来的行由调用方忽略。
+  - 补齐由调用方（引擎的翻译环节，7.5.1）负责：只有它知道假请求该怎么填。执行器提供 `bucket_for(step)` 给出能容纳这一步的最小桶，补出来的行由调用方忽略；只有纯 decode 步才查桶。
   - 捕获时每发射一个节点就查一次捕获状态，某个算子违反规则（同步、分配、阻塞拷贝）时报出是哪个节点、哪个算子；捕获失败会正常结束捕获，不留残余状态。
 - 流水线驱动：CPU 调度与 GPU 计算重叠，用双缓冲的步元数据和 event 衔接。
 - **双 micro-batch 重叠**（M4）：阶段切分由执行器决定，默认实现以声明了通信组的算子为边界切分，模型代码无需改动。
@@ -633,6 +701,10 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 一个 rank 一个进程、一张卡；进程内只有设备线程调用 CUDA | rank 进程之间互不影响，rank 故障时整个实例退出；CUDA 当前设备不用来回切换 |
 | `KvLayout` 与 `PrefixIndex` 分开 | 分页和 radix tree 回答的是不同问题，可以组合 |
 | 模型的全部缓存用一份 `CacheSpec` 声明：Paged 组 / State 组 + 可选的派生关系，组 → 条目 → part | 面向所有模型（Transformer、MLA、滑窗、SSM、混合）；框架不解读字节，量化、latent、稀疏摘要等研究只改 part |
+| 调度器只做逻辑决策，校验、分配、补齐和翻译成张量归引擎 | 每个调度实验都继承同一套缓存与补齐的正确性；物理单元不泄漏给策略 |
+| 进度靠启动容量检查 + 准入水位 + 后到先抢的重算抢占，不按最坏情况预留 | 很多请求不填 max_tokens，按最坏情况预留会把并发压得很低 |
+| 框架定义输入，长度用包含本步的 `seq_lens`，lm_head 之前按 `sample_indices` 挑行 | 与现有 attention kernel 一致；大词表下 prefill 不必算整张 logits |
+| M0 采样器在建图时接在主图后，多张图共用一条 stream | 执行器几乎不用改；replay 与主图之间不需要 CPU 同步 |
 | 前缀索引只管拓扑，可恢复性、单元与淘汰归 KV 管理器 | 正确性规则只有一份，hash、radix 等实现只回答「怎么找边界」 |
 | 前缀 key 用完整 256 位链式 SHA-256 | 链式 key 一旦截断碰撞，相同的后缀会一直碰撞；多 16 字节换跨实例共享的身份唯一 |
 | 获取前缀时 retain，租约只给 GPU 步和传输 | 只有租约的单元被淘汰后进入待回收状态，无法再被持有 |

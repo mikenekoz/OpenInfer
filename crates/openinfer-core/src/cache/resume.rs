@@ -67,6 +67,7 @@ pub enum GroupRule {
 /// The rules of every group, compiled once at startup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreRules {
+    restore: StateRestore,
     base_block_size: u32,
     step: u32,
     groups: Vec<GroupRule>,
@@ -114,7 +115,22 @@ impl RestoreRules {
             };
             groups.push(rule);
         }
-        Ok(Self { base_block_size, step, groups })
+        Ok(Self { restore, base_block_size, step, groups })
+    }
+
+    pub fn restore(&self) -> StateRestore {
+        self.restore
+    }
+
+    /// Where checkpoints are taken: the multiples of `every` that are also resume points.
+    /// `None` without checkpoints (`Replay`, or no state group).
+    pub fn checkpoint_stride(&self) -> Option<u32> {
+        match self.restore {
+            StateRestore::FromCheckpoint { every } if self.groups.contains(&GroupRule::Checkpoint) => {
+                Some(lcm(every, self.step))
+            }
+            _ => None,
+        }
     }
 
     pub fn base_block_size(&self) -> u32 {

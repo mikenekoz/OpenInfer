@@ -250,3 +250,40 @@ def test_version_matches_rust():
     from openinfer.cache import CACHE_SPEC_VERSION
 
     assert _core.CACHE_SPEC_VERSION == CACHE_SPEC_VERSION
+
+
+# reads token ids, like an embedding would
+attend_ids = oi.register_op(
+    "attend_ids", source=K / "paged_attention.cu", inputs=[I32, BF16, BF16, I32, I32, I32], outputs=[BF16],
+    attrs=oi.Attrs(scale=F32),
+)
+
+
+def test_step_inputs():
+    kv = oi.CacheGroup.paged("kv", block_size=16)
+    state = oi.CacheGroup.state("st", checkpoint_align=16)
+
+    class M(oi.Module):
+        def __init__(self):
+            self.c = kv.entry(k=oi.CachePart([16, 2, 8], BF16), v=oi.CachePart([16, 2, 8], BF16))
+            self.s = state.entry(s=oi.CachePart([2, 8, 8], F32))
+
+        def forward(self, step):
+            pages = step.paged(kv)
+            assert step.paged("kv").block_table is pages.block_table  # each input is created once
+            st = step.state(state)
+            h = attend_ids(step.token_ids, self.c.k, self.c.v, pages.block_table, step.cu_seqlens_q, step.seq_lens,
+                           scale=1.0)
+            return {"oi.next_ids": recur(h, step.cu_seqlens_q, st.in_slots, st.out_slots, out=self.s.s)}
+
+    g = oi.trace(M(), inputs=oi.StepInputs(max_blocks={"kv": 8}))
+    g.validate()
+    inputs = {t["name"]: t["shape"] for t in g.data["tensors"] if t["kind"] == "input"}
+    assert inputs == {
+        "oi.token_ids": ["T"], "oi.cache.kv.block_table": ["B", 8], "oi.cu_seqlens_q": ["(B+1)"],
+        "oi.seq_lens": ["B"], "oi.cache.st.in_slots": ["B"], "oi.cache.st.out_slots": ["B"],
+    }
+    with pytest.raises(KeyError, match="no max_blocks for cache group 'other'"):
+        oi.StepInputs(max_blocks={"kv": 8}).width("other")
+    with pytest.raises(ValueError, match="names starting with 'oi.'"):
+        oi.trace(M(), inputs={"oi.token_ids": oi.Input([oi.T], I32)})

@@ -21,9 +21,14 @@
 //! with one launch; any other step launches node by node. Padding a batch up to a bucket is
 //! the caller's job ([`Executor::bucket_for`]): only it knows what a filler request is.
 //!
+//! Several executors (a replay graph and the main graph, later a vision encoder) can share one
+//! stream ([`Executor::with_stream`]): their steps then run in submission order with no CPU wait
+//! between them, and their cache tensors are ordered by the stream.
+//!
 //! Lives on the device thread (`!Send`, like the streams and op instances it holds).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use openinfer_api::cache::CacheRef;
@@ -144,7 +149,7 @@ pub struct Executor {
     plan: ActivationPlan,
     instances: Vec<OpInstance>,
     workspaces: Vec<Option<DeviceRegion>>,
-    stream: Stream,
+    stream: Rc<Stream>,
     loc: Vec<Loc>,
     weights: HashMap<String, DeviceRegion>,
     _activations: Option<DeviceRegion>,
@@ -192,6 +197,28 @@ impl Executor {
         cfg: ExecConfig,
         caches: Option<Arc<CachePools>>,
     ) -> Result<Self, ExecError> {
+        let stream = Rc::new(Stream::new(arena.device())?);
+        Self::with_stream(graph, ops, arena, host, cfg, caches, stream)
+    }
+
+    /// Like [`Executor::with_caches`], launching on `stream`, shared with other executors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_stream(
+        graph: Graph,
+        ops: Vec<Arc<OpDef>>,
+        arena: &Arc<DeviceArena>,
+        host: &Arc<HostArena>,
+        cfg: ExecConfig,
+        caches: Option<Arc<CachePools>>,
+        stream: Rc<Stream>,
+    ) -> Result<Self, ExecError> {
+        if stream.device() != arena.device() {
+            return Err(ExecError::Config(format!(
+                "the stream is on device {} but the arena on device {}",
+                stream.device(),
+                arena.device()
+            )));
+        }
         if cfg.input_slots == 0 {
             return Err(ExecError::Config("input_slots must be at least 1".into()));
         }
@@ -291,7 +318,7 @@ impl Executor {
             plan,
             instances,
             workspaces,
-            stream: Stream::new(device)?,
+            stream,
             loc,
             weights,
             _activations: activations,
@@ -410,6 +437,11 @@ impl Executor {
 
     pub fn plan(&self) -> &ActivationPlan {
         &self.plan
+    }
+
+    /// The stream steps launch on.
+    pub fn stream(&self) -> &Rc<Stream> {
+        &self.stream
     }
 
     /// The cache pools the graph's cache tensors are bound to.

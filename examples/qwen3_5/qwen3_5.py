@@ -46,6 +46,12 @@ paged_attention = oi.register_op(
     inputs=[BF16, BF16, BF16, oi.i32, oi.i32, oi.i32], outputs=[BF16], attrs=oi.Attrs(scale=oi.f32),
 )
 
+# picks each sampling row's last token before the head (-1: the row does not sample)
+gather_rows = oi.register_op(
+    "gather_rows_bf16", source="kernel/gather_rows.cu", inputs=[BF16, oi.i32], outputs=[BF16],
+    shape=lambda x, indices: [[indices[0], x[1]]],
+)
+
 BLOCK = 16  # tokens per KV block
 MAX_BLOCKS = 64  # block table width: up to BLOCK * MAX_BLOCKS tokens per sequence
 
@@ -68,21 +74,22 @@ class SmokeAttention(oi.Module):
     (no projections yet)."""
 
     def __init__(self, kv: oi.CacheGroup, layer: int, heads: int = 10, head_dim: int = 256):
-        self.heads, self.head_dim = heads, head_dim
+        self.kv, self.heads, self.head_dim = kv, heads, head_dim
         part = lambda: oi.CachePart([BLOCK, heads, head_dim], BF16)  # noqa: E731
         self.cache = kv.entry(layers=[layer], k=part(), v=part())
 
-    def forward(self, h, meta):
+    def forward(self, h, step: oi.Step):
         x = h.view(oi.T, self.heads, self.head_dim)
-        kv_write(x, x, meta["slots"], out=[self.cache.k, self.cache.v])
-        o = paged_attention(x, self.cache.k, self.cache.v, meta["block_table"], meta["cu_seqlens"],
-                            meta["kv_lens"], scale=self.head_dim ** -0.5)
+        pages = step.paged(self.kv)
+        kv_write(x, x, pages.write_slots, out=[self.cache.k, self.cache.v])
+        o = paged_attention(x, self.cache.k, self.cache.v, pages.block_table, step.cu_seqlens_q, step.seq_lens,
+                            scale=self.head_dim ** -0.5)
         return o.view(oi.T, self.heads * self.head_dim)
 
 
 class Smoke(oi.Module):
     """Stand-in model: embed, a few norm + residual blocks, one attention block over the KV
-    cache, greedy pick over a slice of the hidden state (no lm_head yet)."""
+    cache, greedy pick over each sampling row's hidden state (no lm_head yet)."""
 
     def __init__(self, vocab: int = 248320, hidden: int = 2560, layers: int = 2):
         self.embed_tokens = oi.Parameter([vocab, hidden], BF16, name="model.language_model.embed_tokens.weight")
@@ -90,26 +97,19 @@ class Smoke(oi.Module):
         self.attn = SmokeAttention(oi.CacheGroup.paged("full_kv", block_size=BLOCK), layer=layers)
         self.final_norm = RMSNorm(hidden)
 
-    def forward(self, ids, slots, block_table, cu_seqlens, kv_lens):
-        meta = {"slots": slots, "block_table": block_table, "cu_seqlens": cu_seqlens, "kv_lens": kv_lens}
-        h = embedding(ids, self.embed_tokens)
+    def forward(self, step: oi.Step):
+        h = embedding(step.token_ids, self.embed_tokens)
         for norm in self.norms:
             h = add(h, norm(h))
-        h = add(h, self.attn(h, meta))
-        # treat h as [gate | up] to exercise silu_mul
-        return {"next_ids": argmax(self.final_norm(h)), "mlp": silu_mul(h)}
+        h = add(h, self.attn(h, step))
+        # greedy pick over each sampling row's normed hidden state (no lm_head yet); treat h as
+        # [gate | up] to exercise silu_mul
+        last = gather_rows(self.final_norm(h), step.sample_indices)
+        return {"oi.next_ids": argmax(last), "mlp": silu_mul(h)}
 
 
 def trace() -> oi.Graph:
-    # per-step metadata of the paged KV cache, filled by the scheduler
-    inputs = {
-        "ids": oi.Input([oi.T], oi.i32),
-        "slots": oi.Input([oi.T], oi.i32),
-        "block_table": oi.Input([oi.B, MAX_BLOCKS], oi.i32),
-        "cu_seqlens": oi.Input([oi.B + 1], oi.i32),
-        "kv_lens": oi.Input([oi.B], oi.i32),
-    }
-    return oi.trace(Smoke(), inputs=inputs)
+    return oi.trace(Smoke(), inputs=oi.StepInputs(max_blocks=MAX_BLOCKS))
 
 
 if __name__ == "__main__":

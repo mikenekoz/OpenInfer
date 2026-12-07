@@ -271,11 +271,11 @@ def test_example_traces():
     g.validate()
     out = g.data["outputs"]
     shapes = g.shapes(T=3, B=2)
-    assert shapes[out["next_ids"]] == [3]
+    assert shapes[out["oi.next_ids"]] == [2]
     assert shapes[out["mlp"]] == [3, 1280]
     assert [op["name"] for op in g.data["ops"]] == [
-        "embedding_bf16", "rmsnorm_bf16", "add_bf16", "kv_write_bf16", "paged_attention_bf16", "argmax_bf16",
-        "silu_mul_bf16",
+        "embedding_bf16", "rmsnorm_bf16", "add_bf16", "kv_write_bf16", "paged_attention_bf16", "gather_rows_bf16",
+        "argmax_bf16", "silu_mul_bf16",
     ]
     assert [(t["group"], t["entry"], t["part"]) for t in g.data["tensors"] if t["kind"] == "cache"] == [
         ("full_kv", "attn.cache", "k"), ("full_kv", "attn.cache", "v"),
@@ -306,7 +306,7 @@ def test_example_ops_compile_and_load(tmp_path, monkeypatch):
     assert [name for name, _ in resolved] == [op["name"] for op in g.data["ops"]]
     libs = [Path(lib) for _, lib in resolved]
     assert all(lib.is_file() and lib.parent == tmp_path / "cache" / "ops" for lib in libs)
-    assert len(set(libs)) == 7  # one library per source file
+    assert len(set(libs)) == 8  # one library per source file
     mtimes = [lib.stat().st_mtime_ns for lib in libs]
     # the second time everything comes from the cache
     assert g.resolve_ops() == resolved

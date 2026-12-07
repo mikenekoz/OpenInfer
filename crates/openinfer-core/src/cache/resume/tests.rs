@@ -147,3 +147,20 @@ fn rejects_invalid_checkpoint_intervals_and_missing_derivations() {
     }
     assert_eq!(RestoreRules::new(&spec, StateRestore::Replay), Err(RestoreError::NoDerivation { group: "b".into() }));
 }
+
+#[test]
+fn checkpoint_stride() {
+    let spec = |kv_block: u32| {
+        let s = serde_json::json!({"version": 1, "base_block_size": 16, "groups": [
+            {"name": "kv", "kind": "paged", "block_size": kv_block, "entries": [
+                {"name": "l", "parts": [{"name": "k", "shape": [kv_block], "dtype": "f32"}]}]},
+            {"name": "s", "kind": "state", "checkpoint_align": 16, "entries": [
+                {"name": "l", "parts": [{"name": "s", "shape": [4], "dtype": "f32"}]}]}]});
+        CacheSpec::from_json(&s.to_string()).unwrap()
+    };
+    let every = |n| StateRestore::FromCheckpoint { every: n };
+    assert_eq!(RestoreRules::new(&spec(16), every(48)).unwrap().checkpoint_stride(), Some(48));
+    // checkpoints must also be resume points: multiples of the 32-token pages
+    assert_eq!(RestoreRules::new(&spec(32), every(48)).unwrap().checkpoint_stride(), Some(96));
+    assert_eq!(RestoreRules::new(&spec(16), every(48)).unwrap().restore(), every(48));
+}

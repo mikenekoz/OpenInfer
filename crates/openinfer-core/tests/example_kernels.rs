@@ -738,3 +738,138 @@ fn paged_kv_through_the_executor() {
     assert_eq!(seqs[0].units.len() + seqs[1].units.len(), 5);
     assert!(seqs.iter().flat_map(|s| &s.units).all(|&u| u != 0));
 }
+
+/// The engine end to end on the GPU: framework-defined inputs, cache pools, prefix cache and
+/// decode buckets. Many requests with shared prefixes, batched, must produce exactly the tokens
+/// each one produces alone with no cache and no CUDA Graphs.
+#[test]
+fn engine_batches_and_caches_like_single_requests() {
+    use openinfer_api::cache::CacheSpec;
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_api::prefix::{NamespaceKey, PrefixIndex};
+    use openinfer_core::cache::index::{HashIndex, NoneIndex};
+    use openinfer_core::cache::manager::KvManager;
+    use openinfer_core::cache::resume::StateRestore;
+    use openinfer_core::cache::CachePools;
+    use openinfer_core::engine::device::ExecutorDevice;
+    use openinfer_core::engine::sched::Limits;
+    use openinfer_core::engine::{Engine, EngineConfig, NewRequest};
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    const H: usize = 64; // hidden = vocab of the greedy pick; 2 heads of 32
+    const BS: usize = 4;
+    const M: usize = 16; // 64 tokens
+    let src = |f: &str| format!("{KERNELS}/{f}");
+    let g = serde_json::json!({
+        "version": 1,
+        "ops": [
+            {"name": "embedding", "source": src("embedding.cu"), "inputs": ["i32", "f32"], "outputs": ["f32"], "attrs": []},
+            {"name": "kv_write", "source": src("kv_write.cu"), "inputs": ["f32", "f32", "i32"], "outputs": ["f32", "f32"], "attrs": []},
+            {"name": "paged_attention", "source": src("paged_attention.cu"),
+             "inputs": ["f32", "f32", "f32", "i32", "i32", "i32"], "outputs": ["f32"], "attrs": [["scale", "f32"]]},
+            {"name": "add", "source": src("add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []},
+            {"name": "gather_rows", "source": src("gather_rows.cu"), "inputs": ["f32", "i32"], "outputs": ["f32"], "attrs": []},
+            {"name": "argmax", "source": src("argmax.cu"), "inputs": ["f32"], "outputs": ["i32"], "attrs": []},
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 1, "name": "oi.cache.kv.write_slots", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 2, "name": "oi.cache.kv.block_table", "shape": ["B", M], "dtype": "i32"},
+            {"kind": "input", "id": 3, "name": "oi.cu_seqlens_q", "shape": ["B+1"], "dtype": "i32"},
+            {"kind": "input", "id": 4, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+            {"kind": "input", "id": 5, "name": "oi.sample_indices", "shape": ["B"], "dtype": "i32"},
+            {"kind": "weight", "id": 6, "name": "embed", "shape": [H, H], "dtype": "f32"},
+            {"kind": "cache", "id": 7, "group": "kv", "entry": "l0", "part": "k", "shape": [BS, 2, 32], "dtype": "f32"},
+            {"kind": "cache", "id": 8, "group": "kv", "entry": "l0", "part": "v", "shape": [BS, 2, 32], "dtype": "f32"},
+            {"kind": "activation", "id": 9, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "view", "id": 10, "of": 9, "offset": 0, "shape": ["T", 2, 32], "strides": [H, 32, 1], "dtype": "f32"},
+            {"kind": "activation", "id": 11, "shape": ["T", 2, 32], "dtype": "f32"},
+            {"kind": "view", "id": 12, "of": 11, "offset": 0, "shape": ["T", H], "strides": [H, 1], "dtype": "f32"},
+            {"kind": "activation", "id": 13, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 14, "shape": ["B", H], "dtype": "f32"},
+            {"kind": "activation", "id": 15, "shape": ["B"], "dtype": "i32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [0, 6], "outputs": [9]},
+            {"op": 1, "inputs": [10, 10, 1], "outputs": [7, 8]},
+            {"op": 2, "inputs": [10, 7, 8, 2, 3, 4], "outputs": [11], "attrs": {"scale": 0.2}},
+            {"op": 3, "inputs": [9, 12], "outputs": [13]},
+            {"op": 4, "inputs": [13, 5], "outputs": [14]},
+            {"op": 5, "inputs": [14], "outputs": [15]},
+        ],
+        "outputs": {"oi.next_ids": 15},
+    });
+    let spec = serde_json::json!({"version": 1, "base_block_size": BS, "groups": [
+        {"name": "kv", "kind": "paged", "block_size": BS, "entries": [{"name": "l0", "parts": [
+            {"name": "k", "shape": [BS, 2, 32], "dtype": "f32"}, {"name": "v", "shape": [BS, 2, 32], "dtype": "f32"}]}]}]});
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let embed: Vec<f32> = values::<f32>(H * H, 77);
+
+    let engine = |gpu: &Gpu, cache: bool, buckets: Vec<i64>| {
+        let pools = CachePools::carve(&gpu.dev, CacheSpec::from_json(&spec.to_string()).unwrap(), &[200]).unwrap();
+        let pools = Arc::new(pools);
+        let graph_buckets = buckets.iter().map(|&n| Bindings { t: Some(n), b: Some(n), p: None }).collect();
+        let max = Bindings { t: Some(256), b: Some(8), p: None };
+        let cfg = ExecConfig { max, input_slots: 1, graph_buckets };
+        let exec =
+            Executor::with_caches(graph.clone(), ops.clone(), &gpu.dev, &gpu.host, cfg, Some(pools.clone())).unwrap();
+        let w = exec.weight("embed").unwrap();
+        unsafe { backend::memcpy(w.ptr(), embed.as_ptr() as u64, (H * H * 4) as u64).unwrap() };
+        let index: Box<dyn PrefixIndex> = if cache { Box::new(HashIndex::new()) } else { Box::new(NoneIndex) };
+        let kv = KvManager::new(&pools, StateRestore::FromCheckpoint { every: 16 }, index).unwrap();
+        let cfg = EngineConfig {
+            limits: Limits { max_tokens: 256, max_rows: 8 },
+            max_seq_len: (M * BS) as u32,
+            decode_streak: 3,
+            namespace: NamespaceKey([3; 32]),
+        };
+        Engine::new(cfg, kv, ExecutorDevice::new(exec).unwrap()).unwrap()
+    };
+    let generate = |e: &mut Engine<ExecutorDevice>, prompts: &[Vec<u32>]| -> Vec<Vec<u32>> {
+        let ids: Vec<u64> = prompts
+            .iter()
+            .map(|p| {
+                let r = NewRequest { prompt: p.clone(), max_new_tokens: 10, stop_tokens: vec![], priority: 0 };
+                e.submit(r, 0).unwrap()
+            })
+            .collect();
+        let mut out: std::collections::HashMap<u64, Vec<u32>> = Default::default();
+        for now in 1..1000 {
+            if e.pending() == 0 {
+                break;
+            }
+            for o in e.step(now).unwrap() {
+                out.entry(o.req).or_default().extend(o.token);
+            }
+        }
+        assert_eq!(e.pending(), 0);
+        ids.iter().map(|id| out.remove(id).unwrap()).collect()
+    };
+
+    let shared: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % H as u32).collect();
+    let prompts: Vec<Vec<u32>> = (0..6u32)
+        .map(|i| {
+            let tail = (0..3 + i).map(|j| (i * 13 + j * 5) % H as u32);
+            if i % 2 == 0 {
+                shared.iter().copied().chain(tail).collect()
+            } else {
+                tail.collect()
+            }
+        })
+        .collect();
+
+    let mut alone = engine(&gpu, false, vec![]);
+    let want: Vec<Vec<u32>> = prompts.iter().map(|p| generate(&mut alone, std::slice::from_ref(p)).remove(0)).collect();
+
+    let mut batched = engine(&gpu, true, vec![1, 2, 4, 8]);
+    assert_eq!(generate(&mut batched, &prompts), want);
+    // again, from the prefix cache
+    assert_eq!(generate(&mut batched, &prompts), want);
+    let stats = batched.device().executor().stats();
+    assert!(stats.graph_steps > 0, "decode steps replayed CUDA graphs: {stats:?}");
+    assert!(batched.kv().stats().cached_units > 0);
+    gpu.stream.synchronize().unwrap();
+}

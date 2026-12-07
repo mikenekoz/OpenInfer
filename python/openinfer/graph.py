@@ -14,8 +14,8 @@ import threading
 from typing import Callable
 
 from . import dim as _dim
-from .cache import CacheEntry, CachePart, CacheSpec
-from .types import Attrs, ScalarType, check_dtype
+from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
+from .types import Attrs, ScalarType, check_dtype, i32
 
 GRAPH_VERSION = 1
 
@@ -336,6 +336,7 @@ class _Builder:
         self.param_names = param_names
         self.entry_names = entry_names
         self.params: dict[int, Tensor] = {}
+        self.inputs: dict[str, Tensor] = {}
         self.caches: dict[int, Tensor] = {}
 
     def new_tensor(self, kind, shape, dtype, **extra) -> Tensor:
@@ -392,8 +393,96 @@ class _Builder:
         self.nodes.append(node)
 
 
-def trace(module: Module, inputs: dict[str, Input], base_block_size: int | None = None) -> "Graph":
+class StepInputs:
+    """The framework-defined inputs of a step (docs/design.md 7.5.4), for `oi.trace`.
+
+    `oi.trace(model, inputs=oi.StepInputs(max_blocks=64))` calls `model(step)` with a `Step`
+    whose inputs are created as the model uses them, under their framework names:
+
+    - `step.token_ids [T]`, `step.positions [T]`, `step.cu_seqlens_q [B+1]`,
+      `step.seq_lens [B]` (this step's tokens included), `step.sample_indices [B]`
+    - `step.paged(group).block_table [B, max_blocks]`, `step.paged(group).write_slots [T]`
+    - `step.state(group).in_slots [B]`, `step.state(group).out_slots [B]`
+
+    All are i32. `max_blocks` is the block table width: an int for every paged group, or a dict
+    by group name. The graph's sampled tokens are its output `oi.next_ids` `[B]`.
+    """
+
+    def __init__(self, max_blocks: int | dict[str, int]):
+        self.max_blocks = max_blocks
+
+    def width(self, group: str) -> int:
+        if isinstance(self.max_blocks, dict):
+            if group not in self.max_blocks:
+                raise KeyError(f"StepInputs: no max_blocks for cache group {group!r}")
+            return self.max_blocks[group]
+        return self.max_blocks
+
+
+class _Inputs:
+    """Inputs created on first use."""
+
+    def __init__(self, builder: "_Builder", prefix: str):
+        self._builder = builder
+        self._prefix = prefix
+
+    def _input(self, name: str, shape) -> Tensor:
+        full = self._prefix + name
+        t = self._builder.inputs.get(full)
+        if t is None:
+            t = self._builder.inputs[full] = self._builder.new_tensor("input", shape, i32, name=full)
+        return t
+
+
+class Step(_Inputs):
+    def __init__(self, builder: "_Builder", spec: StepInputs):
+        super().__init__(builder, "oi.")
+        self._spec = spec
+
+    token_ids = property(lambda self: self._input("token_ids", [_dim.T]))
+    positions = property(lambda self: self._input("positions", [_dim.T]))
+    cu_seqlens_q = property(lambda self: self._input("cu_seqlens_q", [_dim.B + 1]))
+    seq_lens = property(lambda self: self._input("seq_lens", [_dim.B]))
+    sample_indices = property(lambda self: self._input("sample_indices", [_dim.B]))
+
+    def paged(self, group) -> "PagedInputs":
+        name = _group_name(group)
+        return PagedInputs(self._builder, name, self._spec.width(name))
+
+    def state(self, group) -> "StateInputs":
+        return StateInputs(self._builder, _group_name(group))
+
+
+class PagedInputs(_Inputs):
+    def __init__(self, builder, group: str, width: int):
+        super().__init__(builder, f"oi.cache.{group}.")
+        self._width = width
+
+    block_table = property(lambda self: self._input("block_table", [_dim.B, self._width]))
+    write_slots = property(lambda self: self._input("write_slots", [_dim.T]))
+
+
+class StateInputs(_Inputs):
+    def __init__(self, builder, group: str):
+        super().__init__(builder, f"oi.cache.{group}.")
+
+    in_slots = property(lambda self: self._input("in_slots", [_dim.B]))
+    out_slots = property(lambda self: self._input("out_slots", [_dim.B]))
+
+
+def _group_name(group) -> str:
+    if isinstance(group, CacheGroup):
+        return group.name
+    if isinstance(group, str) and group:
+        return group
+    raise TypeError(f"expected a CacheGroup or its name, got {group!r}")
+
+
+def trace(module: Module, inputs: "dict[str, Input] | StepInputs", base_block_size: int | None = None) -> "Graph":
     """Run `module(**inputs)` on symbolic tensors and record the graph.
+
+    `inputs`: named graph inputs (`forward(**inputs)`), or `StepInputs` (`forward(step)` with
+    the framework-defined inputs; see `StepInputs`).
 
     `forward` returns a tensor (exported as "output") or a dict of named tensors. The cache
     entries of the module tree make up the model's cache spec (`Graph.cache`, None if there
@@ -408,12 +497,17 @@ def trace(module: Module, inputs: dict[str, Input], base_block_size: int | None 
     b = _Builder(names, {id(e): n for n, e in entries})
     _state.builder = b
     try:
-        args = {}
-        for name, spec in inputs.items():
-            if not isinstance(spec, Input):
-                raise TypeError(f"input {name!r}: expected oi.Input(shape, dtype), got {spec!r}")
-            args[name] = b.new_tensor("input", spec.shape, spec.dtype, name=name)
-        result = module(**args)
+        if isinstance(inputs, StepInputs):
+            result = module(Step(b, inputs))
+        else:
+            args = {}
+            for name, spec in inputs.items():
+                if not isinstance(spec, Input):
+                    raise TypeError(f"input {name!r}: expected oi.Input(shape, dtype), got {spec!r}")
+                if name.startswith("oi."):
+                    raise ValueError(f"input {name!r}: names starting with 'oi.' are the framework's (StepInputs)")
+                args[name] = b.new_tensor("input", spec.shape, spec.dtype, name=name)
+            result = module(**args)
     finally:
         _state.builder = None
     if isinstance(result, (Tensor, Parameter)):
