@@ -4,12 +4,16 @@
 //! sequence. Shapes are expressions over the framework's step symbols (`T`, `B`, `P`), bound
 //! to concrete values per step, for memory planning, or per CUDA Graph bucket.
 //!
-//! Tensors come in four kinds:
+//! Tensors come in five kinds:
 //! - `input`: fed by the executor every step (token ids, positions, ...)
 //! - `weight`: model parameters, filled by the weight loader by name
 //! - `activation`: written by exactly one node (SSA), memory assigned by the planner
 //! - `view`: a strided window into a non-view tensor; no kernel, no memory of its own.
 //!   Views are read-only in this version: they can be node inputs, not node outputs.
+//! - `cache`: one part of one entry of a cache group ([`crate::cache`]), kept across steps.
+//!   Its shape is one unit's; the kernel sees the whole pool, `[units, *shape]`. Any number of
+//!   nodes may read or write it, in node order: as a node input it is read-only, as a node
+//!   output it may be read and written. It is never a view's base nor a graph output.
 //!
 //! The JSON format (version 1) is produced by `openinfer.trace` and can be saved to a file
 //! to reproduce an experiment.
@@ -21,6 +25,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::cache::{CacheRef, CacheSpec};
 use crate::dtype::DType;
 use crate::ops::{AttrScalar, AttrSchema, AttrType, AttrValue, OpDecl};
 
@@ -71,6 +76,12 @@ pub enum TensorKind {
         of: TensorId,
         offset: Expr,
         strides: Vec<Expr>,
+    },
+    /// Part `part` of entry `entry` of cache group `group`, by name.
+    Cache {
+        group: String,
+        entry: String,
+        part: String,
     },
 }
 
@@ -131,6 +142,38 @@ impl Graph {
             TensorKind::Input { name } | TensorKind::Weight { name } => (name.as_str(), id),
             _ => unreachable!(),
         })
+    }
+
+    /// Cache tensors in id order.
+    pub fn caches(&self) -> impl Iterator<Item = (TensorId, &TensorInfo)> {
+        self.tensors.iter().enumerate().filter(|(_, t)| matches!(t.kind, TensorKind::Cache { .. }))
+    }
+
+    /// Resolve every cache tensor against `spec`, checking its dtype and unit shape.
+    pub fn resolve_caches(&self, spec: &CacheSpec) -> Result<Vec<(TensorId, CacheRef)>, GraphError> {
+        self.caches()
+            .map(|(id, t)| {
+                let TensorKind::Cache { group, entry, part } = &t.kind else { unreachable!() };
+                let err = |message: String| GraphError::Tensor { id, message };
+                let r = spec.find(group, entry, part).ok_or_else(|| {
+                    err(format!("cache part {group}/{entry}/{part} is not declared in the cache spec"))
+                })?;
+                let p = spec.part(r);
+                let shape: Vec<i64> = t
+                    .shape
+                    .iter()
+                    .map(|d| d.eval(&Bindings::default()))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| err(e.to_string()))?;
+                if t.dtype != p.dtype || shape != p.shape {
+                    return Err(err(format!(
+                        "cache part {group}/{entry}/{part} is {} {:?} in the graph but {} {:?} in the cache spec",
+                        t.dtype, shape, p.dtype, p.shape
+                    )));
+                }
+                Ok((id, r))
+            })
+            .collect()
     }
 
     /// The tensor whose memory `id` uses: itself, or the tensor a view looks into.
@@ -276,6 +319,7 @@ enum RawTensor {
     Weight { id: TensorId, name: String, shape: Vec<RawDim>, dtype: String },
     Activation { id: TensorId, shape: Vec<RawDim>, dtype: String },
     View { id: TensorId, of: TensorId, offset: RawDim, shape: Vec<RawDim>, strides: Vec<RawDim>, dtype: String },
+    Cache { id: TensorId, group: String, entry: String, part: String, shape: Vec<RawDim>, dtype: String },
 }
 
 /// `2560` or `"T*2"`
@@ -378,6 +422,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
     const UNPRODUCED: usize = usize::MAX;
     let mut tensors = Vec::with_capacity(raw.tensors.len());
     let mut names = HashSet::new();
+    let mut caches = HashSet::new();
     for (index, t) in raw.tensors.into_iter().enumerate() {
         let (id, kind, shape, dtype) = match t {
             RawTensor::Input { id, name, shape, dtype } => (id, Ok(TensorKind::Input { name }), shape, dtype),
@@ -392,6 +437,9 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
                     Ok::<_, ExprError>(TensorKind::View { of, offset, strides })
                 })();
                 (id, kind, shape, dtype)
+            }
+            RawTensor::Cache { id, group, entry, part, shape, dtype } => {
+                (id, Ok(TensorKind::Cache { group, entry, part }), shape, dtype)
             }
         };
         let err = |message: String| GraphError::Tensor { id, message };
@@ -416,11 +464,22 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
                 if matches!(base.kind, TensorKind::View { .. }) {
                     return Err(err(format!("view of view {of}; views must point at the underlying tensor")));
                 }
+                if matches!(base.kind, TensorKind::Cache { .. }) {
+                    return Err(err(format!("view of cache tensor {of}; pass the cache tensor itself")));
+                }
                 if base.dtype != dtype {
                     return Err(err(format!("view has dtype {dtype} but tensor {of} is {}", base.dtype)));
                 }
                 if strides.len() != shape.len() {
                     return Err(err(format!("{} strides for {} dimensions", strides.len(), shape.len())));
+                }
+            }
+            TensorKind::Cache { group, entry, part } => {
+                if !caches.insert((group.clone(), entry.clone(), part.clone())) {
+                    return Err(err(format!("cache part {group}/{entry}/{part} has two tensors")));
+                }
+                if shape.iter().any(|d| !d.symbols().is_empty()) {
+                    return Err(err("a cache tensor's shape is one unit's and cannot use step symbols".into()));
                 }
             }
             TensorKind::Activation { .. } => {}
@@ -462,13 +521,23 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
                 return Err(err(format!("input tensor {id} is used before any node writes it")));
             }
         }
-        for &id in &n.outputs {
+        for (i, &id) in n.outputs.iter().enumerate() {
+            if n.outputs[..i].contains(&id) {
+                return Err(err(format!("output tensor {id} is passed twice")));
+            }
             match &mut tensors[id].kind {
                 TensorKind::Activation { producer } if *producer == UNPRODUCED => *producer = index,
                 TensorKind::Activation { producer } => {
                     return Err(err(format!("output tensor {id} is already written by node {producer}")));
                 }
-                _ => return Err(err(format!("output tensor {id} is not an activation"))),
+                TensorKind::Cache { .. } => {
+                    if n.inputs.contains(&id) {
+                        return Err(err(format!(
+                            "cache tensor {id} is both an input and an output; as an output it may also be read"
+                        )));
+                    }
+                }
+                _ => return Err(err(format!("output tensor {id} is not an activation or a cache tensor"))),
             }
         }
         let attrs: Vec<(String, AttrValue)> = n
@@ -492,6 +561,9 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
     for (name, &id) in &raw.outputs {
         if id >= tensors.len() {
             return Err(GraphError::Output { name: name.clone(), message: format!("tensor {id} does not exist") });
+        }
+        if matches!(tensors[id].kind, TensorKind::Cache { .. }) {
+            return Err(GraphError::Output { name: name.clone(), message: format!("tensor {id} is a cache tensor") });
         }
     }
 

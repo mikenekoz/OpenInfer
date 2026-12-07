@@ -146,3 +146,105 @@ fn views_cannot_be_written() {
     v["outputs"] = json!({"y": 5});
     assert!(err_of(&v).contains("not an activation"));
 }
+
+/// x -> kv_write(x) into a KV cache part -> attend(x, cache) -> y. Tensor 3 is the cache.
+fn with_cache() -> Value {
+    json!({
+        "version": 1,
+        "ops": [
+            {"name": "kv_write", "source": "/k/w.cu", "inputs": ["bf16"], "outputs": ["bf16"], "attrs": []},
+            {"name": "attend", "source": "/k/a.cu", "inputs": ["bf16", "bf16"], "outputs": ["bf16"], "attrs": []}
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T", 8], "dtype": "bf16"},
+            {"kind": "activation", "id": 1, "shape": ["T", 8], "dtype": "bf16"},
+            {"kind": "activation", "id": 2, "shape": ["T", 8], "dtype": "bf16"},
+            {"kind": "cache", "id": 3, "group": "kv", "entry": "layers.0", "part": "k", "shape": [16, 8], "dtype": "bf16"}
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [0], "outputs": [3]},
+            {"op": 1, "inputs": [0, 3], "outputs": [1]},
+            {"op": 0, "inputs": [1], "outputs": [3]},
+            {"op": 1, "inputs": [1, 3], "outputs": [2]}
+        ],
+        "outputs": {"y": 2}
+    })
+}
+
+fn kv_spec(shape: Value, dtype: &str) -> crate::cache::CacheSpec {
+    let s = json!({"version": 1, "base_block_size": 16, "groups": [
+        {"name": "kv", "kind": "paged", "block_size": 16, "entries": [
+            {"name": "layers.0", "parts": [{"name": "v", "shape": [16, 8], "dtype": "bf16"},
+                                           {"name": "k", "shape": shape, "dtype": dtype}]}]}]});
+    crate::cache::CacheSpec::from_json(&s.to_string()).unwrap()
+}
+
+#[test]
+fn cache_tensors_are_read_and_written_by_many_nodes() {
+    let g = parse(&with_cache()).unwrap();
+    assert_eq!(
+        g.tensors()[3].kind,
+        TensorKind::Cache { group: "kv".into(), entry: "layers.0".into(), part: "k".into() }
+    );
+    assert_eq!(g.caches().map(|(id, _)| id).collect::<Vec<_>>(), vec![3]);
+    assert_eq!(g.root(3), 3);
+    assert_eq!(g.shapes(&Bindings { t: Some(2), ..Default::default() }).unwrap()[3], vec![16, 8]);
+
+    let refs = g.resolve_caches(&kv_spec(json!([16, 8]), "bf16")).unwrap();
+    assert_eq!(refs, vec![(3, crate::cache::CacheRef { group: 0, entry: 0, part: 1 })]);
+}
+
+#[test]
+fn cache_tensors_must_match_the_spec() {
+    let g = parse(&with_cache()).unwrap();
+    let e = g.resolve_caches(&kv_spec(json!([16, 4]), "bf16")).unwrap_err().to_string();
+    assert!(e.contains("bf16 [16, 8] in the graph but bf16 [16, 4] in the cache spec"), "{e}");
+    let e = g.resolve_caches(&kv_spec(json!([16, 8]), "f16")).unwrap_err().to_string();
+    assert!(e.contains("but f16"), "{e}");
+
+    let mut v = with_cache();
+    v["tensors"][3]["part"] = json!("q");
+    let e = parse(&v).unwrap().resolve_caches(&kv_spec(json!([16, 8]), "bf16")).unwrap_err().to_string();
+    assert!(e.contains("kv/layers.0/q is not declared"), "{e}");
+}
+
+#[test]
+fn cache_structural_errors() {
+    let cases: Vec<(Mutation, &str)> = vec![
+        (Box::new(|v| v["tensors"][3]["shape"] = json!(["T", 8])), "cannot use step symbols"),
+        (Box::new(|v| v["outputs"]["c"] = json!(3)), "is a cache tensor"),
+        (Box::new(|v| v["nodes"][2]["inputs"] = json!([3])), "both an input and an output"),
+        (
+            Box::new(|v| {
+                v["tensors"].as_array_mut().unwrap().push(json!(
+                    {"kind": "cache", "id": 4, "group": "kv", "entry": "layers.0", "part": "k", "shape": [16, 8], "dtype": "bf16"}
+                ));
+            }),
+            "has two tensors",
+        ),
+        (
+            Box::new(|v| {
+                v["tensors"].as_array_mut().unwrap().push(json!(
+                    {"kind": "view", "id": 4, "of": 3, "offset": 0, "shape": [8], "strides": [1], "dtype": "bf16"}
+                ));
+            }),
+            "view of cache tensor 3",
+        ),
+        (
+            Box::new(|v| {
+                v["ops"][0]["outputs"] = json!(["bf16", "bf16"]);
+                for n in [0, 2] {
+                    v["nodes"][n]["outputs"] = json!([3, 3]);
+                }
+            }),
+            "passed twice",
+        ),
+        (Box::new(|v| v["tensors"][3]["layer"] = json!(0)), "invalid graph JSON"),
+    ];
+    for (mutate, want) in cases {
+        let mut v = with_cache();
+        mutate(&mut v);
+        let e = err_of(&v);
+        assert!(e.contains(want), "expected {want:?} in: {e}");
+    }
+}

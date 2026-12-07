@@ -247,7 +247,7 @@ add = oi.register_op("add_bf16", source="kernel/add.cu",
 | 槽位 | 回答的问题 | 内置实现（计划） |
 |---|---|---|
 | `Scheduler` | 每一步调度哪些请求、各多少 token | 分开发射（M0）/ 合并式 chunked prefill（M1） |
-| `KvLayout` | KV 在显存里怎么放 | paged(block_size) |
+| `KvLayout` | KV 在显存里怎么放 | 由模型的缓存声明给出（`CacheSpec`，见 7.4.1）；池的排布 LayerPartMajor / UnitMajor |
 | `PrefixIndex` | 哪些块存的是哪段前缀 | none / radix（/ hash） |
 | `StorageTier` | KV 存在哪几级 | HBM（/ 主机内存 / NIXL 存储） |
 | `TierPolicy` | 级间何时写下、何时预取 | （M3：write-through 等） |
@@ -302,7 +302,7 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 ```
 
 - **形状符号由框架定义**：`T`（本步 token 数）、`B`（本步序列数）、`P`（本步视觉 patch 数），执行器每步绑定。模型不声明自己的符号；其余维度都是常数。维度表达式支持 `+ - * //` 和括号。
-- **图的内容**：算子声明表（来自 `register_op`）、张量表（输入 / 权重 / 激活 / 视图）、节点表、具名输出。一个模型可以导出多张图（文本步、视觉编码器）。
+- **图的内容**：算子声明表（来自 `register_op`）、张量表（输入 / 权重 / 激活 / 视图 / 缓存，缓存见 7.4.4）、节点表、具名输出。一个模型可以导出多张图（文本步、视觉编码器）。
 - **激活是 SSA**：每个激活张量只被一个节点写一次；只有用到的权重进入图。
 - **视图**：`view`（只用于连续张量）和 `slice` 由框架处理，不需要算子；视图总是指向根张量（偏移 + 步长），目前只读，不能作为算子输出。越界在绑定形状时检查。
 - **两层校验**：Python 侧在调用时就检查输入个数、dtype、attrs；Rust 侧解析 JSON 时再完整校验一遍（id 顺序、名字唯一、先写后读、dtype 与声明一致、attrs 能打包等），所以手写或改过的 JSON 也安全。
@@ -336,10 +336,125 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 | 元数据 | 原语 | 序列 → 逻辑块 → (层级, 物理块号)；引用计数；租约（搬运中的块被钉住） |
 | 策略 | `PrefixIndex` / `TierPolicy` / `Scheduler` | 分配、驱逐、前缀匹配、交接目标、预取 |
 
-- 块存储预留一个永不分配的**空块**，供 CUDA Graph 补齐时的假请求使用。
+- 块存储预留一个永不分配的**空块**，供 CUDA Graph 补齐时的假请求使用（只用于按 token 分页的组，见 7.4.4）。
 - 块存储为推测解码预留**回滚若干 token** 的能力。
 - 多 rank 下一个逻辑块 = 各 rank 上的分片；块元数据记录产生时的并行配置（TP 大小、head 范围）。
 - 跨实例共享需要块的全局名字（「建议」内容寻址：hash(模型 + 前缀 token)）。
+
+#### 7.4.1 缓存声明：`CacheSpec`
+
+模型前向中所有跨步保留的数据，由模型作者在 abc.py 里用**一份缓存声明**（`CacheSpec`）完整描述，随图一起以 JSON 交给 Rust。块存储、前缀索引、调度器、传输与分层、执行器都以它为唯一依据。这个抽象面向所有模型，不针对某一种：框架只认两种**粒度**和一种**派生关系**，不认识层的种类，也不解读字节。
+
+| 抽象 | 含义 | 覆盖的例子 |
+|---|---|---|
+| **Paged 组**（按 token 分页） | 每个 token 一份，按块分配 | MHA / GQA 的 KV；MLA 的 latent；量化 KV + scales；滑窗、attention sink；跨层共享 KV（一个 entry 对应多层）；MTP / 草稿模型的 KV；循环层的 replay 向量 |
+| **State 组**（按序列） | 每条序列一份，大小与 token 数无关 | Mamba / Mamba2（SSM + conv）、RWKV、DeltaNet、RetNet、xLSTM 等循环状态 |
+| **派生关系**（State 组可选） | 这个 state 能由某个 Paged 组 + 一张 replay 图重新算出 | 任何循环层，只要作者提供 replay 图 |
+
+纯 Transformer 只有 Paged 组；纯 SSM 只有 State 组；混合模型（如 Qwen3.5、Jamba、Nemotron-H）两种都有。
+
+结构是 **组（Group）→ 条目（Entry，通常一层一个）→ 部分（Part，一块不透明的定型缓冲）**。组是分配、槽位表、生命周期、分层和驱逐的单位：组内所有条目共用一张块表，分配一个单元就同时为组内每一层分配了空间。k / v / scales / latent / S / conv 都只是作者给 part 起的名字。
+
+```rust
+struct CacheSpec { version: u32, base_block_size: NonZeroU32, groups: Vec<Group> }
+
+struct Group { id: GroupId, name: String, kind: Kind, layout: PoolLayout, entries: Vec<Entry> }
+
+enum Kind {
+    /// One unit = `block_size` consecutive tokens.
+    Paged { block_size: NonZeroU32, coverage: Coverage },
+    /// One unit = the whole state of one sequence at one token position.
+    State { checkpoint_align: NonZeroU32, initial: InitSpec, replay: Option<Derivation> },
+}
+
+/// Which past tokens must stay present to continue after position p.
+enum Coverage { AllPast, Window { past: u32 }, SinkAndWindow { sink: u32, past: u32 } }
+
+/// state(p) = graph(state(base), units of `from` covering [base, p)).
+struct Derivation { from: GroupId, graph: String }
+
+struct Entry { id: EntryId, layers: Vec<u32>, parts: Vec<Part> }
+struct Part { name: String, unit_shape: Vec<i64>, dtype: DType, align: u32 }
+
+enum PoolLayout { LayerPartMajor, UnitMajor }
+```
+
+- **分组由作者显式命名**，不由 Rust 按形状自动归组：形状相同的组（如 MTP 的 KV 和主模型的 KV）生命周期可能不同；形状不同的层也可能需要共用一张表。abc.py 里先声明组，各层在自己的 `__init__` 里登记 part，写法与 `oi.Parameter` 相同。
+- **池的排布**按组选择：LayerPartMajor 让每个 (条目, part) 成为一块连续的 `[单元数, ...]`，kernel 最简单，Paged 组默认用它；UnitMajor 让一个单元的全部字节连续，搬运一次 DMA，State 组默认用它（一个单元可能有几十 MB）。字节偏移和步长由 Rust 从声明推出，不写进 JSON。
+- 枚举都是 `#[non_exhaustive]`，新的覆盖规则（如稀疏 / 选择性 KV）需要时再加。
+- `checkpoint_align` 是 `base_block_size` 的整数倍，保证 checkpoint 总落在块边界上。
+- Rust 启动时校验：part 的形状与 dtype、`Derivation` 指向的是 Paged 组、图中每个缓存张量都能对上声明。
+
+#### 7.4.2 State 的恢复方式：启动时选定
+
+一条序列要从前缀位置 p 继续，Paged 组只要有覆盖范围内的块即可；State 组则要拿到 p 处的状态。拿法是 abc.py 里选的**一个启动参数**，运行期间不变：
+
+```python
+oi.CacheManager(state_restore=oi.FromCheckpoint(every=1024))   # resume from state checkpoints
+oi.CacheManager(state_restore=oi.Replay())                     # recompute state from cached vectors
+```
+
+| 模式 | 存什么 | 可用前缀长度 |
+|---|---|---|
+| `FromCheckpoint` | 每隔若干 token（对齐到 `checkpoint_align`）存一份 state 快照 | Paged 组覆盖到、且正好有 checkpoint 的最大边界 |
+| `Replay` | 按 token 存计算 state 的向量（`Derivation.from` 那个 Paged 组），与 KV 同等地位 | Paged 组（含 replay 向量）都覆盖到的最大块边界；从初始状态或本序列的 live state 用 replay 图重算 |
+
+- 模式在启动时确定，所以运行时的恢复规则是确定的；只分配所选模式需要的池（Replay 模式才有 replay 向量组），显存预算一开始就能算清。
+- 选 `Replay` 而模型没有声明 `Derivation`，启动时报错。replay 向量里放什么由作者决定，只需满足 `Derivation` 的契约。例如 DeltaNet 若只存 conv 之后的 k / v / β / g，就还原不出 conv state，应存 conv 之前的输入。
+- 建图时模式已知，前向图是否写 replay 向量由模型代码按模式决定，图仍然是静态的。
+- replay 是一张单独的图，只包含各循环层的 scan，在主图之前、同一条 stream 上发射；不用时零开销。
+- 模式枚举 `#[non_exhaustive]`，以后可以加「稀疏 checkpoint + 中间段 replay」这样的组合。
+
+参考数字（Qwen3.5-4B）：KV 32 KiB / token；24 层 DeltaNet 的 state 49.125 MiB / 序列（相当于 1572 个 token 的 KV）；conv 之前的 replay 向量 387 KiB / token，约 130 个 token 就与一份 checkpoint 一样大（这个比例约为 4/3 × head_dim，与层数、头数无关）。所以 Replay 模式用显存换前缀命中粒度（按块，而不是按 checkpoint 间隔），对短距离回滚（推测解码）尤其划算。
+
+#### 7.4.3 池、单元与前缀索引
+
+- **每个 (组, 存储层级) 一个块存储**，单元等大，没有池内碎片。单元状态：Free → Mutable（独占、可写）→ Sealed（不可变，可被多个序列共享、可进前缀索引）；另有 Null。
+- **live state 与 checkpoint 在同一个 State 池里**。kernel 每行收 `in_slot` 和 `out_slot`：decode 时 `in == out` 原地更新；从 checkpoint 分叉时 `in != out`，不需要先拷贝。同一个 CUDA Graph 两种情况都能跑。显存在「并发序列」和「缓存的 checkpoint」之间自然流动；准入时保留 live 槽位的余量，可选的 checkpoint 永远不挤占已接纳的序列。
+- **只有一个前缀索引**：按 `base_block_size` 做链式 hash（前缀 key 带上模型、权重、缓存声明版本等命名空间），每个节点挂着各组在这个边界上的单元。驱逐时考虑组间耦合：不留下前缀 KV 已被驱逐的孤儿 checkpoint。
+- **查询即租用**：`match_prefix(namespace, tokens, max_usable_len)` 返回带租约的 `ResumePlan`，避免查到之后被驱逐。`max_usable_len` 是参数（正常生成时为 prompt 长度 − 1，留一个 token 出 logits），不写死在索引里。
+- **完成后才发布**：新写的块和 checkpoint 在本步 GPU 完成（多 rank 时所有 rank 完成）之前保持 Mutable，完成后才 Sealed 并进入索引。
+
+#### 7.4.4 图与执行
+
+- 图的张量新增一类 `Cache { group, entry, part }`：池在捕获 CUDA Graph 之前切好，地址固定。只读时放在节点的 inputs，被写时放在 outputs；不受 SSA 单写者约束，激活规划器忽略它。算子 ABI 不变。
+- 每步的元数据作为框架定义的输入：`positions`、`cu_seqlens_q`、`cached_lens`；每个 Paged 组的 `block_table`、`write_slots`；每个 State 组的 `in_slots`、`out_slots`，以及块内 checkpoint 的位置与目标槽位。kernel 专用的格式由图里的算子从这些输入推导。
+- **补齐行没有缓存副作用**：所有写用 -1 屏蔽。Paged 组保留 0 号空块供读（每块很小）；State 组不保留空单元（太大），用 `in_slot = -1` 表示零初始状态或空行。
+- chunked prefill 跨过 checkpoint 位置时，调度器在发射前预留目标单元；kernel 支持块内输出（`mid_chunk` 能力）就直接写出，否则在该位置切分 chunk。
+- 推测解码：验证期间不改原来的 state，新状态写到另一个单元；部分接受时从原 state 前进到实际提交的位置（Replay 模式用 replay 图，否则重新前向），并截断 Paged 组的暂存长度。
+- 多 rank：各 rank 先算出各组可行的单元数，取最小值后再切池、捕获图；记录哪些组在 rank 之间是复制的（如 TP 大于 KV head 数），搬运时去重。
+
+#### 7.4.5 已实现的部分（M0）
+
+**Python 声明**（`openinfer.cache`）：
+
+```python
+kv = oi.CacheGroup.paged("full_kv", block_size=16)                 # window= / sink= / layout=
+state = oi.CacheGroup.state("delta_state", checkpoint_align=64)    # replay=(paged_group, "graph")
+
+class Attention(oi.Module):
+    def __init__(self, kv):
+        self.cache = kv.entry(k=oi.CachePart([16, 4, 256], oi.bf16), v=oi.CachePart([16, 4, 256], oi.bf16))
+    def forward(self, x, ...):
+        kv_write(k, v, slots, out=[self.cache.k, self.cache.v])          # register_op(..., writes=[0, 1])
+        return paged_attention(q, self.cache.k, self.cache.v, ...)       # read-only: an ordinary input
+```
+
+- 条目名默认取它在被 trace 的模块树里的属性路径（如 `layers.3.cache`），与 `Parameter` 相同；每次 trace 时重新计算、不写回条目，所以同一层单独 trace 和放进模型里 trace 都能得到正确的名字。part 最多 7 维（kernel 看到的张量前面还有一维单元数，总共不超过 8 维）。`oi.trace` 收集模块树里的全部条目，生成缓存声明 `Graph.cache`；`base_block_size` 默认取所有 `block_size` 与 `checkpoint_align` 的最大公约数。
+- `register_op(writes=[...])` 声明哪些输出是被写的缓存 part：调用时用 `out=[...]` 传入，不返回；`shape=` 只给其余输出。同一个 part 不能既是输入又在 `out` 里（在 `out` 里时本来就可以读）。
+- `Graph.validate()` 在 Rust 侧同时校验图、缓存声明，以及每个缓存张量与声明的 dtype、单元形状是否一致。
+
+**Rust**：
+- `openinfer_api::cache`：`CacheSpec`（JSON v1、校验）、`Group::place(units)` 给出每个 (条目, part) 的偏移与单元步长，`units_fitting(bytes)` 给出一段显存能放的单元数。
+- `openinfer_core::cache::CachePools::carve(arena, spec, units)`：每组切一块区域（Paged 组记为 `MemTag::Kv`，State 组记为 `MemTag::LinearState`），Paged 组的 0 号单元清零作为空块。单元数目前由调用方给出；按剩余显存分配留给 KV 管理器。
+- `BlockStore`：单元的 Free / Mutable / Sealed / Null 状态、持有数、租约。写租约只能加在 Mutable 单元上且独占；有租约的单元在最后一个持有者释放后也不回收，等租约结束。
+- `Executor::with_caches(..., Some(pools))`：把图里的缓存张量绑定到池。多张图（文本步、replay 图）可以共用同一份池。
+
+**kernel 看到的缓存张量**：一个 part 是 `[单元数, *单元形状]`，`stride[0]` 是单元步长（可能大于单元大小，因为单元按对齐补齐），其余维度连续。kernel 必须按 `stride[0]` 寻址。示例算子：
+- `kv_write`：把本步的 K / V 写进 `slot = unit * block_size + offset`，slot 为 -1 的是补齐行。
+- `paged_attention`：GQA 因果注意力；`kv_lens` 包含本步写入的 token。
+
+每步元数据目前就是普通的图输入，名字由模型自己定（示例用 `slots`、`block_table`、`cu_seqlens`、`kv_lens`、`in_slots`、`out_slots`）。调度器接入时再固定为框架定义的输入。
 
 ### 7.5 调度与控制约定
 - 第一版只实现**中心控制器**。
@@ -508,6 +623,10 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 图以 JSON 跨过 Python / Rust 边界；形状符号 T/B/P 由框架定义 | 格式可存档、可手查；Rust 侧完整校验不依赖 Python；符号由执行器绑定，模型无需声明 |
 | 一个 rank 一个进程、一张卡；进程内只有设备线程调用 CUDA | rank 进程之间互不影响，rank 故障时整个实例退出；CUDA 当前设备不用来回切换 |
 | `KvLayout` 与 `PrefixIndex` 分开 | 分页和 radix tree 回答的是不同问题，可以组合 |
+| 模型的全部缓存用一份 `CacheSpec` 声明：Paged 组 / State 组 + 可选的派生关系，组 → 条目 → part | 面向所有模型（Transformer、MLA、滑窗、SSM、混合）；框架不解读字节，量化、latent、稀疏摘要等研究只改 part |
+| State 的恢复方式（checkpoint / replay）是启动参数 | 运行时规则确定，只分配所需的池；replay 让混合模型的前缀命中粒度回到按块 |
+| live state 与 checkpoint 共用一个池，kernel 收 `in_slot` / `out_slot` | 分叉和封存不拷贝几十 MB；显存在并发与缓存之间流动；同一个 CUDA Graph 通用 |
+| 分组由作者显式命名，不按形状自动归组 | 形状相同的组生命周期可能不同，形状不同的层也可能需要共用一张表 |
 | 采样是组件，结构化输出是 logits 处理器链 | 每个请求参数不同、语法掩码每步变化，不适合固化在模型图或内核中 |
 | M0 分开发射 P/D，M1 加合并式调度器 | M0 便于与原型对照；合并式作为第二种实现，触发 trait 提取 |
 | decode 按桶预录制 CUDA Graph，prefill 不用 graph | 避免线上录制造成延迟尖峰；prefill 计算密集，发射开销可忽略 |

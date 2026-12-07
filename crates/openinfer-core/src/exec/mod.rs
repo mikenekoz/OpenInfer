@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! new        instantiate every node's op, ask each for its workspace, plan the activations,
-//!            carve weights, K input slots and the activation region from the arena; every
-//!            tensor's address is fixed from here on
+//!            carve weights, K input slots and the activation region from the arena, bind
+//!            cache tensors to their pools; every tensor's address is fixed from here on
 //! begin      take the next input slot, bind this step's T / B / P, fill the inputs
 //! submit     copy inputs to the device, launch every node in order, copy the graph outputs
 //!            back, record the slot's event; returns without waiting
@@ -26,10 +26,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use openinfer_api::cache::CacheRef;
 use openinfer_api::graph::{Bindings, Graph, GraphError, Sym, TensorId, TensorKind};
 use openinfer_api::memory::{DeviceRegion, HostRegion, MemTag, DEFAULT_ALIGN};
 use openinfer_api::ops::{TensorDesc, TensorError};
 
+use crate::cache::CachePools;
 use crate::device::{
     ArenaError, BackendError, CaptureStatus, CudaGraph, DeviceArena, Event, HostArena, Stream, GRAPHS_RECORD_WORK,
 };
@@ -111,6 +113,8 @@ enum Loc {
     Input(u64),
     /// A window into another tensor.
     View(TensorId),
+    /// A part of a cache pool: `[units, *shape]` at a fixed address.
+    Cache(CacheRef),
 }
 
 /// One named per-step buffer inside a slot (inputs on device and host, outputs on host).
@@ -144,6 +148,7 @@ pub struct Executor {
     loc: Vec<Loc>,
     weights: HashMap<String, DeviceRegion>,
     _activations: Option<DeviceRegion>,
+    caches: Option<Arc<CachePools>>,
     // per-slot buffers: device inputs, host inputs, host outputs
     dev_inputs: Option<DeviceRegion>,
     host_inputs: Option<HostRegion>,
@@ -173,11 +178,36 @@ impl Executor {
         host: &Arc<HostArena>,
         cfg: ExecConfig,
     ) -> Result<Self, ExecError> {
+        Self::with_caches(graph, ops, arena, host, cfg, None)
+    }
+
+    /// Like [`Executor::new`], for a graph with cache tensors: each is bound to its part of
+    /// `caches`, whose spec must declare it with the same dtype and unit shape. The pools
+    /// are shared, so several graphs (a text step, a replay graph) can use the same caches.
+    pub fn with_caches(
+        graph: Graph,
+        ops: Vec<Arc<OpDef>>,
+        arena: &Arc<DeviceArena>,
+        host: &Arc<HostArena>,
+        cfg: ExecConfig,
+        caches: Option<Arc<CachePools>>,
+    ) -> Result<Self, ExecError> {
         if cfg.input_slots == 0 {
             return Err(ExecError::Config("input_slots must be at least 1".into()));
         }
         if ops.len() != graph.ops().len() || ops.iter().zip(graph.ops()).any(|(d, decl)| d.decl() != decl) {
             return Err(ExecError::Config("ops do not match the graph's op declarations".into()));
+        }
+        let mut cache_of = HashMap::new();
+        match &caches {
+            Some(pools) => cache_of.extend(graph.resolve_caches(pools.spec())?),
+            None => {
+                if let Some((id, _)) = graph.caches().next() {
+                    return Err(ExecError::Config(format!(
+                        "tensor {id} is a cache tensor; create the executor with_caches"
+                    )));
+                }
+            }
         }
         let device = arena.device();
         let tensors = graph.tensors();
@@ -199,7 +229,10 @@ impl Executor {
             let max_inputs: Vec<TensorDesc> = node
                 .inputs
                 .iter()
-                .map(|&id| unsafe { TensorDesc::from_raw(0, &max_shapes[id], tensors[id].dtype) })
+                .map(|&id| match (cache_of.get(&id), &caches) {
+                    (Some(&r), Some(pools)) => cache_desc(pools, r, tensors[id].dtype),
+                    _ => unsafe { TensorDesc::from_raw(0, &max_shapes[id], tensors[id].dtype) },
+                })
                 .collect::<Result<_, _>>()?;
             ws_bytes.push(inst.workspace_bytes(&max_inputs));
             instances.push(inst);
@@ -234,6 +267,7 @@ impl Executor {
                 }
                 TensorKind::Activation { .. } => Loc::Fixed(act_base + plan.tensors[id].expect("planned").offset),
                 TensorKind::View { of, .. } => Loc::View(*of),
+                TensorKind::Cache { .. } => Loc::Cache(cache_of[&id]),
             });
         }
         let input_slot_bytes = align_up(input_slot_bytes);
@@ -261,6 +295,7 @@ impl Executor {
             loc,
             weights,
             _activations: activations,
+            caches,
             dev_inputs,
             host_inputs,
             host_outputs,
@@ -377,6 +412,11 @@ impl Executor {
         &self.plan
     }
 
+    /// The cache pools the graph's cache tensors are bound to.
+    pub fn caches(&self) -> Option<&Arc<CachePools>> {
+        self.caches.as_ref()
+    }
+
     /// A weight's device memory, by name, to upload its data into.
     pub fn weight(&self, name: &str) -> Option<&DeviceRegion> {
         self.weights.get(name)
@@ -436,6 +476,7 @@ impl Executor {
                 // Graph::shapes checked the view stays inside its root tensor
                 unsafe { TensorDesc::from_raw_strided(base + bits / 8, shape, &strides, t.dtype)? }
             }
+            Loc::Cache(r) => cache_desc(self.caches.as_ref().expect("bound at new"), r, t.dtype)?,
         })
     }
 
@@ -650,6 +691,13 @@ impl std::fmt::Debug for StepOutputs<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StepOutputs").field("slot", &self.slot).finish()
     }
+}
+
+/// The whole pool of one cache part: `[units, *unit shape]`, units `unit_stride` apart.
+fn cache_desc(pools: &CachePools, r: CacheRef, dtype: openinfer_api::dtype::DType) -> Result<TensorDesc, TensorError> {
+    let (addr, shape, strides) = pools.part_tensor(r);
+    // SAFETY: the pool region holds every unit of the part at these strides
+    unsafe { TensorDesc::from_raw_strided(addr, &shape, &strides, dtype) }
 }
 
 /// Every symbol `max` bounds must be in `1..=max`.

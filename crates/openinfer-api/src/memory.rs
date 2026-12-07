@@ -28,9 +28,9 @@ pub enum MemTag {
     Activations,
     /// Kernel workspace
     Workspace,
-    /// Paged KV of full-attention layers
+    /// Paged cache groups: attention KV, replay vectors, ...
     Kv,
-    /// Recurrent and conv state of linear-attention layers
+    /// State cache groups: recurrent and conv state of linear-attention layers, ...
     LinearState,
     /// Vision encoder activations and outputs
     Encoder,

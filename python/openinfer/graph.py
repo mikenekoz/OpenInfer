@@ -14,6 +14,7 @@ import threading
 from typing import Callable
 
 from . import dim as _dim
+from .cache import CacheEntry, CachePart, CacheSpec
 from .types import Attrs, ScalarType, check_dtype
 
 GRAPH_VERSION = 1
@@ -32,9 +33,10 @@ def _current() -> "_Builder | None":
 class Op:
     """A kernel op declared by the model author. Call it on tensors inside `trace`."""
 
-    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace):
+    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace, writes=()):
         self.name = name
         self.inplace = inplace
+        self.writes = list(writes)
         self.source = source
         self.inputs = inputs
         self.outputs = outputs
@@ -51,7 +53,7 @@ class Op:
             "inplace": [[o, i] for o, i in sorted(self.inplace.items())],
         }
 
-    def __call__(self, *inputs, **attrs):
+    def __call__(self, *inputs, out=None, **attrs):
         b = _current()
         if b is None:
             raise RuntimeError(f"op {self.name!r} called outside oi.trace")
@@ -65,22 +67,45 @@ class Op:
             tensors.append(t)
         values = self.attrs.check(self.name, attrs)
 
-        if self.shape is None:
-            shapes = [tensors[0].shape] * len(self.outputs) if tensors else None
-            if shapes is None:
+        # outputs written into cache parts, passed as out=[...]
+        written = list(out) if isinstance(out, (list, tuple)) else ([] if out is None else [out])
+        if len(written) != len(self.writes):
+            raise TypeError(f"op {self.name!r} writes {len(self.writes)} cache parts (out=[...]), got {len(written)}")
+        cache_outs = {}
+        for o, part in zip(self.writes, written):
+            if not isinstance(part, CachePart):
+                raise TypeError(f"op {self.name!r} out: expected cache parts, got {part!r}")
+            t = b.tensor_of(part, f"op {self.name!r} out")
+            if t.dtype is not self.outputs[o]:
+                raise TypeError(f"op {self.name!r} output {o} is declared {self.outputs[o].name}, got {t.dtype.name}")
+            if t in tensors:
+                raise ValueError(f"op {self.name!r}: {part!r} is both an input and out; out may also be read")
+            cache_outs[o] = t
+
+        new = [i for i in range(len(self.outputs)) if i not in cache_outs]
+        if not new:
+            shapes = []
+        elif self.shape is None:
+            if not tensors:
                 raise TypeError(f"op {self.name!r} has no inputs, so register_op needs shape=")
+            shapes = [tensors[0].shape] * len(new)
         else:
             shapes = self.shape(*(t.shape for t in tensors), **values)
-            if not isinstance(shapes, (list, tuple)) or len(shapes) != len(self.outputs):
+            if not isinstance(shapes, (list, tuple)) or len(shapes) != len(new):
                 raise TypeError(
-                    f"op {self.name!r}: shape function must return a list of {len(self.outputs)} shapes, got {shapes!r}"
+                    f"op {self.name!r}: shape function must return a list of {len(new)} shapes "
+                    f"(the outputs that are not cache writes), got {shapes!r}"
                 )
-        outs = [
-            b.new_tensor("activation", _dim.check_shape(s, f"op {self.name!r} output {i}"), dt)
-            for i, (s, dt) in enumerate(zip(shapes, self.outputs))
+        fresh = [
+            b.new_tensor("activation", _dim.check_shape(s, f"op {self.name!r} output {i}"), self.outputs[i])
+            for i, s in zip(new, shapes)
         ]
-        b.add_node(self, tensors, outs, values)
-        return outs[0] if len(outs) == 1 else tuple(outs)
+        by_index = dict(cache_outs)
+        by_index.update(zip(new, fresh))
+        b.add_node(self, tensors, [by_index[i] for i in range(len(self.outputs))], values)
+        if not fresh:
+            return None
+        return fresh[0] if len(fresh) == 1 else tuple(fresh)
 
     def __repr__(self) -> str:
         return f"<op {self.name} from {self.source}>"
@@ -95,6 +120,7 @@ def register_op(
     attrs: Attrs | None = None,
     shape: Callable | None = None,
     inplace: dict[int, int] | None = None,
+    writes: list[int] | None = None,
 ) -> Op:
     """Declare an op. This declaration is the only source of truth for the op's signature.
 
@@ -104,12 +130,15 @@ def register_op(
       of the file that calls `register_op` (the cwd when there is no file, e.g. a REPL).
     - `inputs`, `outputs`: dtype of each tensor.
     - `attrs`: layout of the attrs struct the kernel receives.
-    - `shape(*input_shapes, **attrs)`: returns the list of output shapes. When omitted every
-      output has the shape of the first input.
+    - `shape(*input_shapes, **attrs)`: returns the list of output shapes (of the outputs that
+      are not cache writes). When omitted every such output has the shape of the first input.
     - `inplace`: `{output: input}`, outputs the kernel can write over an input: it must compute
       the right result whether or not that output is the same memory as that input. The memory
       planner shares their memory when the input is not needed afterwards. Tensors stay
       immutable to the model code either way.
+    - `writes`: outputs that are cache parts the op writes (and may read), e.g. KV the step
+      appends or a recurrent state it updates. The caller passes them as `out=[part, ...]`;
+      they are not returned. Read-only cache parts are ordinary inputs.
     """
     if not isinstance(name, str) or not name:
         raise TypeError("op name must be a non-empty string")
@@ -134,7 +163,12 @@ def register_op(
             )
     if len(set(inplace.values())) != len(inplace):
         raise ValueError(f"op {name!r}: inplace maps two outputs to the same input")
-    return Op(name, source, ins, outs, attrs, shape, inplace)
+    writes = list(writes or [])
+    if len(set(writes)) != len(writes) or not all(isinstance(o, int) and 0 <= o < len(outs) for o in writes):
+        raise ValueError(f"op {name!r}: writes {writes!r} must be distinct output indices ({len(outs)} outputs)")
+    if set(writes) & set(inplace):
+        raise ValueError(f"op {name!r}: an output cannot be both a cache write and in place")
+    return Op(name, source, ins, outs, attrs, shape, inplace, writes)
 
 
 def _resolve_source(path: str, caller) -> str:
@@ -245,7 +279,14 @@ class Module:
     def named_parameters(self, prefix: str = ""):
         """(name, parameter) for every parameter in the tree, each once, in definition order."""
         seen: set[int] = set()
-        yield from _walk(self, prefix, seen)
+        yield from _walk(self, prefix, seen, Parameter)
+
+    def named_cache_entries(self, prefix: str = ""):
+        """(name, entry) for every cache entry in the tree, each once, in definition order. The
+        name is the entry's attribute path unless it was given one; entries are not changed, so
+        the same layer traced on its own and inside a model gets the right name each time."""
+        seen: set[int] = set()
+        yield from _walk(self, prefix, seen, CacheEntry)
 
 
 class ModuleList(Module):
@@ -270,16 +311,16 @@ class ModuleList(Module):
         self._items.append(m)
 
 
-def _walk(module: Module, prefix: str, seen: set[int]):
+def _walk(module: Module, prefix: str, seen: set[int], kind):
     items = enumerate(module._items) if isinstance(module, ModuleList) else vars(module).items()
     for key, v in items:
         name = f"{prefix}{key}"
-        if isinstance(v, Parameter):
+        if isinstance(v, kind):
             if id(v) not in seen:
                 seen.add(id(v))
                 yield (v.name or name), v
         elif isinstance(v, Module):
-            yield from _walk(v, name + ".", seen)
+            yield from _walk(v, name + ".", seen, kind)
 
 
 # ---------------------------------------------------------------------------
@@ -287,13 +328,15 @@ def _walk(module: Module, prefix: str, seen: set[int]):
 
 
 class _Builder:
-    def __init__(self, param_names: dict[int, str]):
+    def __init__(self, param_names: dict[int, str], entry_names: dict[int, str]):
         self.ops: list[Op] = []
         self.op_index: dict[tuple, int] = {}
         self.tensors: list[dict] = []
         self.nodes: list[dict] = []
         self.param_names = param_names
+        self.entry_names = entry_names
         self.params: dict[int, Tensor] = {}
+        self.caches: dict[int, Tensor] = {}
 
     def new_tensor(self, kind, shape, dtype, **extra) -> Tensor:
         t = Tensor(self, len(self.tensors), shape, dtype)
@@ -319,6 +362,16 @@ class _Builder:
                 t = self.new_tensor("weight", x.shape, x.dtype, name=name)
                 self.params[id(x)] = t
             return t
+        if isinstance(x, CachePart):
+            t = self.caches.get(id(x))
+            if t is None:
+                e = x.entry
+                name = None if e is None else self.entry_names.get(id(e))
+                if name is None:
+                    raise ValueError(f"{what}: {x!r} is not part of the traced module")
+                t = self.new_tensor("cache", x.shape, x.dtype, group=e.group.name, entry=name, part=x.name)
+                self.caches[id(x)] = t
+            return t
         if isinstance(x, Tensor):
             if x._builder is not self:
                 raise ValueError(f"{what}: tensor {x!r} belongs to another trace")
@@ -339,15 +392,20 @@ class _Builder:
         self.nodes.append(node)
 
 
-def trace(module: Module, inputs: dict[str, Input]) -> "Graph":
+def trace(module: Module, inputs: dict[str, Input], base_block_size: int | None = None) -> "Graph":
     """Run `module(**inputs)` on symbolic tensors and record the graph.
 
-    `forward` returns a tensor (exported as "output") or a dict of named tensors.
+    `forward` returns a tensor (exported as "output") or a dict of named tensors. The cache
+    entries of the module tree make up the model's cache spec (`Graph.cache`, None if there
+    are none); `base_block_size` is its prefix-matching quantum (default: the gcd of every
+    block size and checkpoint alignment).
     """
     if _current() is not None:
         raise RuntimeError("oi.trace cannot be nested")
+    entries = list(module.named_cache_entries())
+    cache = CacheSpec.build(entries, base_block_size) if entries else None
     names = {id(p): n for n, p in module.named_parameters()}
-    b = _Builder(names)
+    b = _Builder(names, {id(e): n for n, e in entries})
     _state.builder = b
     try:
         args = {}
@@ -362,14 +420,18 @@ def trace(module: Module, inputs: dict[str, Input]) -> "Graph":
         result = {"output": result}
     if not isinstance(result, dict) or not result:
         raise TypeError(f"forward must return a tensor or a non-empty dict of tensors, got {result!r}")
-    outputs = {name: b.tensor_of(t, f"output {name!r}").id for name, t in result.items()}
+    outputs = {}
+    for name, t in result.items():
+        if isinstance(t, CachePart):
+            raise TypeError(f"output {name!r}: a cache part cannot be a graph output")
+        outputs[name] = b.tensor_of(t, f"output {name!r}").id
     return Graph({
         "version": GRAPH_VERSION,
         "ops": [op.decl_json() for op in b.ops],
         "tensors": b.tensors,
         "nodes": b.nodes,
         "outputs": outputs,
-    })
+    }, cache)
 
 
 class MemoryPlan:
@@ -397,10 +459,12 @@ class MemoryPlan:
 
 
 class Graph:
-    """A traced graph. `validate`, `shapes` and `resolve_ops` are checked by the Rust side."""
+    """A traced graph. `validate`, `shapes` and `resolve_ops` are checked by the Rust side.
+    `cache` is the model's cache spec, or None."""
 
-    def __init__(self, data: dict):
+    def __init__(self, data: dict, cache: CacheSpec | None = None):
         self.data = data
+        self.cache = cache
 
     def to_json(self, indent: int | None = None) -> str:
         return json.dumps(self.data, indent=indent)
@@ -415,10 +479,11 @@ class Graph:
             return cls(json.load(f))
 
     def validate(self) -> None:
-        """Raise ValueError if the Rust side rejects the graph."""
+        """Raise ValueError if the Rust side rejects the graph, its cache spec, or a cache
+        tensor the spec does not declare as the graph uses it."""
         from . import _core
 
-        _core.validate_graph(self.to_json())
+        _core.validate_graph(self.to_json(), None if self.cache is None else self.cache.to_json())
 
     def shapes(self, T: int | None = None, B: int | None = None, P: int | None = None) -> list[list[int]]:
         """Concrete shape of every tensor (by id) with the step symbols bound."""

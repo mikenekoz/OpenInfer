@@ -1,10 +1,12 @@
 //! openinfer._core: the Rust-side Python extension module.
 //!
-//! Graphs cross the boundary as JSON strings (see `openinfer_api::graph`).
+//! Graphs and cache specs cross the boundary as JSON strings (see `openinfer_api::graph` and
+//! `openinfer_api::cache`).
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
+use openinfer_core::api::cache::CacheSpec;
 use openinfer_core::api::graph::{Bindings, Graph};
 use openinfer_core::graph::resolve_ops;
 use openinfer_core::memory::plan_activations;
@@ -14,10 +16,28 @@ fn parse(json: &str) -> PyResult<Graph> {
     Graph::from_json(json).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// Parse and validate a graph. Raises ValueError with the first problem found.
+fn parse_cache(json: &str) -> PyResult<CacheSpec> {
+    CacheSpec::from_json(json).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Parse and validate a graph, and with a cache spec, check every cache tensor against it.
+/// Raises ValueError with the first problem found.
 #[pyfunction]
-fn validate_graph(json: &str) -> PyResult<()> {
-    parse(json).map(|_| ())
+#[pyo3(signature = (json, cache=None))]
+fn validate_graph(json: &str, cache: Option<&str>) -> PyResult<()> {
+    let graph = parse(json)?;
+    if let Some(cache) = cache {
+        graph.resolve_caches(&parse_cache(cache)?).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    } else if let Some((id, _)) = graph.caches().next() {
+        return Err(PyValueError::new_err(format!("tensor {id} is a cache tensor but there is no cache spec")));
+    }
+    Ok(())
+}
+
+/// Parse and validate a cache spec. Raises ValueError with the first problem found.
+#[pyfunction]
+fn validate_cache_spec(json: &str) -> PyResult<()> {
+    parse_cache(json).map(|_| ())
 }
 
 /// Concrete shape of every tensor, by tensor id, with the step symbols bound.
@@ -65,7 +85,9 @@ fn plan_memory(
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("GRAPH_VERSION", openinfer_core::api::graph::GRAPH_VERSION)?;
+    m.add("CACHE_SPEC_VERSION", openinfer_core::api::cache::CACHE_SPEC_VERSION)?;
     m.add_function(wrap_pyfunction!(validate_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_cache_spec, m)?)?;
     m.add_function(wrap_pyfunction!(graph_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_graph_ops, m)?)?;
     m.add_function(wrap_pyfunction!(plan_memory, m)?)?;

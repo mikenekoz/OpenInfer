@@ -13,6 +13,9 @@ pub mod dtype;
 /// Device and memory: region handles, usage tags, usage accounting.
 pub mod memory;
 
+/// Cache spec: every buffer a model keeps across steps (paged and per-sequence state groups).
+pub mod cache;
+
 /// Block store: physical block allocation, reference counts, leases.
 pub mod blocks {}
 

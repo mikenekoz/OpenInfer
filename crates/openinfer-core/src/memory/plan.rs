@@ -113,7 +113,7 @@ pub fn plan_activations(graph: &Graph, max: &Bindings, workspace_bytes: &[u64]) 
             let (output, input) = (node.outputs[o], node.inputs[k]);
             let only_reader = last[input] == i + 1
                 && node.inputs.iter().enumerate().all(|(j, &other)| j == k || graph.root(other) != input);
-            if is_activation(input) && only_reader {
+            if is_activation(input) && is_activation(output) && only_reader {
                 group[output] = find(&mut group, input);
                 inplace.push(InplacePair { node: i, output, input });
             }

@@ -162,6 +162,25 @@ fn inplace_shares_slots_only_when_allowed() {
 }
 
 #[test]
+fn cache_outputs_never_take_an_activation_slot() {
+    // ADD may write over its first input, but here its output is a cache part: the input
+    // keeps its own slot and the cache gets none
+    let mut g = G::default();
+    let x = g.input("x", json!(["T", H]));
+    let w = g.weight("w");
+    let h = g.call(NORM, &[x, w], json!(["T", H]));
+    let cache =
+        g.tensor(json!({"kind": "cache", "group": "kv", "entry": "e", "part": "p", "shape": [4, H], "dtype": "bf16"}));
+    g.nodes.push(json!({"op": ADD, "inputs": [h, w], "outputs": [cache]}));
+    let y = g.call(NORM, &[x, w], json!(["T", H]));
+    g.output("y", y);
+    let plan = plan_activations(&g.build(), &t_max(10), &[]).unwrap();
+    assert!(plan.inplace.is_empty());
+    assert!(plan.tensors[cache].is_none());
+    assert!(plan.tensors[h].is_some());
+}
+
+#[test]
 fn workspaces_live_only_during_their_node() {
     let mut g = G::default();
     let x = g.input("x", json!(["T", H]));

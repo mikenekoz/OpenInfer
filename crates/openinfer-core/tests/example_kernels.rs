@@ -7,157 +7,14 @@ use std::sync::Arc;
 
 use half::{bf16, f16};
 use openinfer_api::dtype::DType;
-use openinfer_api::memory::{DeviceRegion, MemTag};
-use openinfer_api::ops::{AttrScalar, AttrSchema, AttrType, AttrValue, OpDecl, TensorDesc};
-use openinfer_core::device::{backend, DeviceArena, HostArena, Stream};
-use openinfer_core::ops::{Compiler, OpDef, OpRegistry};
+use openinfer_api::memory::MemTag;
+use openinfer_api::ops::{AttrScalar, AttrSchema, AttrType, AttrValue, TensorDesc};
+use openinfer_core::device::{backend, DeviceArena, HostArena};
+use openinfer_core::ops::{Compiler, OpRegistry};
 
-const KERNELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/qwen3_5/kernel");
+mod common;
 
-/// A float element type under test.
-trait Float: Copy {
-    const DTYPE: DType;
-    const TOL: f32;
-    fn from_f32(x: f32) -> Self;
-    fn to_f32(self) -> f32;
-}
-
-impl Float for f32 {
-    const DTYPE: DType = DType::F32;
-    const TOL: f32 = 1e-5;
-    fn from_f32(x: f32) -> Self {
-        x
-    }
-    fn to_f32(self) -> f32 {
-        self
-    }
-}
-
-impl Float for f16 {
-    const DTYPE: DType = DType::F16;
-    const TOL: f32 = 2e-3;
-    fn from_f32(x: f32) -> Self {
-        f16::from_f32(x)
-    }
-    fn to_f32(self) -> f32 {
-        f16::to_f32(self)
-    }
-}
-
-impl Float for bf16 {
-    const DTYPE: DType = DType::BF16;
-    const TOL: f32 = 1.6e-2;
-    fn from_f32(x: f32) -> Self {
-        bf16::from_f32(x)
-    }
-    fn to_f32(self) -> f32 {
-        bf16::to_f32(self)
-    }
-}
-
-struct Gpu {
-    compiler: Compiler,
-    reg: OpRegistry,
-    dev: Arc<DeviceArena>,
-    host: Arc<HostArena>,
-    stream: Stream,
-}
-
-impl Gpu {
-    fn new() -> Self {
-        let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("op-cache");
-        Self {
-            compiler: Compiler::detect().unwrap().with_cache_dir(cache),
-            reg: OpRegistry::new(),
-            dev: DeviceArena::with_capacity(0, 256 << 20).unwrap(),
-            host: HostArena::reserve(256 << 20).unwrap(),
-            stream: Stream::new(0).unwrap(),
-        }
-    }
-
-    fn op(&mut self, file: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSchema) -> Arc<OpDef> {
-        let decl = OpDecl {
-            name: name.into(),
-            source: PathBuf::from(format!("{KERNELS}/{file}")),
-            inputs: inputs.into(),
-            outputs: outputs.into(),
-            attrs,
-            inplace: vec![],
-        };
-        self.reg.register(decl, &self.compiler).unwrap()
-    }
-
-    fn upload_bytes(&self, bytes: &[u8], shape: &[i64], dtype: DType) -> (DeviceRegion, TensorDesc) {
-        let d = self.dev.carve(bytes.len().max(1) as u64, MemTag::Activations).unwrap();
-        let h = self.host.carve(bytes.len().max(1) as u64, MemTag::Staging).unwrap();
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), h.as_ptr(), bytes.len());
-            backend::memcpy(d.ptr(), h.as_ptr() as u64, bytes.len() as u64).unwrap();
-        }
-        let t = TensorDesc::on_device(&d, 0, shape, dtype).unwrap();
-        (d, t)
-    }
-
-    fn upload<T: Float>(&self, values: &[f32], shape: &[i64]) -> (DeviceRegion, TensorDesc) {
-        let v: Vec<T> = values.iter().map(|&x| T::from_f32(x)).collect();
-        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v.as_slice())) };
-        self.upload_bytes(bytes, shape, T::DTYPE)
-    }
-
-    fn empty(&self, shape: &[i64], dtype: DType) -> (DeviceRegion, TensorDesc) {
-        let n: i64 = shape.iter().product();
-        let d = self.dev.carve(dtype.storage_bytes(n as u64).unwrap().max(1), MemTag::Activations).unwrap();
-        let t = TensorDesc::on_device(&d, 0, shape, dtype).unwrap();
-        (d, t)
-    }
-
-    fn download<T: Copy>(&self, d: &DeviceRegion, n: usize) -> Vec<T> {
-        let bytes = (n * std::mem::size_of::<T>()) as u64;
-        let h = self.host.carve(bytes.max(1), MemTag::Staging).unwrap();
-        unsafe {
-            backend::memcpy(h.as_ptr() as u64, d.ptr(), bytes).unwrap();
-            std::slice::from_raw_parts(h.as_ptr().cast::<T>(), n).to_vec()
-        }
-    }
-
-    fn run<K: AsRef<str>>(
-        &self,
-        op: &Arc<OpDef>,
-        attrs: impl IntoIterator<Item = (K, AttrValue)>,
-        inputs: &[TensorDesc],
-        outputs: &[TensorDesc],
-    ) {
-        op.check(inputs, outputs).unwrap();
-        let inst = op.instantiate(0, attrs).unwrap();
-        let mut outputs = outputs.to_vec();
-        unsafe { inst.launch(inputs, &mut outputs, None, &self.stream).unwrap() };
-        self.stream.synchronize().unwrap();
-    }
-}
-
-/// Deterministic values in [-2, 2), rounded to T so the reference sees what the kernel sees.
-fn values<T: Float>(n: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    (0..n)
-        .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let u = (s >> 40) as f32 / (1u64 << 24) as f32;
-            T::from_f32(u * 4.0 - 2.0).to_f32()
-        })
-        .collect()
-}
-
-fn assert_close<T: Float>(what: &str, got: &[T], want: &[f32]) {
-    assert_eq!(got.len(), want.len());
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let err = (g.to_f32() - w).abs() / (1.0 + w.abs());
-        assert!(err <= T::TOL, "{what} ({}): element {i}: got {} want {w}", T::DTYPE, g.to_f32());
-    }
-}
-
-fn no_attrs() -> Vec<(&'static str, AttrValue)> {
-    Vec::new()
-}
+use common::gpu::{assert_close, no_attrs, values, Float, Gpu, KERNELS};
 
 fn check_all<T: Float>(gpu: &mut Gpu) {
     let dt = T::DTYPE;
@@ -600,4 +457,284 @@ OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi
     step.set("x", &[1.0f32, 2.0, 3.0]).unwrap();
     let ticket = step.submit().unwrap();
     assert_eq!(exec.finish(ticket).unwrap().get::<f32>("y").unwrap(), [1.0, 2.0, 3.0]);
+}
+
+fn check_paged_kv<T: Float>(gpu: &mut Gpu) {
+    const HQ: usize = 4;
+    const HKV: usize = 2;
+    const D: usize = 64;
+    const BS: usize = 4;
+    const U: usize = 8;
+    const WIDTH: usize = HKV * D;
+    const STRIDE: usize = BS * WIDTH + 64;
+    const SENTINEL: f32 = 73.0;
+
+    let dt = T::DTYPE;
+    let i32_dt = DType::I32;
+    let write = gpu.op("kv_write.cu", &format!("kv_write_{dt}"), &[dt, dt, i32_dt], &[dt, dt], AttrSchema::empty());
+    let schema = AttrSchema::new([("scale", AttrType::Scalar(AttrScalar::F32))]).unwrap();
+    let inputs = [dt, dt, dt, i32_dt, i32_dt, i32_dt];
+    let attn = gpu.op("paged_attention.cu", &format!("paged_attention_{dt}"), &inputs, &[dt], schema);
+    let ints = |values: &[i32], shape: &[i64]| {
+        let bytes: Vec<u8> = values.iter().flat_map(|i| i.to_ne_bytes()).collect();
+        gpu.upload_bytes(&bytes, shape, i32_dt)
+    };
+
+    // A guard unit on each side also exposes writes to slots -1 and U * BS.
+    let storage_len = (U + 2) * STRIDE;
+    let cache = || {
+        let (region, _) = gpu.upload::<T>(&vec![SENTINEL; storage_len], &[storage_len as i64]);
+        let base = region.ptr() + (STRIDE * std::mem::size_of::<T>()) as u64;
+        let shape = [U as i64, BS as i64, HKV as i64, D as i64];
+        let strides = [STRIDE as i64, WIDTH as i64, D as i64, 1];
+        let desc = unsafe { TensorDesc::from_raw_strided(base, &shape, &strides, dt) }.unwrap();
+        (region, desc)
+    };
+    let (dk, kc) = cache();
+    let (dv, vc) = cache();
+    // Five decode history rows, then six prefill rows, one decode row, padding and a trailing row.
+    let slots = [20, 21, 22, 23, 4, 24, 25, 26, 27, 8, 9, 5, -1, -1, (U * BS) as i32];
+    let (history, step) = slots.split_at(5);
+    let k = values::<T>(slots.len() * WIDTH, 20);
+    let v = values::<T>(slots.len() * WIDTH, 21);
+    for (start, dest) in [(0, history), (history.len(), step)] {
+        let shape = [dest.len() as i64, HKV as i64, D as i64];
+        let range = start * WIDTH..(start + dest.len()) * WIDTH;
+        let (_dk, tk) = gpu.upload::<T>(&k[range.clone()], &shape);
+        let (_dv, tv) = gpu.upload::<T>(&v[range], &shape);
+        let (_ds, ts) = ints(dest, &shape[..1]);
+        gpu.run(&write, no_attrs(), &[tk, tv, ts], &[kc, vc]);
+    }
+
+    for (name, region, data) in [("k", &dk, &k), ("v", &dv, &v)] {
+        let mut want = vec![SENTINEL; storage_len];
+        for (row, &slot) in slots[..12].iter().enumerate() {
+            let slot = slot as usize;
+            let offset = (1 + slot / BS) * STRIDE + slot % BS * WIDTH;
+            want[offset..offset + WIDTH].copy_from_slice(&data[row * WIDTH..(row + 1) * WIDTH]);
+        }
+        for (i, got) in gpu.download::<T>(region, storage_len).iter().enumerate() {
+            assert_eq!(got.to_f32().to_bits(), want[i].to_bits(), "{name}_cache ({dt}) element {i}");
+        }
+    }
+
+    let (_db, table) = ints(&[6, 2, 5, 1, 0, 0], &[3, 2]);
+    let (_dc, cu) = ints(&[0, 6, 7, 9], &[4]);
+    let (_dl, lens) = ints(&[6, 6, 0], &[3]);
+    let shape = [step.len() as i64, HQ as i64, D as i64];
+    let q = values::<T>(step.len() * HQ * D, 22);
+    let (_dq, tq) = gpu.upload::<T>(&q, &shape);
+    let (d_out, o) = gpu.upload::<T>(&vec![SENTINEL; q.len()], &shape);
+    let scale = 0.2f32;
+    gpu.run(&attn, [("scale", scale.into())], &[tq, kc, vc, table, cu, lens], &[o]);
+    let got = gpu.download::<T>(&d_out, q.len());
+
+    // Reference keys are source rows in chronological order, independent of physical pages.
+    let mut want = vec![0.0; 7 * HQ * D];
+    for row in 0..7 {
+        let visible: &[usize] = if row < 6 { &[5, 6, 7, 8, 9, 10][..=row] } else { &[0, 1, 2, 3, 4, 11] };
+        for h in 0..HQ {
+            let out = (row * HQ + h) * D;
+            let offsets: Vec<_> = visible.iter().map(|&s| (s * HKV + h / (HQ / HKV)) * D).collect();
+            let scores: Vec<_> =
+                offsets.iter().map(|&s| scale * (0..D).map(|d| q[out + d] * k[s + d]).sum::<f32>()).collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<_> = scores.iter().map(|s| (s - max).exp()).collect();
+            let sum: f32 = weights.iter().sum();
+            for (s, w) in offsets.into_iter().zip(weights) {
+                for d in 0..D {
+                    want[out + d] += (w / sum) * v[s + d];
+                }
+            }
+        }
+    }
+    assert_close("paged_attention", &got[..want.len()], &want);
+    assert!(got[want.len()..].iter().all(|x| x.to_f32() == 0.0), "padding output ({dt})");
+}
+
+#[test]
+fn paged_kv_matches_reference() {
+    let mut gpu = Gpu::new();
+    check_paged_kv::<f32>(&mut gpu);
+    check_paged_kv::<bf16>(&mut gpu);
+}
+
+#[test]
+fn paged_ops_reject_invalid_arguments() {
+    use openinfer_core::ops::OpError;
+
+    let mut gpu = Gpu::new();
+    let (f, i) = (DType::F32, DType::I32);
+    // This declaration gives slots the wrong dtype, so the error must come from the kernel.
+    let write = gpu.op("kv_write.cu", "bad_slots", &[f, f, f], &[f, f], AttrSchema::empty());
+    let (_dr, row) = gpu.upload::<f32>(&[1.0, 2.0], &[1, 1, 2]);
+    let (_ds, slots) = gpu.upload::<f32>(&[0.0], &[1]);
+    let (dk, kc) = gpu.empty(&[1, 1, 1, 2], f);
+    let (_dv, vc) = gpu.empty(&[1, 1, 1, 2], f);
+    let inst = write.instantiate(0, no_attrs()).unwrap();
+    let err = unsafe { inst.launch(&[row, row, slots], &mut [kc, vc], None, &gpu.stream) }.unwrap_err();
+    assert!(matches!(err, OpError::Launch { code: 1, .. }), "{err}");
+
+    let schema = AttrSchema::new([("scale", AttrType::Scalar(AttrScalar::F32))]).unwrap();
+    let attn = gpu.op("paged_attention.cu", "bad_shape", &[f, f, f, i, i, i], &[f], schema);
+    let (dm, cu) = gpu.upload_bytes(&[0; 8], &[2], i);
+    let table = TensorDesc::on_device(&dm, 0, &[1, 1], i).unwrap();
+    let lens = TensorDesc::on_device(&dm, 0, &[1], i).unwrap();
+    let (_do, o) = gpu.empty(&[1, 1, 2], f);
+    let inst = attn.instantiate(0, [("scale", 1.0f32.into())]).unwrap();
+    let wrong_shape = TensorDesc::on_device(&dk, 0, &[1, 2, 1, 1], f).unwrap();
+    let short_stride = unsafe { TensorDesc::from_raw_strided(dk.ptr(), kc.shape(), &[1, 2, 2, 1], f) }.unwrap();
+    let bad_inner = unsafe { TensorDesc::from_raw_strided(dk.ptr(), kc.shape(), &[2, 1, 2, 1], f) }.unwrap();
+    for bad in [wrong_shape, short_stride, bad_inner] {
+        let err = unsafe { inst.launch(&[row, bad, vc, table, cu, lens], &mut [o], None, &gpu.stream) }.unwrap_err();
+        assert!(matches!(err, OpError::Launch { code: 1, .. }), "{err}");
+    }
+}
+
+/// The whole paged-KV path through the executor: cache pools, kv_write and paged_attention
+/// nodes bound to them, units from the block store, a prefill step, then decode steps in a
+/// captured bucket with padding rows pointing at the null unit.
+#[test]
+fn paged_kv_through_the_executor() {
+    use openinfer_api::cache::CacheSpec;
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::cache::CachePools;
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    const HQ: usize = 4;
+    const HKV: usize = 2;
+    const D: usize = 32;
+    const BS: usize = 4;
+    const M: usize = 4; // block table width
+    let src = |f: &str| format!("{KERNELS}/{f}");
+    let g = serde_json::json!({
+        "version": 1,
+        "ops": [
+            {"name": "kv_write", "source": src("kv_write.cu"), "inputs": ["f32", "f32", "i32"], "outputs": ["f32", "f32"], "attrs": []},
+            {"name": "paged_attention", "source": src("paged_attention.cu"),
+             "inputs": ["f32", "f32", "f32", "i32", "i32", "i32"], "outputs": ["f32"], "attrs": [["scale", "f32"]]},
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "q", "shape": ["T", HQ, D], "dtype": "f32"},
+            {"kind": "input", "id": 1, "name": "k", "shape": ["T", HKV, D], "dtype": "f32"},
+            {"kind": "input", "id": 2, "name": "v", "shape": ["T", HKV, D], "dtype": "f32"},
+            {"kind": "input", "id": 3, "name": "slots", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 4, "name": "block_table", "shape": ["B", M], "dtype": "i32"},
+            {"kind": "input", "id": 5, "name": "cu_seqlens", "shape": ["B+1"], "dtype": "i32"},
+            {"kind": "input", "id": 6, "name": "kv_lens", "shape": ["B"], "dtype": "i32"},
+            {"kind": "cache", "id": 7, "group": "kv", "entry": "l0", "part": "k", "shape": [BS, HKV, D], "dtype": "f32"},
+            {"kind": "cache", "id": 8, "group": "kv", "entry": "l0", "part": "v", "shape": [BS, HKV, D], "dtype": "f32"},
+            {"kind": "activation", "id": 9, "shape": ["T", HQ, D], "dtype": "f32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [1, 2, 3], "outputs": [7, 8]},
+            {"op": 1, "inputs": [0, 7, 8, 4, 5, 6], "outputs": [9], "attrs": {"scale": 0.25}},
+        ],
+        "outputs": {"o": 9},
+    });
+    let spec = serde_json::json!({"version": 1, "base_block_size": BS, "groups": [
+        {"name": "kv", "kind": "paged", "block_size": BS, "entries": [{"name": "l0", "parts": [
+            {"name": "k", "shape": [BS, HKV, D], "dtype": "f32"}, {"name": "v", "shape": [BS, HKV, D], "dtype": "f32"}]}]}]});
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let pools = CachePools::carve(&gpu.dev, CacheSpec::from_json(&spec.to_string()).unwrap(), &[9]).unwrap();
+    let mut store = pools.pool(0).store();
+    let decode = Bindings { t: Some(4), b: Some(4), p: None };
+    let cfg =
+        ExecConfig { max: Bindings { t: Some(16), b: Some(4), p: None }, input_slots: 2, graph_buckets: vec![decode] };
+    let mut exec = Executor::with_caches(graph, ops, &gpu.dev, &gpu.host, cfg, Some(Arc::new(pools))).unwrap();
+
+    /// A sequence's units and every K / V row it has (the CPU reference keeps them).
+    #[derive(Default)]
+    struct Seq {
+        units: Vec<i32>,
+        k: Vec<f32>,
+        v: Vec<f32>,
+    }
+    let mut seqs = [Seq::default(), Seq::default()];
+    let mut seed = 100;
+
+    // one step: `news[i]` new tokens for sequence i; `pad` padding sequences of one row each
+    let mut step = |exec: &mut Executor, seqs: &mut [Seq; 2], news: [usize; 2], pad: usize| {
+        let (mut q, mut k, mut v, mut slots, mut table, mut cu, mut lens) =
+            (vec![], vec![], vec![], vec![], vec![], vec![0i32], vec![]);
+        let mut rows = vec![]; // (sequence, position) of each real row
+        for (i, (s, &n)) in seqs.iter_mut().zip(&news).enumerate() {
+            let start = s.k.len() / (HKV * D);
+            for p in start..start + n {
+                if p % BS == 0 {
+                    s.units.push(store.alloc().unwrap().0 as i32);
+                }
+                slots.push(s.units[p / BS] * BS as i32 + (p % BS) as i32);
+                rows.push((i, p));
+            }
+            seed += 1;
+            let (nk, nv, nq) = (
+                values::<f32>(n * HKV * D, seed),
+                values::<f32>(n * HKV * D, seed + 50),
+                values::<f32>(n * HQ * D, seed + 99),
+            );
+            s.k.extend(&nk);
+            s.v.extend(&nv);
+            k.extend(nk);
+            v.extend(nv);
+            q.extend(nq);
+            let mut t = s.units.clone();
+            t.resize(M, 0);
+            table.extend(t);
+            cu.push(cu.last().unwrap() + n as i32);
+            lens.push((start + n) as i32);
+        }
+        for _ in 0..pad {
+            // padding: one row, no write, reads only the null unit
+            q.extend(vec![1.0; HQ * D]);
+            k.extend(vec![1.0; HKV * D]);
+            v.extend(vec![1.0; HKV * D]);
+            slots.push(-1);
+            table.extend([0; M]);
+            cu.push(cu.last().unwrap() + 1);
+            lens.push(0);
+        }
+        let b = Bindings { t: Some(*cu.last().unwrap() as i64), b: Some(cu.len() as i64 - 1), p: None };
+        let mut s = exec.begin(b).unwrap();
+        s.set("q", &q).unwrap().set("k", &k).unwrap().set("v", &v).unwrap().set("slots", &slots).unwrap();
+        s.set("block_table", &table).unwrap().set("cu_seqlens", &cu).unwrap().set("kv_lens", &lens).unwrap();
+        let ticket = s.submit().unwrap();
+        let out = exec.finish(ticket).unwrap().get::<f32>("o").unwrap().to_vec();
+
+        // reference: row (i, p) attends to positions 0..=p of sequence i
+        for (r, &(i, p)) in rows.iter().enumerate() {
+            let s = &seqs[i];
+            for h in 0..HQ {
+                let qh = &q[(r * HQ + h) * D..][..D];
+                let kvh = h / (HQ / HKV);
+                let at = |x: &[f32], pos: usize| x[(pos * HKV + kvh) * D..][..D].to_vec();
+                let scores: Vec<f32> =
+                    (0..=p).map(|pos| 0.25 * at(&s.k, pos).iter().zip(qh).map(|(a, b)| a * b).sum::<f32>()).collect();
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let w: Vec<f32> = scores.iter().map(|x| (x - max).exp()).collect();
+                let sum: f32 = w.iter().sum();
+                let mut want = vec![0f32; D];
+                for (pos, wi) in w.iter().enumerate() {
+                    for (o, x) in want.iter_mut().zip(at(&s.v, pos)) {
+                        *o += wi / sum * x;
+                    }
+                }
+                assert_close::<f32>(&format!("seq {i} pos {p} head {h}"), &out[(r * HQ + h) * D..][..D], &want);
+            }
+        }
+        assert!(out[rows.len() * HQ * D..].iter().all(|&x| x == 0.0), "padding rows are zero");
+    };
+
+    step(&mut exec, &mut seqs, [6, 3], 0); // prefill, node by node
+    for _ in 0..3 {
+        step(&mut exec, &mut seqs, [1, 1], 2); // decode, padded to the 4 x 4 bucket
+    }
+    let stats = exec.stats();
+    assert_eq!((stats.graph_steps, stats.eager_steps), (3, 1));
+    // a's 9 tokens took 3 units, b's 6 tokens 2; the null unit was never handed out
+    assert_eq!(seqs[0].units.len() + seqs[1].units.len(), 5);
+    assert!(seqs.iter().flat_map(|s| &s.units).all(|&u| u != 0));
 }

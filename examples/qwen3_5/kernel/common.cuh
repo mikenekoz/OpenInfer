@@ -62,6 +62,25 @@ inline bool is_contiguous(const oi_tensor_t& t) {
     return true;
 }
 
+// A cache part: [units, *unit shape], units stride[0] apart (pools may pad units), each unit
+// contiguous.
+inline bool is_cache_part(const oi_tensor_t& t) {
+    int64_t inner = 1;
+    for (int32_t i = t.ndim - 1; i >= 1; --i) {
+        if (t.stride[i] != inner) return false;
+        inner *= t.shape[i];
+    }
+    return t.ndim >= 1 && t.stride[0] >= inner;
+}
+
+// Paged K and V caches: two cache parts of the same [units, block_size, heads, dim] shape.
+inline bool valid_kv_caches(const oi_tensor_t& k, const oi_tensor_t& v) {
+    if (k.ndim != 4 || v.ndim != 4 || !is_cache_part(k) || !is_cache_part(v)) return false;
+    for (int32_t i = 0; i < 4; ++i)
+        if (k.shape[i] != v.shape[i]) return false;
+    return true;
+}
+
 inline int64_t last_dim(const oi_tensor_t& t) { return t.ndim > 0 ? t.shape[t.ndim - 1] : 1; }
 
 // Every tensor's dtype matches the declaration. Cheap host-side guard against a Python

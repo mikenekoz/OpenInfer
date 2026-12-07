@@ -6,7 +6,9 @@ mod common;
 
 use std::sync::Arc;
 
+use openinfer_api::cache::CacheSpec;
 use openinfer_api::graph::{Bindings, Graph};
+use openinfer_core::cache::{CachePools, UnitId};
 use openinfer_core::device::{backend, DeviceArena, HostArena};
 use openinfer_core::exec::{ExecConfig, ExecError, Executor};
 use openinfer_core::ops::OpRegistry;
@@ -63,6 +65,117 @@ fn executor_with_buckets(graph: Graph, slots: usize, graph_buckets: Vec<Bindings
     let region = exec.weight("w").unwrap();
     unsafe { backend::memcpy(region.ptr(), w.as_ptr() as u64, 32).unwrap() };
     exec
+}
+
+#[test]
+fn cache_tensors_need_pools() {
+    let mut reg = OpRegistry::new();
+    let graph = state_graph();
+    let ops = vec![reg.register_library(graph.ops()[0].clone(), &fixture("state_accum", None)).unwrap()];
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let e = Executor::new(graph.clone(), ops.clone(), &arena, &host, state_cfg()).err().unwrap();
+    assert!(e.to_string().contains("tensor 4 is a cache tensor; create the executor with_caches"), "{e}");
+
+    // the spec must declare the part as the graph uses it
+    let pools = CachePools::carve(&arena, state_spec(4), &[2]).unwrap();
+    let e = Executor::with_caches(graph, ops, &arena, &host, state_cfg(), Some(Arc::new(pools))).err().unwrap();
+    assert!(e.to_string().contains("f32 [3] in the graph but f32 [4] in the cache spec"), "{e}");
+}
+
+const W: usize = 3;
+
+/// One state group: a W-wide f32 state per sequence, unit-major, so units are 256 B apart.
+fn state_spec(w: usize) -> CacheSpec {
+    let s = json!({"version": 1, "base_block_size": 16, "groups": [
+        {"name": "st", "kind": "state", "checkpoint_align": 16, "entries": [
+            {"name": "l0", "parts": [{"name": "s", "shape": [w], "dtype": "f32"}]}]}]});
+    CacheSpec::from_json(&s.to_string()).unwrap()
+}
+
+/// state_accum over the step's sequences; y is the output.
+fn state_graph() -> Graph {
+    let g = json!({
+        "version": 1,
+        "ops": [{"name": "state_accum", "source": source("state_accum"),
+                 "inputs": ["f32", "i32", "i32", "i32"], "outputs": ["f32", "f32"], "attrs": []}],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T", W], "dtype": "f32"},
+            {"kind": "input", "id": 1, "name": "cu_seqlens", "shape": ["B+1"], "dtype": "i32"},
+            {"kind": "input", "id": 2, "name": "in_slots", "shape": ["B"], "dtype": "i32"},
+            {"kind": "input", "id": 3, "name": "out_slots", "shape": ["B"], "dtype": "i32"},
+            {"kind": "cache", "id": 4, "group": "st", "entry": "l0", "part": "s", "shape": [W], "dtype": "f32"},
+            {"kind": "activation", "id": 5, "shape": ["T", W], "dtype": "f32"},
+        ],
+        "nodes": [{"op": 0, "inputs": [0, 1, 2, 3], "outputs": [4, 5]}],
+        "outputs": {"y": 5},
+    });
+    Graph::from_json(&g.to_string()).unwrap()
+}
+
+fn state_cfg() -> ExecConfig {
+    let bucket = Bindings { t: Some(2), b: Some(2), p: None };
+    ExecConfig { max: Bindings { t: Some(8), b: Some(4), p: None }, input_slots: 2, graph_buckets: vec![bucket] }
+}
+
+/// Run one step: `seqs` are (tokens, in slot, out slot); returns y.
+fn state_step(exec: &mut Executor, seqs: &[(&[[f32; W]], i32, i32)]) -> Vec<f32> {
+    let mut cu = vec![0i32];
+    let (mut x, mut ins, mut outs) = (vec![], vec![], vec![]);
+    for (tokens, i, o) in seqs {
+        x.extend(tokens.iter().flatten().copied());
+        cu.push(cu.last().unwrap() + tokens.len() as i32);
+        ins.push(*i);
+        outs.push(*o);
+    }
+    let step = Bindings { t: Some(*cu.last().unwrap() as i64), b: Some(seqs.len() as i64), p: None };
+    let mut s = exec.begin(step).unwrap();
+    s.set("x", &x).unwrap().set("cu_seqlens", &cu).unwrap().set("in_slots", &ins).unwrap();
+    s.set("out_slots", &outs).unwrap();
+    let ticket = s.submit().unwrap();
+    exec.finish(ticket).unwrap().get::<f32>("y").unwrap().to_vec()
+}
+
+fn read_unit(exec: &Executor, unit: UnitId) -> Vec<f32> {
+    let mut out = vec![0f32; W];
+    let addr = exec.caches().unwrap().pool(0).part_address(0, 0, unit.0 as u64);
+    unsafe { backend::memcpy(out.as_mut_ptr() as u64, addr, (W * 4) as u64).unwrap() };
+    out
+}
+
+#[test]
+fn state_lives_in_cache_units() {
+    let mut reg = OpRegistry::new();
+    let graph = state_graph();
+    let ops = vec![reg.register_library(graph.ops()[0].clone(), &fixture("state_accum", None)).unwrap()];
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let pools = Arc::new(CachePools::carve(&arena, state_spec(W), &[4]).unwrap());
+    assert_eq!(pools.pool(0).placement().parts[0][0].unit_stride, 256);
+    let mut exec = Executor::with_caches(graph, ops, &arena, &host, state_cfg(), Some(pools)).unwrap();
+    let mut store = exec.caches().unwrap().pool(0).store();
+
+    // prefill a: starts from the zero state, ends in unit `a`
+    let a = store.alloc().unwrap();
+    let y = state_step(&mut exec, &[(&[[2.0, 4.0, 8.0], [2.0, 0.0, 0.0]], -1, a.0 as i32)]);
+    assert_eq!(y, [2.0, 4.0, 8.0, 3.0, 2.0, 4.0]);
+    assert_eq!(read_unit(&exec, a), [3.0, 2.0, 4.0]);
+
+    // decode a in place, next to a padding row that must write nothing (the 2 x 2 bucket)
+    let y = state_step(&mut exec, &[(&[[1.0, 0.0, 0.0]], a.0 as i32, a.0 as i32), (&[[9.0; W]], -1, -1)]);
+    assert_eq!(&y[..W], [2.5, 1.0, 2.0]);
+    assert_eq!(read_unit(&exec, a), [2.5, 1.0, 2.0]);
+    assert_eq!(exec.stats().graph_steps, 1);
+
+    // seal a as a checkpoint; two sequences fork from it into their own units
+    store.seal(a).unwrap();
+    let (b, c) = (store.alloc().unwrap(), store.alloc().unwrap());
+    let y = state_step(&mut exec, &[(&[[0.5; W]], a.0 as i32, b.0 as i32), (&[[1.5; W]], a.0 as i32, c.0 as i32)]);
+    assert_eq!(y, [1.75, 1.0, 1.5, 2.75, 2.0, 2.5]);
+    assert_eq!(read_unit(&exec, a), [2.5, 1.0, 2.0], "a fork must not write its source");
+    assert_eq!(read_unit(&exec, b), [1.75, 1.0, 1.5]);
+    assert_eq!(read_unit(&exec, c), [2.75, 2.0, 2.5]);
+    assert_eq!(read_unit(&exec, UnitId(3)), [0.0; W], "the padding row wrote nothing");
 }
 
 fn outputs() -> Value {

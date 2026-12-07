@@ -2,6 +2,7 @@
 
 pub use openinfer_api as api;
 
+pub mod cache;
 pub mod device;
 pub mod exec;
 pub mod graph;
