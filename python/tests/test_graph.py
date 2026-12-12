@@ -330,6 +330,11 @@ def test_example_traces():
     inputs = {t["name"]: t["dtype"] for t in g.data["tensors"] if t["kind"] == "input" and "sample." in t["name"]}
     assert inputs == {"oi.sample.temperature": "f32", "oi.sample.top_p": "f32", "oi.sample.top_k": "i32",
                       "oi.sample.min_p": "f32", "oi.sample.seed": "i64", "oi.sample.top_logprobs": "i32"}
+    ckpt = next(t for t in g.data["tensors"] if t.get("name") == "oi.cache.delta_state.ckpt_slots")
+    assert (ckpt["kind"], ckpt["dtype"], ckpt["shape"]) == ("input", "i32", ["T"])
+    for node in g.data["nodes"]:
+        if g.data["ops"][node["op"]]["name"] in ("gdn_conv_bf16", "gated_delta_rule_bf16"):
+            assert node["inputs"][-1] == ckpt["id"]
     assert [op["name"] for op in g.data["ops"]] == [
         "embedding_bf16", "rmsnorm_bf16", "linear_bf16", "gdn_conv_bf16", "gdn_gates_bf16",
         "gated_delta_rule_bf16", "rmsnorm_gated_bf16", "add_bf16", "silu_mul_bf16", "rope_bf16",

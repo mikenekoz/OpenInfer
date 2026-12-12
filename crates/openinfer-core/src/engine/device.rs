@@ -35,6 +35,14 @@ impl ExecutorDevice {
     pub fn new(exec: Executor) -> Result<Self, EngineError> {
         let graph = exec.graph();
         let capabilities = sampler_capabilities(graph)?;
+        for (name, id) in graph.inputs() {
+            if name.starts_with("oi.cache.") && name.ends_with(".ckpt_slots") {
+                let input = &graph.tensors()[id];
+                if input.dtype != DType::I32 || input.shape != [Expr::Sym(Sym::T)] {
+                    return Err(EngineError::Config(format!("{name:?} must be i32 with symbolic shape [T]")));
+                }
+            }
+        }
         let input_names = graph.inputs().map(|(name, _)| name.to_owned()).collect();
         let debug_outputs = graph
             .outputs()
@@ -137,6 +145,13 @@ impl Device for ExecutorDevice {
 
     fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError> {
         let err = |e: crate::exec::ExecError| EngineError::Device(e.to_string());
+        let stream = self.exec.stream().clone();
+        // A failed launch may already have queued some kernels. Drain the stream before
+        // returning their leased pages and checkpoint destinations to the engine.
+        let launch_err = |e| match stream.synchronize() {
+            Ok(()) => err(e),
+            Err(sync) => EngineError::Device(format!("{e} (synchronizing the failed step: {sync})")),
+        };
         let mut requested = -1;
         let mut inputs = self.exec.begin(step.bindings).map_err(err)?;
         for name in &self.input_names {
@@ -156,8 +171,8 @@ impl Device for ExecutorDevice {
             }
             .map_err(err)?;
         }
-        let ticket = inputs.submit().map_err(err)?;
-        let out = self.exec.finish(ticket).map_err(err)?;
+        let ticket = inputs.submit().map_err(launch_err)?;
+        let out = self.exec.finish(ticket).map_err(launch_err)?;
         for (name, dtype) in &self.debug_outputs {
             let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostOutput {
                 shape: Vec::new(),

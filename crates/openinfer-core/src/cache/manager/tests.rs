@@ -51,6 +51,10 @@ fn pages(units: &[UnitId]) -> Vec<Published> {
     units.iter().enumerate().map(|(k, &unit)| Published { pos: (k as u32 + 1) * 16, group: KV, unit }).collect()
 }
 
+fn checkpoint(m: &mut KvManager, path: &RequestPath, pos: Pos, unit: UnitId) -> Result<CheckpointOutcome, CacheError> {
+    m.publish_checkpoint(&path.path(), pos, &[(STATE, unit)], CheckpointTier::Probation, 1)
+}
+
 fn kv_pages(recipe: &Recipe) -> Vec<(u32, UnitId)> {
     match &recipe.groups[0] {
         GroupResume::Pages { pages, .. } => pages.clone(),
@@ -65,7 +69,7 @@ fn publish_then_resume() {
     let units = prefill(&mut m, KV, 3);
     let out = m.publish(&a.path(), &pages(&units), 1).unwrap();
     assert_eq!(out, vec![PublishOutcome::Accepted; 3]);
-    assert_eq!(m.stats(), CacheStats { boundaries: 3, cached_units: 3 });
+    assert_eq!(m.stats(), CacheStats { boundaries: 3, cached_units: 3, ..CacheStats::default() });
     assert_eq!(m.store(KV).refs(units[0]), Ok(2)); // the request and the cache
 
     // b shares the first 40 tokens: it resumes at the last whole page, 32
@@ -104,6 +108,7 @@ fn duplicates_are_reported() {
 fn no_index_caches_nothing() {
     let mut m = manager(false, Box::new(NoneIndex));
     assert!(!m.needs_block_keys());
+    assert!(!m.prefix_cache_enabled());
     let a = path(32, &[]);
     let units = prefill(&mut m, KV, 2);
     assert_eq!(m.publish(&a.path(), &pages(&units), 1).unwrap(), vec![PublishOutcome::Ignored; 2]);
@@ -128,7 +133,7 @@ fn eviction_frees_unused_pages_from_the_end() {
     // ask for more than can go: the pages at 64, 48, 32 are freed; the one b holds stays
     assert_eq!(m.evict(KV, 10).unwrap(), 3);
     assert_eq!(m.store(KV).state(units[3]), Ok(UnitState::Free));
-    assert_eq!(m.stats(), CacheStats { boundaries: 1, cached_units: 1 });
+    assert_eq!(m.stats(), CacheStats { boundaries: 1, cached_units: 1, ..CacheStats::default() });
     assert_eq!(m.probe(&a.path(), 64, ReplayBase::Initial).len, 16);
     m.release(&plan.held).unwrap();
     assert_eq!(m.evict(KV, 1).unwrap(), 1);
@@ -158,10 +163,9 @@ fn checkpoints_resume_and_evict_alone() {
     let a = path(64, &[]);
     let kv = prefill(&mut m, KV, 4);
     let ck = prefill(&mut m, STATE, 2);
-    let mut units = pages(&kv);
-    units.push(Published { pos: 32, group: STATE, unit: ck[0] });
-    units.push(Published { pos: 64, group: STATE, unit: ck[1] });
-    assert_eq!(m.publish(&a.path(), &units, 1).unwrap(), vec![PublishOutcome::Accepted; 6]);
+    assert_eq!(m.publish(&a.path(), &pages(&kv), 1).unwrap(), vec![PublishOutcome::Accepted; 4]);
+    assert_eq!(checkpoint(&mut m, &a, 32, ck[0]).unwrap(), CheckpointOutcome::Accepted);
+    assert_eq!(checkpoint(&mut m, &a, 64, ck[1]).unwrap(), CheckpointOutcome::Accepted);
     m.release(&[(STATE, ck[0]), (STATE, ck[1])]).unwrap();
 
     let b = path(64, &[1; 9]);
@@ -173,7 +177,10 @@ fn checkpoints_resume_and_evict_alone() {
     let plan = m.acquire(&b.path(), 40, ReplayBase::Initial, 2).unwrap(); // uses the one at 32
     assert_eq!(m.evict(STATE, 1).unwrap(), 1);
     assert_eq!(m.store(STATE).state(ck[1]), Ok(UnitState::Free));
-    assert_eq!(m.stats(), CacheStats { boundaries: 4, cached_units: 5 });
+    assert_eq!(
+        m.stats(),
+        CacheStats { boundaries: 4, cached_units: 5, checkpoints_evicted_probation: 1, ..CacheStats::default() }
+    );
     assert_eq!(m.probe(&b.path(), b.len() - 1, ReplayBase::Initial).len, 32);
     assert_eq!(m.evict(STATE, 1).unwrap(), 0, "the other one is in use");
     m.release(&plan.held).unwrap();
@@ -187,8 +194,8 @@ fn checkpoints_need_their_pages() {
     let ck = prefill(&mut m, STATE, 1);
     m.publish(&a.path(), &pages(&kv), 1).unwrap();
     // pages 48 and 64 are not cached, so a checkpoint at 64 could never be used
-    let out = m.publish(&a.path(), &[Published { pos: 64, group: STATE, unit: ck[0] }], 2).unwrap();
-    assert_eq!(out, vec![PublishOutcome::Ignored]);
+    let out = checkpoint(&mut m, &a, 64, ck[0]).unwrap();
+    assert_eq!(out, CheckpointOutcome::Ignored);
     assert_eq!(m.store(STATE).refs(ck[0]), Ok(1));
 }
 
@@ -248,7 +255,7 @@ fn eviction_leaves_paths_without_the_group_alone() {
     // b's path is the least recently used, but holds no kv unit
     assert_eq!(m.evict(KV, 8).unwrap(), 2);
     assert_eq!(m.store(1).state(other[1]), Ok(UnitState::Sealed));
-    assert_eq!(m.stats(), CacheStats { boundaries: 2, cached_units: 2 });
+    assert_eq!(m.stats(), CacheStats { boundaries: 2, cached_units: 2, ..CacheStats::default() });
 }
 
 #[test]
@@ -267,17 +274,17 @@ fn checkpoints_only_where_a_request_can_resume() {
     )
     .unwrap();
     let ck = prefill(&mut m, STATE, 2);
-    let e = m.publish(&a.path(), &[Published { pos: 48, group: STATE, unit: ck[0] }], 2).unwrap_err();
+    let e = checkpoint(&mut m, &a, 48, ck[0]).unwrap_err();
     assert!(e.to_string().contains("no unit at position 48 (units are at multiples of 32)"), "{e}");
-    let out = m.publish(&a.path(), &[Published { pos: 64, group: STATE, unit: ck[1] }], 2).unwrap();
-    assert_eq!(out, vec![PublishOutcome::Accepted]);
+    let out = checkpoint(&mut m, &a, 64, ck[1]).unwrap();
+    assert_eq!(out, CheckpointOutcome::Accepted);
 
     // and at multiples of checkpoint_align
     let mut m = manager_with(vec![paged("kv", 16), state(32, None)], EVERY_32);
     let kv = prefill(&mut m, KV, 1);
     m.publish(&a.path(), &pages(&kv), 1).unwrap();
     let ck = prefill(&mut m, STATE, 1)[0];
-    let e = m.publish(&a.path(), &[Published { pos: 16, group: STATE, unit: ck }], 2).unwrap_err();
+    let e = checkpoint(&mut m, &a, 16, ck).unwrap_err();
     assert!(e.to_string().contains("multiples of 32"), "{e}");
 }
 
@@ -289,12 +296,12 @@ fn groups_unused_by_the_restore_mode_are_not_cached() {
     let mut m = manager_with(groups(), EVERY_32);
     let log = prefill(&mut m, 2, 1)[0];
     let e = m.publish(&a.path(), &[Published { pos: 16, group: 2, unit: log }], 1).unwrap_err();
-    assert!(e.to_string().contains("\"log\": nothing of it is cached"), "{e}");
+    assert!(e.to_string().contains("\"log\": no pages cached"), "{e}");
     // Replay: state is recomputed, never restored from a checkpoint
     let mut m = manager_with(groups(), StateRestore::Replay);
     let ck = prefill(&mut m, STATE, 1)[0];
-    let e = m.publish(&a.path(), &[Published { pos: 16, group: STATE, unit: ck }], 1).unwrap_err();
-    assert!(e.to_string().contains("\"state\": nothing of it is cached"), "{e}");
+    let e = checkpoint(&mut m, &a, 16, ck).unwrap_err();
+    assert!(e.to_string().contains("checkpoints disabled"), "{e}");
     assert_eq!(m.stats(), CacheStats::default());
 }
 
@@ -336,9 +343,10 @@ fn evictable_excludes_held_and_leased_checkpoints() {
     let a = path(96, &[]);
     let kv = prefill(&mut m, KV, 6);
     let ck = prefill(&mut m, STATE, 3);
-    let mut units = pages(&kv);
-    units.extend([32, 64, 96].into_iter().zip(&ck).map(|(pos, &unit)| Published { pos, group: STATE, unit }));
-    m.publish(&a.path(), &units, 1).unwrap();
+    m.publish(&a.path(), &pages(&kv), 1).unwrap();
+    for (pos, &u) in [32, 64, 96].into_iter().zip(&ck) {
+        checkpoint(&mut m, &a, pos, u).unwrap();
+    }
     m.release(&[(STATE, ck[0]), (STATE, ck[1]), (STATE, ck[2])]).unwrap();
     let plan = m.acquire(&a.path(), 64, ReplayBase::Initial, 2).unwrap();
     let lease = m.store_mut(STATE).lease(ck[2], false).unwrap();
@@ -389,4 +397,105 @@ fn evictable_windowed_leaf_pins_shared_ancestors() {
     assert_evictable(&mut m, KV, 1);
     m.release(&plan.held).unwrap();
     assert_evictable(&mut m, KV, 3);
+}
+
+#[test]
+fn checkpoint_lru_tracks_the_position_actually_restored() {
+    use CheckpointTier::{Probation, Protected};
+    let mut m = manager(true, Box::new(HashIndex::new()));
+    let a = path(64, &[]);
+    let b = path(0, &[777; 16]);
+    let pa = prefill(&mut m, KV, 4);
+    let pb = prefill(&mut m, KV, 1);
+    m.publish(&a.path(), &pages(&pa), 1).unwrap();
+    m.publish(&b.path(), &pages(&pb), 1).unwrap();
+    let ck = prefill(&mut m, STATE, 3);
+    for (path, pos, unit, tier, tick) in
+        [(&a, 32, ck[0], Protected, 1), (&b, 16, ck[1], Protected, 2), (&a, 64, ck[2], Probation, 3)]
+    {
+        let units = [(STATE, unit)];
+        m.publish_checkpoint(&path.path(), pos, &units, tier, tick).unwrap();
+        m.release(&units).unwrap();
+    }
+
+    // An admission that rolls back has only pinned the checkpoint.
+    let plan = m.acquire(&a.path(), 64, ReplayBase::Initial, 4).unwrap();
+    m.release(&plan.held).unwrap();
+    assert_eq!(m.evictable_checkpoints(STATE, Probation), 1);
+
+    let plan = m.acquire(&a.path(), 64, ReplayBase::Initial, 5).unwrap();
+    m.record_checkpoint_restore(&a.path(), plan.recipe.len, 5);
+    m.release(&plan.held).unwrap();
+    assert_eq!(m.evict_checkpoints(STATE, 1, Probation).unwrap(), 0);
+    assert_eq!(m.evict_checkpoints(STATE, 1, Protected).unwrap(), 1);
+    assert!(!m.has_checkpoint(&a.path(), 32), "passing 32 did not refresh it");
+    assert!(m.has_checkpoint(&b.path(), 16));
+    assert!(m.has_checkpoint(&a.path(), 64));
+    assert_eq!(m.stats().checkpoints_evicted_protected, 1);
+}
+
+#[test]
+fn multi_group_checkpoint_ownership_and_boundary_eviction() {
+    let mut second = state(32, None);
+    second["name"] = json!("state2");
+    let mut m = manager_with(vec![paged("kv", 16), state(16, None), second], EVERY_32);
+    let a = path(32, &[]);
+    let kv = prefill(&mut m, KV, 2);
+    m.publish(&a.path(), &pages(&kv), 1).unwrap();
+    m.release(&[(KV, kv[0]), (KV, kv[1])]).unwrap();
+
+    let units = [(1, prefill(&mut m, 1, 1)[0]), (2, prefill(&mut m, 2, 1)[0])];
+    let publish = |m: &mut KvManager, pos, units: &[(GroupId, UnitId)]| {
+        m.publish_checkpoint(&a.path(), pos, units, CheckpointTier::Probation, 1)
+    };
+    assert!(publish(&mut m, 16, &units).is_err(), "all groups must support the position");
+    assert!(publish(&mut m, 32, &units[..1]).is_err(), "both units are required");
+
+    let draining = prefill(&mut m, 2, 1)[0];
+    let read = m.store_mut(2).lease(draining, false).unwrap();
+    m.release(&[(2, draining)]).unwrap();
+    assert!(publish(&mut m, 32, &[units[0], (2, draining)]).is_err());
+    assert_eq!(m.store(1).refs(units[0].1), Ok(1), "rolled back the first retain");
+    assert!(!m.has_checkpoint(&a.path(), 32));
+    m.store_mut(2).end_lease(read).unwrap();
+
+    assert_eq!(publish(&mut m, 32, &units).unwrap(), CheckpointOutcome::Accepted);
+    m.release(&units).unwrap();
+
+    let duplicate = [(1, prefill(&mut m, 1, 1)[0]), (2, prefill(&mut m, 2, 1)[0])];
+    assert_eq!(publish(&mut m, 32, &duplicate).unwrap(), CheckpointOutcome::Duplicate);
+    m.release(&duplicate).unwrap();
+    for (g, u) in duplicate {
+        assert_eq!(m.store(g).state(u), Ok(UnitState::Free));
+    }
+
+    let lease = m.store_mut(2).lease(units[1].1, false).unwrap();
+    assert_eq!(m.evictable(1), 0, "a lease on either group keeps the whole checkpoint");
+    assert_eq!(m.evict(1, 1).unwrap(), 0);
+    m.store_mut(2).end_lease(lease).unwrap();
+    assert_eq!(m.evictable(1), 1);
+    assert_eq!(m.evict(KV, 1).unwrap(), 1);
+    for (g, u) in units {
+        assert_eq!(m.store(g).state(u), Ok(UnitState::Free));
+    }
+    assert!(!m.has_checkpoint(&a.path(), 32));
+    assert_eq!(m.stats().checkpoints_evicted_probation, 1);
+}
+
+#[test]
+fn windowed_checkpoint_needs_its_window_pages() {
+    // a 16-token window: restoring at 32 needs the page ending at 32
+    let mut kv = paged("kv", 16);
+    kv["coverage"] = json!({"window": 16});
+    let mut m = manager_with(vec![kv, state(16, None)], EVERY_32);
+    let a = path(48, &[]);
+    let pages = prefill(&mut m, KV, 2);
+    let first = [Published { pos: 16, group: KV, unit: pages[0] }];
+    m.publish(&a.path(), &first, 1).unwrap();
+    let ck = prefill(&mut m, STATE, 2);
+    // the window page is missing: the checkpoint could never be restored
+    assert_eq!(checkpoint(&mut m, &a, 32, ck[0]).unwrap(), CheckpointOutcome::Ignored);
+    // with the page ending at 32 it can
+    m.publish(&a.path(), &[Published { pos: 32, group: KV, unit: pages[1] }], 1).unwrap();
+    assert_eq!(checkpoint(&mut m, &a, 32, ck[1]).unwrap(), CheckpointOutcome::Accepted);
 }

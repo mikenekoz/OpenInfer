@@ -32,6 +32,8 @@ def serve(
     decode_buckets: list[int] | None = None,
     state_units: int | None = None,
     prefix_cache: bool = True,
+    checkpoints_per_request: int = 2,
+    checkpoint_spacing: int = 256,
     device: int = 0,
     max_pending: int = 256,
     timeout: float = 600.0,
@@ -40,7 +42,8 @@ def serve(
     exit code.
 
     - `memory`, `max_seq_len`, `max_tokens`, `max_rows`, `decode_buckets`, `state_units`,
-      `prefix_cache`, `device`: as for `oi.Engine`.
+      `prefix_cache`, `checkpoints_per_request`, `checkpoint_spacing`, `device`: as for
+      `oi.Engine`.
     - `served_model_name`: the `model` clients use (default: the checkpoint directory's name).
     - `sampling_defaults`: `temperature`, `top_p`, `top_k`, `min_p` used when a request does not
       give them; over the checkpoint's `generation_config.json`, over OpenAI's defaults. A graph
@@ -58,6 +61,7 @@ def serve(
         "engine": {
             "memory": memory, "max_seq_len": max_seq_len, "max_tokens": max_tokens, "max_rows": max_rows,
             "decode_buckets": decode_buckets, "state_units": state_units, "prefix_cache": prefix_cache,
+            "checkpoints_per_request": checkpoints_per_request, "checkpoint_spacing": checkpoint_spacing,
             "device": device,
         },
         "serve": {

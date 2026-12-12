@@ -24,6 +24,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             sampling: &SAMPLING,
             pages: vec![&[UnitId(7), UnitId(2)], &[UnitId(4), UnitId(1), UnitId(8)]],
             state: vec![(None, Some(UnitId(5)))],
+            checkpoints: vec![(2, &[UnitId(1)]), (6, &[UnitId(2)])],
         },
         LowerRow {
             tokens: &[19],
@@ -32,6 +33,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             sampling: &SAMPLING,
             pages: vec![&[UnitId(3), UnitId(9), UnitId(1)], &[UnitId(6), UnitId(2), UnitId(5), UnitId(3)]],
             state: vec![(Some(UnitId(8)), None)],
+            checkpoints: vec![],
         },
     ];
     let result = lower(&layout, &rows, None).unwrap();
@@ -50,6 +52,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             ("oi.cache.narrow.write_slots".into(), I32(vec![9, 2, 3, 16, 17, 6])),
             ("oi.cache.ssm.in_slots".into(), I32(vec![-1, 8])),
             ("oi.cache.ssm.out_slots".into(), I32(vec![5, -1])),
+            ("oi.cache.ssm.ckpt_slots".into(), I32(vec![1, -1, -1, -1, 2, -1])),
         ]
     );
 }
@@ -71,27 +74,36 @@ fn row() -> LowerRow<'static> {
         sampling: &SAMPLING,
         pages: vec![&[UnitId(4)]],
         state: vec![(Some(UnitId(0)), Some(UnitId(3)))],
+        checkpoints: vec![],
     }
 }
 
 #[test]
 fn pads_each_added_row_with_one_token_and_unused_cache_slots() {
-    let row = LowerRow { tokens: &[31, 29], start: 0, ..row() };
+    let prefill = LowerRow {
+        tokens: &[31, 29],
+        start: 0,
+        pages: vec![&[UnitId(2)]],
+        state: vec![(None, Some(UnitId(6)))],
+        checkpoints: vec![(2, &[UnitId(5)])],
+        ..row()
+    };
     let pad = Bindings { t: Some(4), b: Some(3), p: Some(7) };
-    let result = lower(&layout(), &[row], Some(pad)).unwrap();
+    let result = lower(&layout(), &[row(), prefill], Some(pad)).unwrap();
     assert_eq!(result.bindings, Bindings { p: None, ..pad });
     assert_eq!(
         result.inputs,
         vec![
-            ("oi.token_ids".into(), I32(vec![31, 29, 0, 0])),
-            ("oi.positions".into(), I32(vec![0, 1, 0, 0])),
-            ("oi.cu_seqlens_q".into(), I32(vec![0, 2, 3, 4])),
-            ("oi.seq_lens".into(), I32(vec![2, 1, 1])),
+            ("oi.token_ids".into(), I32(vec![31, 31, 29, 0])),
+            ("oi.positions".into(), I32(vec![1, 0, 1, 0])),
+            ("oi.cu_seqlens_q".into(), I32(vec![0, 1, 3, 4])),
+            ("oi.seq_lens".into(), I32(vec![2, 2, 1])),
             ("oi.sample_indices".into(), I32(vec![-1, -1, -1])),
-            ("oi.cache.kv.block_table".into(), I32(vec![4, 0, 0, 0, 0, 0])),
-            ("oi.cache.kv.write_slots".into(), I32(vec![8, 9, -1, -1])),
+            ("oi.cache.kv.block_table".into(), I32(vec![4, 0, 2, 0, 0, 0])),
+            ("oi.cache.kv.write_slots".into(), I32(vec![9, 4, 5, -1])),
             ("oi.cache.ssm.in_slots".into(), I32(vec![0, -1, -1])),
-            ("oi.cache.ssm.out_slots".into(), I32(vec![3, -1, -1])),
+            ("oi.cache.ssm.out_slots".into(), I32(vec![3, 6, -1])),
+            ("oi.cache.ssm.ckpt_slots".into(), I32(vec![-1, -1, 5, -1])),
         ]
     );
 }
@@ -135,6 +147,7 @@ fn requires_one_entry_per_layout_group() {
     for (invalid, what, have) in [
         (LowerRow { pages: vec![], ..row() }, "paged", 0),
         (LowerRow { state: vec![(None, None); 2], ..row() }, "state", 2),
+        (LowerRow { checkpoints: vec![(2, &[])], ..row() }, "checkpoint", 0),
     ] {
         let result = lower(&layout(), &[row(), invalid], None);
         assert_eq!(result, Err(LowerError::Groups { row: 1, have, want: 1, what }));

@@ -14,7 +14,7 @@ use openinfer_api::weights::WeightManifest;
 
 use super::device::ExecutorDevice;
 use super::lower::NEXT_IDS;
-use super::sched::Limits;
+use super::sched::{CheckpointPolicy, Limits};
 use super::{Engine, EngineConfig};
 use crate::cache::index::{HashIndex, NoneIndex};
 use crate::cache::manager::KvManager;
@@ -42,6 +42,7 @@ pub struct BuildConfig {
     /// None: 4 * max_rows.
     pub state_units: Option<u32>,
     pub prefix_cache: bool,
+    pub checkpoint_policy: CheckpointPolicy,
     pub device: u32,
 }
 
@@ -106,6 +107,7 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         decode_buckets,
         state_units,
         prefix_cache,
+        checkpoint_policy,
         device,
     } = cfg;
     let vocab_size = vocab_size(&graph, &checkpoint)?;
@@ -153,6 +155,7 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         vocab_size,
         decode_streak: 8,
         namespace: NamespaceKey([0; 32]),
+        checkpoints: checkpoint_policy,
     };
     let engine = Engine::new(config, kv, ExecutorDevice::new(exec).map_err(config_err)?).map_err(config_err)?;
     let exec = engine.device().executor();

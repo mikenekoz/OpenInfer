@@ -10,8 +10,62 @@ from openinfer import _core
 from test_graph import has_gpu, load_example
 
 
+@pytest.fixture
+def empty_checkpoint(tmp_path, monkeypatch):
+    # An op-free graph only runs the compiler's --version probe.
+    monkeypatch.setenv("OPENINFER_NVCC", sys.executable)
+    monkeypatch.setenv("OPENINFER_CUDA_ARCH", "80")
+    (tmp_path / "config.json").write_text('{"vocab_size": 64}')
+    (tmp_path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+    return tmp_path
+
+
 @pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
-def test_sampler_events(tmp_path, monkeypatch):
+def test_checkpoint_hints_and_info(empty_checkpoint):
+    state = oi.CacheGroup.state("state", checkpoint_align=4)
+
+    class Slots(oi.Module):
+        def __init__(self):
+            self.state = state.entry(s=oi.CachePart([1], oi.i32))
+
+        def forward(self, step):
+            return {"oi.next_ids": step.seq_lens, "slots": step.state(state).ckpt_slots}
+
+    graph = oi.trace(Slots(), inputs=oi.StepInputs(max_blocks=0))
+    cfg = dict(memory=1 << 16, max_seq_len=32, max_tokens=32, max_rows=1, state_units=8, decode_buckets=[])
+    engine = oi.Engine(graph, empty_checkpoint, **cfg)
+    req = engine.submit(list(range(14)), 2, checkpoint_hints=[5])
+    assert engine.step() == [(req, 14, None)]
+    slots = engine.last_outputs()["slots"].tolist()
+    assert [t for t, unit in enumerate(slots) if unit >= 0] == [3]
+    assert engine.step() == [(req, 15, "length")]
+    assert engine.last_outputs()["slots"].tolist() == [-1]
+    info = engine.info()
+    assert info["checkpoints_requested"] == info["checkpoints_reserved"] == 1
+    assert info["checkpoints_dropped"] == info["checkpoint_tokens_lost"] == 0
+    assert info["checkpoints_evicted_probation"] == info["checkpoints_evicted_protected"] == 0
+
+    # the placement limits come from the engine's options: none per request, nothing is written
+    engine = oi.Engine(graph, empty_checkpoint, **cfg, checkpoints_per_request=0)
+    engine.submit(list(range(14)), 1, checkpoint_hints=[5])
+    engine.step()
+    assert all(unit < 0 for unit in engine.last_outputs()["slots"].tolist())
+    assert engine.info()["checkpoints_requested"] == 0
+    # spacing: with 4 tokens apart, the hint (4) and the tail (12) are both written
+    engine = oi.Engine(graph, empty_checkpoint, **cfg, checkpoint_spacing=4)
+    engine.submit(list(range(14)), 1, checkpoint_hints=[5])
+    engine.step()
+    assert [t for t, unit in enumerate(engine.last_outputs()["slots"].tolist()) if unit >= 0] == [3, 11]
+
+    ckpt = next(t for t in graph.data["tensors"] if t.get("name") == "oi.cache.state.ckpt_slots")
+    for shape, dtype in [(["B"], "i32"), (["T"], "f32")]:
+        ckpt.update(shape=shape, dtype=dtype)
+        with pytest.raises(ValueError, match=r"ckpt_slots.*i32.*\[T\]"):
+            oi.Engine(graph, empty_checkpoint, **cfg)
+
+
+@pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
+def test_sampler_events(empty_checkpoint):
     class Echo(oi.Module):
         def forward(self, step):
             # Expose the inputs as outputs so the full binding can run without a kernel.
@@ -20,13 +74,8 @@ def test_sampler_events(tmp_path, monkeypatch):
                     "oi.top_logprobs.ids": s.top_logprobs.view(oi.B, 1),
                     "oi.top_logprobs.values": s.min_p.view(oi.B, 1), "seed": s.seed, "top_p": s.top_p}
 
-    # An op-free graph only runs the compiler's --version probe.
-    monkeypatch.setenv("OPENINFER_NVCC", sys.executable)
-    monkeypatch.setenv("OPENINFER_CUDA_ARCH", "80")
-    (tmp_path / "config.json").write_text('{"vocab_size": 64}')
-    (tmp_path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
     graph = oi.trace(Echo(), inputs=oi.StepInputs(max_blocks=0))
-    engine = oi.Engine(graph, tmp_path, memory=1 << 16, max_seq_len=8, max_tokens=8, max_rows=2,
+    engine = oi.Engine(graph, empty_checkpoint, memory=1 << 16, max_seq_len=8, max_tokens=8, max_rows=2,
                        decode_buckets=[])
 
     def submit():

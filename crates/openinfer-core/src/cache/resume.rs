@@ -33,8 +33,8 @@ use super::UnitId;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateRestore {
-    /// From a state checkpoint, taken every `every` tokens (a multiple of each state group's
-    /// `checkpoint_align`).
+    /// From a state checkpoint. The configured interval must be a positive multiple of
+    /// each state's alignment. Placement uses the legal grid from `checkpoint_stride()`.
     FromCheckpoint { every: u32 },
     /// Recomputed by the replay graph from the per-token data of the group it derives from.
     Replay,
@@ -70,6 +70,7 @@ pub struct RestoreRules {
     restore: StateRestore,
     base_block_size: u32,
     step: u32,
+    checkpoint_stride: Option<u32>,
     groups: Vec<GroupRule>,
 }
 
@@ -84,6 +85,7 @@ impl RestoreRules {
 
         let base_block_size = spec.base_block_size();
         let mut step = base_block_size;
+        let mut state_alignment = None;
         let mut groups = Vec::with_capacity(spec.groups().len());
         for (group, is_source) in spec.groups().iter().zip(sources) {
             let rule = match group.kind {
@@ -103,6 +105,7 @@ impl RestoreRules {
                                 align: checkpoint_align,
                             });
                         }
+                        state_alignment = Some(lcm(state_alignment.unwrap_or(1), checkpoint_align));
                         GroupRule::Checkpoint
                     }
                     StateRestore::Replay => {
@@ -115,22 +118,18 @@ impl RestoreRules {
             };
             groups.push(rule);
         }
-        Ok(Self { restore, base_block_size, step, groups })
+        let checkpoint_stride = state_alignment.map(|align| lcm(step, align));
+        Ok(Self { restore, base_block_size, step, checkpoint_stride, groups })
     }
 
     pub fn restore(&self) -> StateRestore {
         self.restore
     }
 
-    /// Where checkpoints are taken: the multiples of `every` that are also resume points.
+    /// Legal checkpoint positions are multiples of every state alignment and active page size.
     /// `None` without checkpoints (`Replay`, or no state group).
     pub fn checkpoint_stride(&self) -> Option<u32> {
-        match self.restore {
-            StateRestore::FromCheckpoint { every } if self.groups.contains(&GroupRule::Checkpoint) => {
-                Some(lcm(every, self.step))
-            }
-            _ => None,
-        }
+        self.checkpoint_stride
     }
 
     pub fn base_block_size(&self) -> u32 {
@@ -182,6 +181,8 @@ pub enum GroupResume {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recipe {
     pub len: Pos,
+    /// Deepest boundary at or before the cap covered by all active paged groups.
+    pub kv_match: Pos,
     pub groups: Vec<GroupResume>,
 }
 
@@ -198,22 +199,41 @@ pub fn best_resume(
     live: ReplayBase,
 ) -> Recipe {
     let end = boundaries.partition_point(|&pos| pos <= cap);
-    boundaries[..end]
-        .iter()
-        .rev()
-        .copied()
-        .filter(|pos| pos.is_multiple_of(rules.step))
-        .chain(std::iter::once(0))
-        .find_map(|pos| recipe_at(rules, pos, unit_at, live))
-        .expect("position zero always has a recipe")
+    let mut kv_match = None;
+    for len in
+        boundaries[..end].iter().rev().copied().filter(|pos| pos.is_multiple_of(rules.step)).chain(std::iter::once(0))
+    {
+        let has_checkpoints = len == 0
+            || rules
+                .groups
+                .iter()
+                .enumerate()
+                .all(|(g, rule)| *rule != GroupRule::Checkpoint || unit_at(len, g).is_some());
+        if kv_match.is_some() && !has_checkpoints {
+            continue;
+        }
+        if let Some(groups) = groups_at(rules, len, unit_at, live) {
+            let depth = *kv_match.get_or_insert_with(|| {
+                if groups.iter().any(|g| matches!(g, GroupResume::Pages { .. })) {
+                    len
+                } else {
+                    0
+                }
+            });
+            if has_checkpoints {
+                return Recipe { len, kv_match: depth, groups };
+            }
+        }
+    }
+    unreachable!("position zero always has a recipe")
 }
 
-fn recipe_at(
+fn groups_at(
     rules: &RestoreRules,
     len: Pos,
     unit_at: &dyn Fn(Pos, GroupId) -> Option<UnitId>,
     live: ReplayBase,
-) -> Option<Recipe> {
+) -> Option<Vec<GroupResume>> {
     let (base, base_pos) = match live {
         ReplayBase::Live(pos) if pos <= len => (live, pos),
         _ => (ReplayBase::Initial, 0),
@@ -230,16 +250,23 @@ fn recipe_at(
                 GroupResume::Pages { group, pages }
             }
             GroupRule::Checkpoint => {
-                let unit = if len == 0 { None } else { Some(unit_at(len, group)?) };
+                let unit = if len == 0 { None } else { unit_at(len, group) };
                 GroupResume::Checkpoint { group, unit }
             }
             GroupRule::Replay { source } => GroupResume::Replay { group, base, source },
         });
     }
-    Some(Recipe { len, groups })
+    Some(groups)
 }
 
-fn required_pages(len: Pos, block_size: u32, coverage: Coverage, replay_start: Pos) -> impl Iterator<Item = u32> {
+/// The page indices a paged group needs present to continue after `len` tokens (page k ends at
+/// `(k + 1) * block_size`): the one rule both restoring and publishing a checkpoint use.
+pub(super) fn required_pages(
+    len: Pos,
+    block_size: u32,
+    coverage: Coverage,
+    replay_start: Pos,
+) -> impl Iterator<Item = u32> {
     let (sink, window_start) = match coverage {
         Coverage::AllPast => (0, 0),
         Coverage::Window { past } => (0, len.saturating_sub(past)),

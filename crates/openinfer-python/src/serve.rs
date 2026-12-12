@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use openinfer_core::engine::build::{build_engine, BuildConfig};
+use openinfer_core::engine::CheckpointPolicy;
 use openinfer_server::http::{serve, ServeConfig};
 use openinfer_server::protocol::SamplingDefaults;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -34,6 +35,8 @@ struct EngineConfig {
     decode_buckets: Option<Vec<i64>>,
     state_units: Option<u32>,
     prefix_cache: bool,
+    checkpoints_per_request: u32,
+    checkpoint_spacing: u32,
     device: u32,
 }
 
@@ -67,6 +70,10 @@ pub fn serve_worker(py: Python<'_>, config: &str) -> PyResult<()> {
         decode_buckets: e.decode_buckets,
         state_units: e.state_units,
         prefix_cache: e.prefix_cache,
+        checkpoint_policy: CheckpointPolicy {
+            max_per_request: e.checkpoints_per_request,
+            min_spacing: e.checkpoint_spacing,
+        },
         device: e.device,
     };
     let s = cfg.serve;

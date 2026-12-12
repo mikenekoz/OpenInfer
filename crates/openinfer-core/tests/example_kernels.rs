@@ -757,7 +757,7 @@ fn engine_batches_and_caches_like_single_requests() {
     use openinfer_core::cache::CachePools;
     use openinfer_core::engine::device::ExecutorDevice;
     use openinfer_core::engine::sched::Limits;
-    use openinfer_core::engine::{Engine, EngineConfig, NewRequest};
+    use openinfer_core::engine::{CheckpointPolicy, Engine, EngineConfig, NewRequest};
     use openinfer_core::exec::{ExecConfig, Executor};
     use openinfer_core::graph::resolve_ops;
 
@@ -830,6 +830,7 @@ fn engine_batches_and_caches_like_single_requests() {
             max_seq_len: (M * BS) as u32,
             decode_streak: 3,
             namespace: NamespaceKey([3; 32]),
+            checkpoints: CheckpointPolicy::default(),
         };
         Engine::new(cfg, kv, ExecutorDevice::new(exec).unwrap()).unwrap()
     };

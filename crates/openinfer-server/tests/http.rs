@@ -14,7 +14,7 @@ use openinfer_core::api::{cache::CacheSpec, graph::Bindings, prefix::NamespaceKe
 use openinfer_core::cache::{index::NoneIndex, manager::KvManager, resume::StateRestore, CachePools};
 use openinfer_core::device::DeviceArena;
 use openinfer_core::engine::lower::{HostInput, Lowered, CU_SEQLENS_Q, TOKEN_IDS};
-use openinfer_core::engine::{sched::Limits, Device, Engine, EngineConfig, EngineError, StepResult};
+use openinfer_core::engine::{sched::Limits, CheckpointPolicy, Device, Engine, EngineConfig, EngineError, StepResult};
 use openinfer_server::http::{ServeConfig, Server};
 use openinfer_server::protocol::SamplingDefaults;
 use serde_json::{json, Value};
@@ -109,6 +109,7 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>) -> Option<(Router, us
             max_seq_len: MAX_SEQ_LEN,
             decode_streak: 4,
             namespace: NamespaceKey([0; 32]),
+            checkpoints: CheckpointPolicy::default(),
         };
         Engine::new(cfg, kv, device).map_err(|e| e.to_string())
     })

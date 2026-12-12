@@ -47,7 +47,7 @@ fn larger_pages_skip_partial_boundaries() {
     for (cap, len, expected) in [(16, 0, &[][..]), (48, 32, &[(0, 1)][..]), (64, 64, &[(0, 1), (1, 2)][..])] {
         assert_eq!(
             resume(&rules, cap, ReplayBase::Initial, &[&[32, 64]]),
-            Recipe { len, groups: vec![pages(0, expected)] }
+            Recipe { len, kv_match: len, groups: vec![pages(0, expected)] }
         );
     }
 }
@@ -76,16 +76,16 @@ fn only_active_page_sizes_contribute_to_step() {
 fn checkpoints_and_kv_must_both_be_present() {
     let rules = RestoreRules::new(&hybrid(), StateRestore::FromCheckpoint { every: 32 }).unwrap();
     let checkpoints = &[32, 96];
-    let check = |kv: &[Pos], len, unit, expected: &[(u32, u32)]| {
+    let check = |kv: &[Pos], len, kv_match, unit, expected: &[(u32, u32)]| {
         assert_eq!(
             resume(&rules, 96, ReplayBase::Initial, &[checkpoints, &[], kv]),
-            Recipe { len, groups: vec![GroupResume::Checkpoint { group: 0, unit }, pages(2, expected)] }
+            Recipe { len, kv_match, groups: vec![GroupResume::Checkpoint { group: 0, unit }, pages(2, expected)] }
         );
     };
-    check(&[32, 64, 96], 96, Some(UnitId(2)), &[(0, 1), (1, 2), (2, 3)]);
-    check(&[32, 64], 32, Some(UnitId(1)), &[(0, 1)]);
-    check(&[32, 96], 32, Some(UnitId(1)), &[(0, 1)]);
-    check(&[64, 96], 0, None, &[]);
+    check(&[32, 64, 96], 96, 96, Some(UnitId(2)), &[(0, 1), (1, 2), (2, 3)]);
+    check(&[32, 64], 32, 64, Some(UnitId(1)), &[(0, 1)]);
+    check(&[32, 96], 32, 32, Some(UnitId(1)), &[(0, 1)]);
+    check(&[64, 96], 0, 0, None, &[]);
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn a_gap_can_age_out_of_a_window() {
     for (cap, len, expected) in [(48, 16, &[(0, 1)][..]), (64, 64, &[(2, 2), (3, 3)][..])] {
         assert_eq!(
             resume(&rules, cap, ReplayBase::Initial, &[&[16, 48, 64]]),
-            Recipe { len, groups: vec![pages(0, expected)] }
+            Recipe { len, kv_match: len, groups: vec![pages(0, expected)] }
         );
     }
 }
@@ -103,7 +103,10 @@ fn a_gap_can_age_out_of_a_window() {
 fn sink_and_window_require_the_union_of_overlapping_pages() {
     let rules = kv_rules(16, json!({"sink_and_window": [17, 17]}));
     let check = |cap, kv: &[Pos], len, expected: &[(u32, u32)]| {
-        assert_eq!(resume(&rules, cap, ReplayBase::Initial, &[kv]), Recipe { len, groups: vec![pages(0, expected)] });
+        assert_eq!(
+            resume(&rules, cap, ReplayBase::Initial, &[kv]),
+            Recipe { len, kv_match: len, groups: vec![pages(0, expected)] }
+        );
     };
     check(96, &[16, 32, 80, 96], 96, &[(0, 1), (1, 2), (4, 3), (5, 4)]);
     check(48, &[16, 32, 48], 48, &[(0, 1), (1, 2), (2, 3)]);
@@ -122,7 +125,11 @@ fn replay_extends_page_coverage_from_the_base_of_each_candidate() {
     let check = |live, input: &[Pos], len, base, expected: &[(u32, u32)]| {
         assert_eq!(
             resume(&rules, 64, live, &[input, &[]]),
-            Recipe { len, groups: vec![pages(0, expected), GroupResume::Replay { group: 1, base, source: 0 }] }
+            Recipe {
+                len,
+                kv_match: len,
+                groups: vec![pages(0, expected), GroupResume::Replay { group: 1, base, source: 0 }]
+            }
         );
     };
     check(Initial, &[16, 32, 48, 64], 64, Initial, &[(0, 1), (1, 2), (2, 3), (3, 4)]);
@@ -159,8 +166,8 @@ fn checkpoint_stride() {
         CacheSpec::from_json(&s.to_string()).unwrap()
     };
     let every = |n| StateRestore::FromCheckpoint { every: n };
-    assert_eq!(RestoreRules::new(&spec(16), every(48)).unwrap().checkpoint_stride(), Some(48));
+    assert_eq!(RestoreRules::new(&spec(16), every(48)).unwrap().checkpoint_stride(), Some(16));
     // checkpoints must also be resume points: multiples of the 32-token pages
-    assert_eq!(RestoreRules::new(&spec(32), every(48)).unwrap().checkpoint_stride(), Some(96));
+    assert_eq!(RestoreRules::new(&spec(32), every(48)).unwrap().checkpoint_stride(), Some(32));
     assert_eq!(RestoreRules::new(&spec(16), every(48)).unwrap().restore(), every(48));
 }

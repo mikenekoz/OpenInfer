@@ -51,7 +51,7 @@ pub struct ResumePlan {
     pub held: Vec<(GroupId, UnitId)>,
 }
 
-/// One unit to publish: the page ending at `pos`, or the checkpoint at `pos`.
+/// One sealed page ending at `pos`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Published {
     pub pos: Pos,
@@ -70,19 +70,51 @@ pub enum PublishOutcome {
     Ignored,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CheckpointTier {
+    Probation,
+    Protected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointOutcome {
+    Accepted,
+    Duplicate,
+    Ignored,
+}
+
+/// State groups are restored and evicted together at one boundary.
+#[derive(Debug)]
+struct Checkpoint {
+    units: Vec<(GroupId, UnitId)>,
+    tier: CheckpointTier,
+    last_restore: Option<Tick>,
+    /// Break ties between checkpoints that have never been restored.
+    published: Tick,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub boundaries: usize,
     /// Units attached to boundaries.
     pub cached_units: usize,
+    pub checkpoints_evicted_probation: u64,
+    pub checkpoints_evicted_protected: u64,
 }
 
 #[derive(Debug)]
 struct Record {
     parent: Option<BoundaryId>,
     children: u32,
-    units: Vec<(GroupId, UnitId)>,
+    pages: Vec<(GroupId, UnitId)>,
+    checkpoint: Option<Checkpoint>,
     last_used: Tick,
+}
+
+impl Record {
+    fn units(&self) -> impl Iterator<Item = &(GroupId, UnitId)> {
+        self.pages.iter().chain(self.checkpoint.iter().flat_map(|c| &c.units))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +132,8 @@ pub struct KvManager {
     free_slots: Vec<u32>,
     /// Every unit attached to a boundary.
     cached: HashSet<(GroupId, UnitId)>,
+    evicted_probation: u64,
+    evicted_protected: u64,
 }
 
 impl KvManager {
@@ -108,7 +142,17 @@ impl KvManager {
         let spec = pools.spec().clone();
         let rules = RestoreRules::new(&spec, restore)?;
         let stores = pools.pools().iter().map(|p| p.store()).collect();
-        Ok(Self { spec, rules, stores, index, slots: Vec::new(), free_slots: Vec::new(), cached: HashSet::new() })
+        Ok(Self {
+            spec,
+            rules,
+            stores,
+            index,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            cached: HashSet::new(),
+            evicted_probation: 0,
+            evicted_protected: 0,
+        })
     }
 
     pub fn spec(&self) -> &CacheSpec {
@@ -122,6 +166,10 @@ impl KvManager {
     /// Whether request paths must compute block keys for the index.
     pub fn needs_block_keys(&self) -> bool {
         self.index.needs_block_keys()
+    }
+
+    pub fn prefix_cache_enabled(&self) -> bool {
+        self.index.enabled()
     }
 
     pub fn store(&self, group: GroupId) -> &BlockStore {
@@ -139,9 +187,12 @@ impl KvManager {
     }
 
     pub fn stats(&self) -> CacheStats {
-        let records = self.slots.iter().filter_map(|s| s.record.as_ref());
-        let (boundaries, cached_units) = records.fold((0, 0), |(b, u), r| (b + 1, u + r.units.len()));
-        CacheStats { boundaries, cached_units }
+        CacheStats {
+            boundaries: self.index.len(),
+            cached_units: self.cached.len(),
+            checkpoints_evicted_probation: self.evicted_probation,
+            checkpoints_evicted_protected: self.evicted_protected,
+        }
     }
 
     /// Where `path` could resume, at most `cap` tokens in. Changes nothing.
@@ -171,14 +222,7 @@ impl KvManager {
         }
         held.sort_unstable();
         held.dedup();
-        for (i, &(g, u)) in held.iter().enumerate() {
-            if let Err(e) = self.stores[g].retain(u) {
-                for &(g, u) in &held[..i] {
-                    self.stores[g].release(u).expect("retained just above");
-                }
-                return Err(e.into());
-            }
-        }
+        self.retain_all(&held)?;
         for &(pos, id) in &hits {
             if pos <= recipe.len {
                 self.record_mut(id).last_used = now;
@@ -195,10 +239,7 @@ impl KvManager {
         Ok(())
     }
 
-    /// Attach sealed units of `path` to the cache, in any order. Call only after the GPU work
-    /// that wrote them completed (on every rank). The caller keeps its own references. A
-    /// checkpoint is attached only if every all-past page group has every page before it, so the
-    /// cache never keeps a checkpoint nothing can resume from.
+    /// Publish sealed pages of `path` after GPU completion. The caller keeps its own references.
     pub fn publish(
         &mut self,
         path: &PrefixPath<'_>,
@@ -206,7 +247,7 @@ impl KvManager {
         now: Tick,
     ) -> Result<Vec<PublishOutcome>, CacheError> {
         let mut order: Vec<usize> = (0..units.len()).collect();
-        order.sort_by_key(|&i| (units[i].pos, self.is_state(units[i].group)));
+        order.sort_by_key(|&i| units[i].pos);
         let mut out = vec![PublishOutcome::Ignored; units.len()];
         for i in order {
             out[i] = self.publish_one(path, units[i], now)?;
@@ -216,48 +257,21 @@ impl KvManager {
 
     fn publish_one(&mut self, path: &PrefixPath<'_>, p: Published, now: Tick) -> Result<PublishOutcome, CacheError> {
         let group = &self.spec.groups()[p.group];
-        // where this group's units can be used from: a page ends at a multiple of its block
-        // size; a checkpoint sits where a request can resume (best_resume tries only multiples
-        // of the step)
-        let at = match (self.rules.groups()[p.group], &group.kind) {
-            (GroupRule::Pages { block_size, .. }, _) => block_size,
-            (GroupRule::Checkpoint, &GroupKind::State { checkpoint_align, .. }) => {
-                lcm(checkpoint_align, self.rules.step())
-            }
-            _ => {
-                return Err(CacheError::Publish(format!(
-                    "group {:?}: nothing of it is cached in this restore mode",
-                    group.name
-                )))
-            }
+        let GroupRule::Pages { block_size, .. } = self.rules.groups()[p.group] else {
+            return Err(CacheError::Publish(format!("group {:?}: no pages cached in this restore mode", group.name)));
         };
-        if p.pos == 0 || !p.pos.is_multiple_of(at) {
-            return Err(CacheError::Publish(format!(
-                "group {:?}: no unit at position {} (units are at multiples of {at})",
-                group.name, p.pos
-            )));
-        }
-        if p.pos as usize > path.tokens.len() {
-            // checked before any boundary is created on the way to it
-            let (have, keys) = (path.tokens.len(), path.block_keys.len());
-            return Err(PrefixError::PastPath { pos: p.pos, have, keys }.into());
-        }
-        if self.stores[p.group].state(p.unit)? != UnitState::Sealed {
-            return Err(CacheError::Publish(format!("group {:?}: unit {} is not sealed", group.name, p.unit.0)));
-        }
-        if self.is_state(p.group) && !self.pages_complete(path, p.pos) {
-            return Ok(PublishOutcome::Ignored);
-        }
+        self.check_position(path, p.pos, block_size, &group.name)?;
+        self.check_sealed(p.group, p.unit)?;
         // the cache's reference first: if the unit cannot be held, no boundary is created
         self.stores[p.group].retain(p.unit)?;
         let outcome = match self.boundary(path, p.pos, now) {
             Ok(Some(id)) => {
                 let record = self.record_mut(id);
                 record.last_used = now;
-                match record.units.iter().find(|(g, _)| *g == p.group) {
+                match record.pages.iter().find(|(g, _)| *g == p.group) {
                     Some(&(_, existing)) => PublishOutcome::Duplicate(existing),
                     None => {
-                        record.units.push((p.group, p.unit));
+                        record.pages.push((p.group, p.unit));
                         self.cached.insert((p.group, p.unit));
                         PublishOutcome::Accepted
                     }
@@ -275,14 +289,113 @@ impl KvManager {
         Ok(outcome)
     }
 
+    /// Whether this path already has a checkpoint at exactly `pos`. Changes no recency.
+    pub fn has_checkpoint(&self, path: &PrefixPath<'_>, pos: Pos) -> bool {
+        self.exact_boundary(path, pos).is_some_and(|id| self.record(id).checkpoint.is_some())
+    }
+
+    /// Record a completed step that consumed the checkpoint. A probe, a rolled-back
+    /// acquisition, and passing through this boundary on the way to another leave it alone.
+    pub fn record_checkpoint_restore(&mut self, path: &PrefixPath<'_>, pos: Pos, now: Tick) {
+        let id = self.exact_boundary(path, pos).expect("a held checkpoint has a boundary");
+        let c = self.record_mut(id).checkpoint.as_mut().expect("the restored checkpoint is held");
+        c.last_restore = Some(now);
+        c.tier = CheckpointTier::Protected;
+    }
+
+    /// Publish one complete checkpoint. Supply every checkpoint group's sealed unit in spec
+    /// order. The cache acquires a reference to each on success; the caller keeps its own.
+    pub fn publish_checkpoint(
+        &mut self,
+        path: &PrefixPath<'_>,
+        pos: Pos,
+        units: &[(GroupId, UnitId)],
+        tier: CheckpointTier,
+        now: Tick,
+    ) -> Result<CheckpointOutcome, CacheError> {
+        let stride =
+            self.rules.checkpoint_stride().ok_or_else(|| CacheError::Publish("checkpoints disabled".into()))?;
+        self.check_position(path, pos, stride, "checkpoint")?;
+        let expected = self
+            .rules
+            .groups()
+            .iter()
+            .enumerate()
+            .filter_map(|(g, rule)| (*rule == GroupRule::Checkpoint).then_some(g));
+        if !expected.eq(units.iter().map(|&(g, _)| g)) {
+            return Err(CacheError::Publish("expected one unit per checkpoint group in spec order".into()));
+        }
+        for &(g, u) in units {
+            self.check_sealed(g, u)?;
+        }
+        if !self.pages_complete(path, pos) {
+            return Ok(CheckpointOutcome::Ignored);
+        }
+
+        self.retain_all(units)?;
+        let outcome = match self.boundary(path, pos, now) {
+            Ok(Some(id)) => {
+                let r = self.record_mut(id);
+                r.last_used = now;
+                if r.checkpoint.is_some() {
+                    CheckpointOutcome::Duplicate
+                } else {
+                    r.checkpoint = Some(Checkpoint { units: units.to_vec(), tier, last_restore: None, published: now });
+                    self.cached.extend(units);
+                    return Ok(CheckpointOutcome::Accepted);
+                }
+            }
+            Ok(None) => CheckpointOutcome::Ignored,
+            Err(e) => {
+                self.release(units)?;
+                return Err(e);
+            }
+        };
+        self.release(units)?;
+        Ok(outcome)
+    }
+
+    fn retain_all(&mut self, units: &[(GroupId, UnitId)]) -> Result<(), CacheError> {
+        for (i, &(g, u)) in units.iter().enumerate() {
+            if let Err(e) = self.stores[g].retain(u) {
+                self.release(&units[..i])?;
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_position(&self, path: &PrefixPath<'_>, pos: Pos, stride: Pos, name: &str) -> Result<(), CacheError> {
+        if pos == 0 || !pos.is_multiple_of(stride) {
+            return Err(CacheError::Publish(format!(
+                "group {name:?}: no unit at position {pos} (units are at multiples of {stride})"
+            )));
+        }
+        if pos as usize > path.tokens.len() {
+            return Err(PrefixError::PastPath { pos, have: path.tokens.len(), keys: path.block_keys.len() }.into());
+        }
+        Ok(())
+    }
+
+    fn check_sealed(&self, group: GroupId, unit: UnitId) -> Result<(), CacheError> {
+        if self.stores[group].state(unit)? != UnitState::Sealed {
+            return Err(CacheError::Publish(format!(
+                "group {:?}: unit {} is not sealed",
+                self.spec.groups()[group].name,
+                unit.0
+            )));
+        }
+        Ok(())
+    }
+
+    fn exact_boundary(&self, path: &PrefixPath<'_>, pos: Pos) -> Option<BoundaryId> {
+        self.hits(path, pos).last().and_then(|&(p, id)| (p == pos).then_some(id))
+    }
+
     /// How many units of `group` `evict(group, u32::MAX)` would free right now. Changes nothing.
     pub fn evictable(&self, group: GroupId) -> u32 {
         if self.is_state(group) {
-            return self
-                .live_records()
-                .flat_map(|(_, r)| &r.units)
-                .filter(|&&(g, u)| g == group && self.only_cached(g, u))
-                .count() as u32;
+            return self.evictable_checkpoints(group, CheckpointTier::Protected);
         }
 
         // With no eviction limit, leaf order does not affect which parents become leaves.
@@ -298,10 +411,10 @@ impl KvManager {
         let mut freed = 0;
         while let Some(id) = leaves.pop() {
             let r = self.record(id);
-            if !r.units.iter().all(|&(g, u)| self.only_cached(g, u)) || !self.on_path(id, group) {
+            if !r.units().all(|&(g, u)| self.only_cached(g, u)) || !self.on_path(id, group) {
                 continue;
             }
-            freed += u32::from(r.units.iter().any(|&(g, _)| g == group));
+            freed += u32::from(r.pages.iter().any(|&(g, _)| g == group));
             if let Some(parent) = r.parent {
                 let remaining = &mut children[parent.index as usize];
                 *remaining -= 1;
@@ -317,25 +430,7 @@ impl KvManager {
     pub fn evict(&mut self, group: GroupId, want: u32) -> Result<u32, CacheError> {
         let mut freed = 0;
         if self.is_state(group) {
-            // checkpoints can go one by one, oldest first
-            let mut found: Vec<(Tick, BoundaryId, UnitId)> = self
-                .live_records()
-                .flat_map(|(id, r)| {
-                    r.units.iter().filter(|(g, _)| *g == group).map(move |&(_, u)| (r.last_used, id, u))
-                })
-                .filter(|&(_, _, u)| self.only_cached(group, u))
-                .collect();
-            found.sort_unstable();
-            for (_, id, u) in found {
-                if freed >= want {
-                    break;
-                }
-                self.record_mut(id).units.retain(|&(g, _)| g != group);
-                self.cached.remove(&(group, u));
-                freed += self.stores[group].release(u)? as u32;
-                self.forget_empty_leaves(id)?;
-            }
-            return Ok(freed);
+            return self.evict_checkpoints(group, want, CheckpointTier::Protected);
         }
         // pages go with their whole leaf boundary, least recently used first; only paths with a
         // unit of `group` are touched
@@ -344,14 +439,15 @@ impl KvManager {
         while freed < want {
             let Some(Reverse((_, id))) = leaves.pop() else { break };
             let record = self.record(id);
-            if !record.units.iter().all(|&(g, u)| self.only_cached(g, u)) {
+            if !record.units().all(|&(g, u)| self.only_cached(g, u)) {
                 continue; // a request still uses it: dropping it would free nothing
             }
             if !self.on_path(id, group) {
                 continue; // no unit of `group` here or before: dropping it would not lead to one
             }
             let parent = record.parent;
-            for (g, u) in std::mem::take(&mut self.record_mut(id).units) {
+            self.drop_checkpoint(id)?;
+            for (g, u) in std::mem::take(&mut self.record_mut(id).pages) {
                 self.cached.remove(&(g, u));
                 let now_free = self.stores[g].release(u)?;
                 if g == group && now_free {
@@ -369,6 +465,52 @@ impl KvManager {
         Ok(freed)
     }
 
+    /// Checkpoints eligible to make room for a new checkpoint in `tier`.
+    pub fn evictable_checkpoints(&self, group: GroupId, tier: CheckpointTier) -> u32 {
+        self.checkpoint_candidates(group, tier).count() as u32
+    }
+
+    /// Evict whole checkpoints in tier order, then by their own restore recency.
+    pub fn evict_checkpoints(&mut self, group: GroupId, want: u32, tier: CheckpointTier) -> Result<u32, CacheError> {
+        let mut found: Vec<_> = self.checkpoint_candidates(group, tier).collect();
+        found.sort_unstable();
+        found.truncate(want as usize);
+        let freed = found.len() as u32;
+        for (_, _, _, id) in found {
+            self.drop_checkpoint(id)?;
+            self.forget_empty_leaves(id)?;
+        }
+        Ok(freed)
+    }
+
+    fn checkpoint_candidates(
+        &self,
+        group: GroupId,
+        max_tier: CheckpointTier,
+    ) -> impl Iterator<Item = (CheckpointTier, Option<Tick>, Tick, BoundaryId)> + '_ {
+        self.live_records().filter_map(move |(id, r)| {
+            let c = r.checkpoint.as_ref()?;
+            (c.tier <= max_tier
+                && c.units.iter().any(|&(g, _)| g == group)
+                && c.units.iter().all(|&(g, u)| self.only_cached(g, u)))
+            .then_some((c.tier, c.last_restore, c.published, id))
+        })
+    }
+
+    fn drop_checkpoint(&mut self, id: BoundaryId) -> Result<(), CacheError> {
+        if let Some(c) = self.record_mut(id).checkpoint.take() {
+            for (g, u) in c.units {
+                self.cached.remove(&(g, u));
+                self.stores[g].release(u)?;
+            }
+            match c.tier {
+                CheckpointTier::Probation => self.evicted_probation += 1,
+                CheckpointTier::Protected => self.evicted_protected += 1,
+            }
+        }
+        Ok(())
+    }
+
     // ---------------------------------------------------------------------------------------
 
     fn is_state(&self, group: GroupId) -> bool {
@@ -379,7 +521,7 @@ impl KvManager {
     fn on_path(&self, mut id: BoundaryId, group: GroupId) -> bool {
         loop {
             let r = self.record(id);
-            if r.units.iter().any(|&(g, _)| g == group) {
+            if r.pages.iter().any(|&(g, _)| g == group) {
                 return true;
             }
             match r.parent {
@@ -405,23 +547,25 @@ impl KvManager {
         let positions: Vec<Pos> = hits.iter().map(|&(p, _)| p).collect();
         let unit_at = |pos: Pos, group: GroupId| -> Option<UnitId> {
             let i = positions.binary_search(&pos).ok()?;
-            self.record(hits[i].1).units.iter().find(|(g, _)| *g == group).map(|&(_, u)| u)
+            self.record(hits[i].1).units().find(|(g, _)| *g == group).map(|&(_, u)| u)
         };
         best_resume(&self.rules, cap, &positions, &unit_at, live)
     }
 
-    /// Every all-past page group has every page before `pos` on `path` (`pos` is a multiple of
-    /// every page size: checkpoints sit at multiples of the step).
+    /// Whether every page a restore at `pos` needs is cached (`best_resume`'s rule, through
+    /// `required_pages`, for every coverage). `pos` is a multiple of every page size:
+    /// checkpoints sit at multiples of the step.
     fn pages_complete(&self, path: &PrefixPath<'_>, pos: Pos) -> bool {
-        use openinfer_api::cache::Coverage;
         let hits = self.hits(path, pos);
         let positions: Vec<Pos> = hits.iter().map(|&(p, _)| p).collect();
         self.rules.groups().iter().enumerate().all(|(g, rule)| match *rule {
-            GroupRule::Pages { block_size, coverage: Coverage::AllPast, .. } => (1..=pos / block_size).all(|k| {
-                positions
-                    .binary_search(&(k * block_size))
-                    .is_ok_and(|i| self.record(hits[i].1).units.iter().any(|(x, _)| *x == g))
-            }),
+            GroupRule::Pages { block_size, coverage, .. } => {
+                super::resume::required_pages(pos, block_size, coverage, pos).all(|k| {
+                    positions
+                        .binary_search(&((k + 1) * block_size))
+                        .is_ok_and(|i| self.record(hits[i].1).pages.iter().any(|(x, _)| *x == g))
+                })
+            }
             _ => true,
         })
     }
@@ -441,7 +585,7 @@ impl KvManager {
             let id = self.alloc_slot();
             match self.index.intern(path, at, id)? {
                 InternOutcome::Inserted => {
-                    let record = Record { parent, children: 0, units: Vec::new(), last_used: now };
+                    let record = Record { parent, children: 0, pages: Vec::new(), checkpoint: None, last_used: now };
                     self.slots[id.index as usize].record = Some(record);
                     if let Some(p) = parent {
                         self.record_mut(p).children += 1;
@@ -465,7 +609,7 @@ impl KvManager {
     fn forget_empty_leaves(&mut self, mut id: BoundaryId) -> Result<(), CacheError> {
         loop {
             let r = self.record(id);
-            if r.children > 0 || !r.units.is_empty() {
+            if r.children > 0 || !r.pages.is_empty() || r.checkpoint.is_some() {
                 return Ok(());
             }
             let parent = r.parent;
@@ -481,7 +625,7 @@ impl KvManager {
         self.index.forget(id)?;
         let slot = &mut self.slots[id.index as usize];
         let record = slot.record.take().expect("live boundary");
-        debug_assert!(record.units.is_empty() && record.children == 0);
+        debug_assert!(record.pages.is_empty() && record.checkpoint.is_none() && record.children == 0);
         slot.generation += 1;
         self.free_slots.push(id.index);
         if let Some(p) = record.parent {
@@ -515,14 +659,6 @@ impl KvManager {
         debug_assert_eq!(slot.generation, id.generation);
         slot.record.as_mut().expect("live boundary")
     }
-}
-
-fn lcm(a: u32, b: u32) -> u32 {
-    let (mut x, mut y) = (a, b);
-    while y != 0 {
-        (x, y) = (y, x % y);
-    }
-    a / x * b
 }
 
 impl std::fmt::Debug for KvManager {

@@ -1,10 +1,11 @@
 //! The engine against a reference device that executes the framework-defined inputs on the CPU:
 //! it writes tokens where `write_slots` say, reads every past token back through `block_table`,
-//! and carries a running hash of all tokens through `in_slots` / `out_slots`. Its next token
-//! depends on the whole sequence, so any wrong block table, write slot, prefix reuse, checkpoint
-//! fork, padding row or preemption shows up as a token different from [`oracle`].
+//! and carries a running hash of all tokens through `in_slots` / `out_slots`. After each token
+//! it saves the hash into the unit in `ckpt_slots`, if requested. Its next token depends on the
+//! whole sequence, so a wrong checkpoint or KV restore changes the output relative to [`oracle`].
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use openinfer_api::cache::CacheSpec;
 use openinfer_api::graph::Bindings;
@@ -15,12 +16,19 @@ use crate::cache::index::{HashIndex, NoneIndex};
 use crate::cache::CachePools;
 use crate::device::DeviceArena;
 use crate::engine::lower::{
-    cache_input, HostInput, CU_SEQLENS_Q, SAMPLE_INDICES, SEED, SEQ_LENS, TEMPERATURE, TOKEN_IDS, TOP_LOGPROBS,
+    cache_input, HostInput, CU_SEQLENS_Q, POSITIONS, SAMPLE_INDICES, SEED, SEQ_LENS, TEMPERATURE, TOKEN_IDS,
+    TOP_LOGPROBS,
 };
 
 const VOCAB: u64 = 1000;
 const BLOCK: u32 = 4;
-const MAX_BLOCKS: u32 = 16; // 64 tokens
+
+#[derive(Clone, Copy)]
+struct RefLayout {
+    block_size: u32,
+    checkpoint_align: u32,
+    max_seq_len: u32,
+}
 
 fn fold(s: u64, token: u32) -> u64 {
     s.wrapping_mul(1_000_003).wrapping_add(token as u64 + 1)
@@ -42,20 +50,21 @@ fn expected(prompt: &[u32], n: usize, state: bool) -> Vec<u32> {
     seq[prompt.len()..].to_vec()
 }
 
+struct RefState {
+    name: String,
+    units: Vec<u64>,
+    writes: Vec<u32>,
+}
+
 struct RefDevice {
     caps: DeviceCapabilities,
     kv: Vec<u32>,
-    state: Vec<u64>,
-    buckets: Vec<i64>,
+    states: Vec<RefState>,
+    layout: RefLayout,
+    fail_after_writes: bool,
     /// Tokens computed, padding excluded.
     tokens: usize,
     steps: usize,
-}
-
-impl RefDevice {
-    fn new(kv_units: usize, state_units: usize, buckets: Vec<i64>, caps: DeviceCapabilities) -> Self {
-        Self { kv: vec![0; kv_units * BLOCK as usize], state: vec![0; state_units], buckets, caps, tokens: 0, steps: 0 }
-    }
 }
 
 impl Device for RefDevice {
@@ -72,11 +81,11 @@ impl Device for RefDevice {
     }
 
     fn block_table_width(&self, _group: &str) -> Option<u32> {
-        Some(MAX_BLOCKS)
+        Some(self.layout.max_seq_len / self.layout.block_size)
     }
 
     fn decode_bucket(&self, rows: u32) -> Option<Bindings> {
-        let n = *self.buckets.iter().find(|&&b| b >= rows as i64)?;
+        let n = [1, 2, 4, 8].into_iter().find(|&b| b >= rows as i64)?;
         Some(Bindings { t: Some(n), b: Some(n), p: None })
     }
 
@@ -96,44 +105,67 @@ impl Device for RefDevice {
             [TOKEN_IDS, CU_SEQLENS_Q, SEQ_LENS, SAMPLE_INDICES].map(|name| i32s(name).unwrap());
         let table = i32s(&cache_input("kv", "block_table")).unwrap();
         let slots = i32s(&cache_input("kv", "write_slots")).unwrap();
-        let state_in = i32s(&cache_input("state", "in_slots"));
-        let state_out = i32s(&cache_input("state", "out_slots"));
+        let positions = i32s(POSITIONS).unwrap();
+        let block = self.layout.block_size as usize;
+        let width = table.len() / lens.len();
         for (t, &slot) in slots.iter().enumerate() {
             if slot >= 0 {
                 self.kv[slot as usize] = tokens[t] as u32;
             }
         }
         let rows = lens.len();
+        let mut hashes = vec![0; rows];
+        for (g, state) in self.states.iter_mut().enumerate() {
+            let state_in = i32s(&cache_input(&state.name, "in_slots")).unwrap();
+            let state_out = i32s(&cache_input(&state.name, "out_slots")).unwrap();
+            let checkpoints = i32s(&cache_input(&state.name, "ckpt_slots")).unwrap();
+            for b in 0..rows {
+                let mut s = if state_in[b] < 0 { 0 } else { state.units[state_in[b] as usize] };
+                for t in cu[b] as usize..cu[b + 1] as usize {
+                    s = fold(s, tokens[t] as u32);
+                    let slot = checkpoints[t];
+                    if slot >= 0 {
+                        assert!(slots[t] >= 0, "padding token wrote a checkpoint");
+                        assert!(!state_out.contains(&slot) && !state_in.contains(&slot));
+                        state.units[slot as usize] = s;
+                        state.writes.push(positions[t] as u32 + 1);
+                    }
+                }
+                if state_out[b] >= 0 {
+                    state.units[state_out[b] as usize] = s;
+                }
+                if g == 0 {
+                    hashes[b] = s;
+                } else {
+                    assert_eq!(hashes[b], s, "state groups restored different prefixes");
+                }
+            }
+        }
         // Non-sampling rows have no meaningful output id.
         let mut next = vec![-1; rows];
         for b in 0..rows {
-            let mut s = state_in.map_or(0, |i| if i[b] < 0 { 0 } else { self.state[i[b] as usize] });
-            for &t in &tokens[cu[b] as usize..cu[b + 1] as usize] {
-                s = fold(s, t as u32);
-            }
-            if let Some(o) = state_out.filter(|o| o[b] >= 0) {
-                self.state[o[b] as usize] = s;
-            }
             if sample[b] >= 0 {
                 let kv: u64 = (0..lens[b] as usize)
                     .map(|p| {
-                        let unit = table[b * MAX_BLOCKS as usize + p / BLOCK as usize] as usize;
-                        self.kv[unit * BLOCK as usize + p % BLOCK as usize] as u64 * (p as u64 + 1)
+                        let unit = table[b * width + p / block] as usize;
+                        self.kv[unit * block + p % block] as u64 * (p as u64 + 1)
                     })
                     .sum();
-                let state = if state_in.is_some() { s } else { 0 };
-                next[b] = (kv.wrapping_add(state) % VOCAB) as i32;
+                next[b] = (kv.wrapping_add(hashes[b]) % VOCAB) as i32;
                 // Stand in for stochastic sampling by echoing the row's seed as its token.
                 if let Some((_, seeds)) = sampler.filter(|(temperatures, _)| temperatures[b] > 0.0) {
                     next[b] = seeds[b] as i32;
                 }
             }
             // padding rows read only the null unit: their block table row is all zero
-            if table[b * MAX_BLOCKS as usize..(b + 1) * MAX_BLOCKS as usize].iter().any(|&u| u != 0) {
+            if table[b * width..(b + 1) * width].iter().any(|&u| u != 0) {
                 self.tokens += (cu[b + 1] - cu[b]) as usize;
             }
         }
         self.steps += 1;
+        if self.fail_after_writes {
+            return Err(EngineError::Device("injected failure after cache writes".into()));
+        }
         let counts = i32s(TOP_LOGPROBS).unwrap_or_default();
         let logprobs = counts.iter().any(|&k| k >= 0).then(|| next.iter().map(|&id| -(id as f32)).collect());
         let top = counts.iter().any(|&k| k > 0).then(|| {
@@ -152,7 +184,7 @@ impl Device for RefDevice {
     }
 }
 
-/// A kv group (4-token pages) and, with `state`, a state group checkpointed every 8 tokens.
+/// A kv group (4-token pages) and, with `state`, a state group with aligned checkpoints.
 fn engine(state: bool, kv_units: u64, state_units: u64, cache: bool) -> Engine<RefDevice> {
     engine_with(state, kv_units, state_units, cache, 64, DeviceCapabilities::default())
 }
@@ -166,29 +198,59 @@ fn engine_with(
     max_tokens: u32,
     caps: DeviceCapabilities,
 ) -> Engine<RefDevice> {
-    let mut groups = vec![json!({"name": "kv", "kind": "paged", "block_size": BLOCK, "entries": [
-        {"name": "l", "parts": [{"name": "k", "shape": [BLOCK], "dtype": "i32"}]}]})];
-    let mut units = vec![kv_units];
-    if state {
-        groups.push(json!({"name": "state", "kind": "state", "checkpoint_align": BLOCK, "entries": [
+    let units = [kv_units, state_units];
+    let layout = RefLayout { block_size: BLOCK, checkpoint_align: BLOCK, max_seq_len: 64 };
+    test_engine(layout, if state { &units } else { &units[..1] }, cache, max_tokens, caps)
+}
+
+/// The page and checkpoint sizes used by the hybrid-model placement policy examples.
+fn checkpoint_engine(state_units: u64, max_tokens: u32) -> Engine<RefDevice> {
+    let layout = RefLayout { block_size: 16, checkpoint_align: 64, max_seq_len: 8192 };
+    test_engine(layout, &[1024, state_units], true, max_tokens, DeviceCapabilities::default())
+}
+
+fn test_engine(
+    layout: RefLayout,
+    units: &[u64],
+    cache: bool,
+    max_tokens: u32,
+    caps: DeviceCapabilities,
+) -> Engine<RefDevice> {
+    let block = layout.block_size;
+    let mut groups = vec![json!({"name": "kv", "kind": "paged", "block_size": block, "entries": [
+        {"name": "l", "parts": [{"name": "k", "shape": [block], "dtype": "i32"}]}]})];
+    let mut states = Vec::new();
+    for (i, &count) in units[1..].iter().enumerate() {
+        let name = format!("state{i}");
+        groups.push(json!({"name": name, "kind": "state", "checkpoint_align": layout.checkpoint_align, "entries": [
             {"name": "l", "parts": [{"name": "s", "shape": [2], "dtype": "i32"}]}]}));
-        units.push(state_units);
+        states.push(RefState { name, units: vec![0; count as usize], writes: vec![] });
     }
-    let spec = json!({"version": 1, "base_block_size": BLOCK, "groups": groups});
+    let spec = json!({"version": 1, "base_block_size": block, "groups": groups});
     let spec = CacheSpec::from_json(&spec.to_string()).unwrap();
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
-    let pools = CachePools::carve(&arena, spec, &units).unwrap();
+    let pools = CachePools::carve(&arena, spec, units).unwrap();
     let index: Box<dyn openinfer_api::prefix::PrefixIndex> =
         if cache { Box::new(HashIndex::new()) } else { Box::new(NoneIndex) };
-    let kv = KvManager::new(&pools, StateRestore::FromCheckpoint { every: 8 }, index).unwrap();
+    let kv =
+        KvManager::new(&pools, StateRestore::FromCheckpoint { every: layout.checkpoint_align * 2 }, index).unwrap();
     let cfg = EngineConfig {
         vocab_size: VOCAB as u32,
         limits: Limits { max_tokens, max_rows: 8 },
-        max_seq_len: 64,
+        max_seq_len: layout.max_seq_len,
         decode_streak: 4,
         namespace: NamespaceKey([1; 32]),
+        checkpoints: CheckpointPolicy::default(),
     };
-    let device = RefDevice::new(kv_units as usize, state_units as usize, vec![1, 2, 4, 8], caps);
+    let device = RefDevice {
+        caps,
+        layout,
+        kv: vec![0; units[0] as usize * block as usize],
+        states,
+        tokens: 0,
+        steps: 0,
+        fail_after_writes: false,
+    };
     Engine::new(cfg, kv, device).unwrap()
 }
 
@@ -311,7 +373,21 @@ fn a_step_that_only_preempts_is_progress() {
     let mut e = engine_with(true, 10, 4, false, 12, DeviceCapabilities::default());
     let prompts = [prompt(1, 30), prompt(2, 3)];
     let ids = [e.submit(request(&prompts[0], 4), 0).unwrap(), e.submit(request(&prompts[1], 30), 0).unwrap()];
+    // Start the long prefill and the short decode together. Each then competes for pages
+    // under the normal scheduler, which must sometimes preempt without dispatching a row.
+    let plan = StepPlan {
+        admit: ids.to_vec(),
+        rows: ids
+            .iter()
+            .zip([8, 3])
+            .map(|(&req, n)| Row { req, num_tokens: NonZeroU32::new(n).unwrap(), checkpoints: vec![] })
+            .collect(),
+    };
+    e.events.clear(); // This explicit decision handles both arrivals.
     let mut out: HashMap<ReqId, Vec<u32>> = HashMap::new();
+    for o in e.apply(Decision { preempt: vec![], step: Some(plan) }, 1, &mut |_, _| false).unwrap() {
+        out.entry(o.req).or_default().extend(o.token);
+    }
     let (mut now, mut preempt_only) = (100, 0);
     while e.pending() > 0 {
         now += 1;
@@ -458,7 +534,7 @@ fn rolled_back_admission_does_not_count_the_acquired_prefix() {
     let prime = e.submit(request(&p[..BLOCK as usize + 1], 1), 0).unwrap();
     run(&mut e, &[prime]);
     let id = e.submit(request(&p, 1), 101).unwrap();
-    let row = Row { req: id, num_tokens: (4 * BLOCK).try_into().unwrap(), checkpoint_at_end: false };
+    let row = Row { req: id, num_tokens: (4 * BLOCK).try_into().unwrap(), checkpoints: vec![] };
     let decision = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![id], rows: vec![row] }) };
     assert!(e.apply(decision, 102, &mut |_, _| false).unwrap().is_empty());
     assert_eq!(e.requests[&id].status, ReqStatus::Waiting);
@@ -475,7 +551,7 @@ fn preemption_during_prefill_preserves_first_admission_usage() {
     e.apply(preempt, 2, &mut |_, _| false).unwrap();
 
     // Re-admit from the page just cached. The first output still reports a cold admission.
-    let row = Row { req: id, num_tokens: 1.try_into().unwrap(), checkpoint_at_end: false };
+    let row = Row { req: id, num_tokens: 1.try_into().unwrap(), checkpoints: vec![] };
     let resume = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![id], rows: vec![row] }) };
     let out = e.apply(resume, 3, &mut |_, _| false).unwrap();
     assert_eq!(out.len(), 1);
@@ -633,7 +709,7 @@ fn invalid_sampled_ids_finish_only_the_affected_rows_and_release_units() {
 #[test]
 fn prompts_longer_than_a_step_advance_in_chunks() {
     for state in [false, true] {
-        // 8 tokens per step: every prompt here takes several steps, cut at stride points
+        // 8 tokens per step: every prompt here takes several steps
         let mut e = engine_with(state, 60, 8, true, 8, DeviceCapabilities::default());
         let prompts: Vec<Vec<u32>> = (0..3).map(|i| prompt(20 + i, 30 + 3 * i)).collect();
         let ids: Vec<ReqId> = prompts.iter().map(|p| e.submit(request(p, 6), 0).unwrap()).collect();
@@ -654,9 +730,249 @@ fn admissions_sharing_a_prefix_count_it_once() {
     let (a, b) = (e.submit(request(&p, 4), 1).unwrap(), e.submit(request(&p, 4), 1).unwrap());
     let view = EngineView::new(&e.cfg, &e.kv, &e.layout, &e.requests);
     let rows = |ids: &[ReqId]| {
-        ids.iter().map(|&req| Row { req, num_tokens: 1.try_into().unwrap(), checkpoint_at_end: false }).collect()
+        ids.iter().map(|&req| Row { req, num_tokens: 1.try_into().unwrap(), checkpoints: vec![] }).collect()
     };
     // each resumes at 12 and needs one new page; the 3 cached pages they pin count once
     assert_eq!(view.demand(&StepPlan { admit: vec![a], rows: rows(&[a]) }), vec![4]);
     assert_eq!(view.demand(&StepPlan { admit: vec![a, b], rows: rows(&[a, b]) }), vec![5]);
+}
+
+/// Run one unchunked prompt to completion and check both the restored state and the KV pages.
+fn prefill(e: &mut Engine<RefDevice>, p: &[u32], hints: &[u32], cached: u32, now: Tick) {
+    let id = e.submit_with_checkpoint_hints(request(p, 1), hints.to_vec(), now).unwrap();
+    let out = e.step(now).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].req, id);
+    assert_eq!(out[0].cached_tokens, Some(cached));
+    assert_eq!(out[0].token, Some(oracle(p, true)));
+    assert_eq!(out[0].finish, Some(Finish::Length));
+}
+
+#[test]
+fn system_hint_is_written_mid_chunk_and_serves_different_questions() {
+    let mut e = checkpoint_engine(12, 2048);
+    let system = prompt(7, 508);
+    for i in 0..3 {
+        let p = [&system[..], &prompt(i + 1, 36)].concat();
+        if i == 0 {
+            prefill(&mut e, &p, &[508], 0, 1);
+            assert_eq!(e.device().steps, 1);
+            assert_eq!(e.device().states[0].writes, [448]); // Tail at 512 is too close.
+        } else {
+            prefill(&mut e, &p, &[], 448, u64::from(i + 1));
+        }
+    }
+    let longer = [&system[..], &prompt(4, 222)].concat();
+    let before = e.device().states[0].writes.len();
+    prefill(&mut e, &longer, &[], 448, 4);
+    assert_eq!(&e.device().states[0].writes[before..], [704]);
+    prefill(&mut e, &longer, &[], 704, 5);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn second_request_writes_the_unhinted_fork_for_the_third() {
+    let mut e = checkpoint_engine(12, 2048);
+    let prefix = prompt(1, 700);
+    for (i, cached) in [0, 0, 640].into_iter().enumerate() {
+        let p = [&prefix[..], &prompt(30 + i as u32, 90)].concat();
+        prefill(&mut e, &p, &[], cached, i as Tick);
+        if i == 1 {
+            assert_eq!(e.device().states[0].writes, [768, 640]);
+        }
+    }
+    assert_eq!(e.stats().checkpoint_tokens_lost, 640);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn first_prefill_chunk_publishes_a_restorable_hint() {
+    let mut e = checkpoint_engine(12, 2048);
+    let p = prompt(4, 5000);
+    let long = e.submit_with_checkpoint_hints(request(&p, 3), vec![512, 3008], 0).unwrap();
+    assert!(e.step(1).unwrap().is_empty());
+    assert_eq!(e.device().tokens, 2048);
+    assert_eq!(e.device().states[0].writes, [512]);
+    let short_prompt = [&p[..512], &prompt(2, 20)].concat();
+    let short = e.submit(request(&short_prompt, 1), 2).unwrap();
+    let view = EngineView::new(&e.cfg, &e.kv, &e.layout, &e.requests);
+    assert_eq!(view.prefill(short).0, 512);
+
+    let out = run_steps(&mut e, |e, now| {
+        let out = e.step(now)?;
+        if out.iter().any(|o| o.req == short) {
+            assert!(e.requests.contains_key(&long));
+        }
+        Ok(out)
+    });
+    assert_eq!(out[&short][0].cached_tokens, Some(512));
+    assert_eq!(out[&short][0].token, Some(oracle(&short_prompt, true)));
+    assert_eq!(out[&long].iter().filter_map(|o| o.token).collect::<Vec<_>>(), expected(&p, 3, true));
+    assert_eq!(e.device().states[0].writes, [512, 3008]);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn one_writer_for_shared_hint_in_the_same_step() {
+    let mut e = checkpoint_engine(12, 4096);
+    let system = prompt(3, 508);
+    let prompts: Vec<_> = (0..4).map(|i| [&system[..], &prompt(i, 36)].concat()).collect();
+    let ids: Vec<_> =
+        prompts.iter().map(|p| e.submit_with_checkpoint_hints(request(p, 2), vec![508], 0).unwrap()).collect();
+    let first = e.step(1).unwrap();
+    assert_eq!(first.len(), 4);
+    assert_eq!(e.stats().checkpoints_requested, 4);
+    assert_eq!(e.stats().checkpoints_reserved, 1);
+    assert_eq!(e.stats().checkpoints_dropped, 0);
+    assert_eq!(e.device().states[0].writes, [448]);
+
+    // After completion only the four live units and the one shared checkpoint are held.
+    let store = e.kv.store(1);
+    assert_eq!(store.free_count() + 4 + 1, store.capacity());
+    for u in (0..store.capacity()).map(UnitId) {
+        assert_eq!(store.leases(u).unwrap(), 0);
+    }
+    let second = run_steps(&mut e, Engine::step);
+    for (i, id) in ids.into_iter().enumerate() {
+        let got = [first.iter().find(|o| o.req == id).unwrap().token.unwrap(), second[&id][0].token.unwrap()];
+        assert_eq!(got.as_slice(), expected(&prompts[i], 2, true));
+    }
+    assert_eq!(e.stats().checkpoints_reserved, 1);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn exhausted_state_pool_drops_checkpoints_and_all_rows_keep_running() {
+    let mut e = checkpoint_engine(3, 2048);
+    let prompts = [prompt(1, 544), prompt(2, 544), prompt(3, 544)];
+    let ids = prompts.each_ref().map(|p| e.submit_with_checkpoint_hints(request(p, 5), vec![448], 0).unwrap());
+    let out = run_steps(&mut e, |e, now| {
+        let out = e.step(now)?;
+        assert_eq!(e.stalled_steps(), 0);
+        assert_eq!(out.len(), 3);
+        Ok(out)
+    });
+    assert_eq!(e.stats().checkpoints_requested, 3);
+    assert_eq!(e.stats().checkpoints_reserved, 0);
+    assert_eq!(e.stats().checkpoints_dropped, 3);
+    for (p, id) in prompts.iter().zip(ids) {
+        assert_eq!(out[&id].iter().filter_map(|o| o.token).collect::<Vec<_>>(), expected(p, 5, true));
+    }
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn one_off_tails_cannot_displace_a_hint_or_a_tail_actually_used_to_restore() {
+    let mut e = checkpoint_engine(6, 2048);
+    let hinted = prompt(50, 544);
+    let tail = prompt(51, 193);
+    prefill(&mut e, &hinted, &[448], 0, 1);
+    prefill(&mut e, &tail, &[], 0, 2);
+    prefill(&mut e, &tail, &[], 192, 3);
+    for i in 0..20 {
+        prefill(&mut e, &prompt(i, 129), &[], 0, u64::from(i) + 4);
+    }
+    assert!(e.stats().checkpoints_evicted_probation > 0);
+    assert_eq!(e.stats().checkpoints_evicted_protected, 0);
+    prefill(&mut e, &hinted, &[], 448, 24);
+    prefill(&mut e, &tail, &[], 192, 25);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn readmission_replans_hints_ahead_of_the_surviving_checkpoint() {
+    let mut e = checkpoint_engine(12, 1024);
+    let p = prompt(7, 2500);
+    let id = e.submit_with_checkpoint_hints(request(&p, 1), vec![512, 1280], 0).unwrap();
+    assert!(e.step(1).unwrap().is_empty());
+    assert!(e.step(2).unwrap().is_empty());
+    assert_eq!(e.device().states[0].writes, [512, 1280]);
+    e.apply(Decision { preempt: vec![id], step: None }, 3, &mut |_, _| false).unwrap();
+    // Reclaim KV from the tip, including the checkpoint at 1280, leaving the one at 512.
+    let pages = (2048 - 512) / 16;
+    assert_eq!(e.kv.evict(0, pages).unwrap(), pages);
+    e.event(3, Event::Requeued(id));
+    let view = EngineView::new(&e.cfg, &e.kv, &e.layout, &e.requests);
+    assert_eq!(view.prefill(id).0, 512);
+    assert!(e.step(4).unwrap().is_empty());
+    assert_eq!(e.device().states[0].writes, [512, 1280, 1280]);
+
+    let out = run_steps(&mut e, Engine::step);
+    assert_eq!(e.device().states[0].writes, [512, 1280, 1280]);
+    assert_eq!(out[&id][0].cached_tokens, Some(0)); // The first admission was cold.
+    assert_eq!(out[&id][0].token, Some(oracle(&p, true)));
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn device_error_releases_unpublished_checkpoint_and_ends_its_lease() {
+    let mut e = checkpoint_engine(8, 2048);
+    let p = prompt(7, 544);
+    let id = e.submit_with_checkpoint_hints(request(&p, 1), vec![448], 0).unwrap();
+    e.device.fail_after_writes = true;
+    assert!(matches!(e.step(1), Err(EngineError::Device(_))));
+    assert_eq!(e.device().states[0].writes, [448]);
+    assert_eq!(e.kv.stats().cached_units, 0);
+    // Only the running request's private state can remain until cancellation.
+    let state = e.kv.store(1);
+    assert!(state.free_count() >= state.capacity() - 1);
+    for u in (0..state.capacity()).map(UnitId) {
+        assert_eq!(state.leases(u).unwrap(), 0);
+    }
+    e.cancel(id, 2).unwrap();
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn asymmetric_state_pools_reserve_every_group_for_the_highest_priority_position() {
+    let layout = RefLayout { block_size: 16, checkpoint_align: 64, max_seq_len: 8192 };
+    for units in [[256, 4, 12], [256, 12, 4]] {
+        let mut e = test_engine(layout, &units, true, 2048, DeviceCapabilities::default());
+        let tail = prompt(1, 544);
+        let hinted = prompt(2, 544);
+        let a = e.submit(request(&tail, 1), 0).unwrap();
+        let b = e.submit_with_checkpoint_hints(request(&hinted, 1), vec![448], 0).unwrap();
+        let out = e.step(1).unwrap();
+        assert_eq!(out.len(), 2);
+        for (id, p) in [(a, &tail), (b, &hinted)] {
+            assert_eq!(out.iter().find(|o| o.req == id).unwrap().token, Some(oracle(p, true)));
+        }
+        assert_eq!(e.device().states[0].writes, [448]);
+        assert_eq!(e.device().states[1].writes, [448]);
+        assert_eq!(e.stats().checkpoints_reserved, 1);
+        assert_eq!(e.stats().checkpoints_dropped, 1);
+        for g in [1, 2] {
+            let state = e.kv.store(g);
+            assert_eq!(state.free_count() + 1, state.capacity());
+        }
+        prefill(&mut e, &hinted, &[], 448, 2);
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
+fn recomputed_pages_switch_to_the_cached_copies() {
+    // B shares A's 700-token prefix but no checkpoint inside it: it recomputes the cached pages
+    // in 256-token chunks. Those pages must become the cached copies, so evicting everything
+    // evictable between B's chunks cannot punch a hole before B's fork checkpoint at 640.
+    let mut e = checkpoint_engine(12, 256);
+    let prefix = prompt(1, 700);
+    let a = [&prefix[..], &prompt(30, 90)].concat();
+    let ida = e.submit(request(&a, 1), 0).unwrap();
+    assert_eq!(run_steps(&mut e, Engine::step)[&ida][0].token, Some(oracle(&a, true)));
+
+    let b = [&prefix[..], &prompt(31, 90)].concat();
+    let idb = e.submit(request(&b, 1), 10).unwrap();
+    let free_before = e.kv.store(0).free_count();
+    assert!(e.step(11).unwrap().is_empty()); // the first chunk: 256 recomputed tokens
+                                             // no private duplicates of the 16 pages B recomputed
+    assert_eq!(e.kv.store(0).free_count(), free_before);
+    e.kv.evict(0, u32::MAX).unwrap();
+    let out = run_steps(&mut e, Engine::step);
+    assert_eq!(out[&idb][0].token, Some(oracle(&b, true)));
+    assert!(e.device().states[0].writes.contains(&640));
+
+    let c = [&prefix[..], &prompt(32, 90)].concat();
+    prefill(&mut e, &c, &[], 640, 100);
+    assert_no_leaks(&mut e);
 }

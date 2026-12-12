@@ -15,13 +15,14 @@ use openinfer_api::cache::GroupId;
 use openinfer_api::graph::Bindings;
 use openinfer_api::prefix::{NamespaceKey, Pos, RequestPath};
 
-use super::lower::{lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, StateLayout};
+use super::lower::{cache_input, lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, StateLayout};
 use super::sched::{
-    Decision, Event, GroupBudget, Limits, ReqStatus, ReqView, Row, SplitScheduler, StepPlan, TimedEvent, View,
+    place_checkpoints, Checkpoint, CheckpointPolicy, Decision, Event, GroupBudget, Limits, ReqStatus, ReqView, Row,
+    SplitScheduler, StepPlan, TimedEvent, View,
 };
 use super::ReqId;
-use crate::cache::manager::{CacheError, KvManager, Published, Tick};
-use crate::cache::resume::{GroupResume, GroupRule, ReplayBase, StateRestore};
+use crate::cache::manager::{CacheError, CheckpointOutcome, KvManager, PublishOutcome, Published, Tick};
+use crate::cache::resume::{GroupResume, GroupRule, Recipe, ReplayBase, StateRestore};
 use crate::cache::{Lease, UnitId, UnitState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +94,7 @@ pub trait Device {
     fn block_table_width(&self, group: &str) -> Option<u32>;
     /// The smallest captured decode bucket (`T == B`) with at least `rows` rows.
     fn decode_bucket(&self, rows: u32) -> Option<Bindings>;
+    /// Return after the device has finished using the step's units, including on failure.
     fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError>;
 }
 
@@ -131,6 +133,8 @@ pub struct EngineConfig {
     pub decode_streak: u32,
     /// The namespace of every request's prefix keys.
     pub namespace: NamespaceKey,
+    /// Where requests add state checkpoints.
+    pub checkpoints: CheckpointPolicy,
 }
 
 /// Per-request sampler inputs. The default uses greedy decoding.
@@ -229,6 +233,11 @@ struct Request {
     generated: u32,
     /// First admission's prefix length (zero while waiting), taken by the first output.
     cached_tokens: Option<u32>,
+    checkpoint_hints: Vec<Pos>,
+    /// Distinct positions published by this request over all its admissions.
+    written_checkpoints: Vec<Pos>,
+    /// Placement for this admission, shared by all its prefill chunks.
+    checkpoints: Vec<Checkpoint>,
     /// Tokens whose cache is computed.
     committed: Pos,
     /// Per `Layout::paged` entry: the units of pages `0, 1, ...` (the null unit for pages a
@@ -238,8 +247,55 @@ struct Request {
     sealed: Vec<usize>,
     /// Per `Layout::state` entry: the mutable unit the next step writes.
     live: Vec<Option<UnitId>>,
-    /// Per `Layout::state` entry: a sealed checkpoint the next step reads (held).
-    fork: Vec<Option<UnitId>>,
+    /// Per `Layout::state` entry: the held admission checkpoint until the first row reads it.
+    restore: Vec<Option<UnitId>>,
+}
+
+impl Request {
+    fn placement(&self, policy: &CheckpointPolicy, kv: &KvManager, recipe: &Recipe) -> Vec<Checkpoint> {
+        if let Some(stride) = kv.rules().checkpoint_stride().filter(|_| kv.prefix_cache_enabled()) {
+            let prompt_len = self.path.len() - self.generated;
+            place_checkpoints(
+                policy,
+                stride,
+                recipe.len,
+                recipe.kv_match,
+                prompt_len,
+                &self.checkpoint_hints,
+                &self.written_checkpoints,
+            )
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Cumulative checkpoint counts. A checkpoint covers every active State group at one position.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    /// Row positions selected by the scheduler, including shared and already cached positions.
+    pub checkpoints_requested: u64,
+    pub checkpoints_reserved: u64,
+    /// Distinct writes skipped because of pool headroom or eviction priority.
+    pub checkpoints_dropped: u64,
+    pub checkpoints_evicted_probation: u64,
+    pub checkpoints_evicted_protected: u64,
+    /// Grid-aligned KV match depth beyond the usable prefix, summed over admissions.
+    pub checkpoint_tokens_lost: u64,
+}
+
+struct ReservedCheckpoint {
+    target: Checkpoint,
+    /// One exclusively owned unit per Layout.state entry until this step completes.
+    units: Vec<UnitId>,
+}
+
+struct ResolvedRow {
+    req: ReqId,
+    checkpoints: Vec<Checkpoint>,
+    start: Pos,
+    end: Pos,
+    reserved: Vec<ReservedCheckpoint>,
 }
 
 pub struct Engine<D: Device> {
@@ -256,6 +312,7 @@ pub struct Engine<D: Device> {
     stalled: u32,
     /// Steps sent to the device.
     device_steps: u64,
+    stats: EngineStats,
 }
 
 impl<D: Device> Engine<D> {
@@ -290,7 +347,12 @@ impl<D: Device> Engine<D> {
                     }
                     layout.paged.push(PagedLayout { group: g, name, block_size, max_blocks });
                 }
-                GroupRule::Checkpoint => layout.state.push(StateLayout { group: g, name }),
+                GroupRule::Checkpoint => {
+                    if !device.has_input(&cache_input(&name, "ckpt_slots")) {
+                        return Err(EngineError::Config(format!("the graph has no ckpt_slots for group {name:?}")));
+                    }
+                    layout.state.push(StateLayout { group: g, name });
+                }
                 _ => {}
             }
         }
@@ -307,11 +369,21 @@ impl<D: Device> Engine<D> {
             next_event: 0,
             stalled: 0,
             device_steps: 0,
+            stats: EngineStats::default(),
         })
     }
 
     pub fn kv(&self) -> &KvManager {
         &self.kv
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        let cache = self.kv.stats();
+        EngineStats {
+            checkpoints_evicted_probation: cache.checkpoints_evicted_probation,
+            checkpoints_evicted_protected: cache.checkpoints_evicted_protected,
+            ..self.stats
+        }
     }
 
     pub fn device(&self) -> &D {
@@ -329,6 +401,17 @@ impl<D: Device> Engine<D> {
 
     /// Add a request; it waits to be scheduled.
     pub fn submit(&mut self, req: NewRequest, now: Tick) -> Result<ReqId, EngineError> {
+        self.submit_with_checkpoint_hints(req, Vec::new(), now)
+    }
+
+    /// Submit absolute prompt token counts where future requests may branch. Hints affect
+    /// placement only and stay with the request across preemption.
+    pub fn submit_with_checkpoint_hints(
+        &mut self,
+        req: NewRequest,
+        checkpoint_hints: Vec<u32>,
+        now: Tick,
+    ) -> Result<ReqId, EngineError> {
         let len = req.prompt.len() as u64;
         if req.prompt.is_empty() || len >= self.cfg.max_seq_len as u64 || req.max_new_tokens == 0 {
             return Err(EngineError::Request(format!(
@@ -338,7 +421,8 @@ impl<D: Device> Engine<D> {
         }
         req.sampling.validate(self.capabilities())?;
         let base = self.kv.rules().base_block_size();
-        let mut path = RequestPath::new(self.cfg.namespace, base, self.kv.needs_block_keys());
+        let hash = self.kv.needs_block_keys() || (!self.layout.state.is_empty() && self.kv.prefix_cache_enabled());
+        let mut path = RequestPath::new(self.cfg.namespace, base, hash);
         path.extend(&req.prompt, &[]).map_err(|e| EngineError::Request(e.to_string()))?;
         let id = self.next_req;
         self.next_req += 1;
@@ -348,6 +432,9 @@ impl<D: Device> Engine<D> {
             Request {
                 path,
                 max_new_tokens: req.max_new_tokens,
+                checkpoint_hints,
+                written_checkpoints: Vec::new(),
+                checkpoints: Vec::new(),
                 stop: req.stop_tokens,
                 sampling: req.sampling,
                 priority: req.priority,
@@ -359,7 +446,7 @@ impl<D: Device> Engine<D> {
                 pages: vec![Vec::new(); np],
                 sealed: vec![0; np],
                 live: vec![None; ns],
-                fork: vec![None; ns],
+                restore: vec![None; ns],
             },
         );
         self.event(now, Event::Arrived(id));
@@ -435,16 +522,26 @@ impl<D: Device> Engine<D> {
 
         // admit: hold the cached prefixes first, so the evictions below cannot take them
         let mut admitted = Vec::new();
+        let mut tokens_lost = 0u64;
         for &id in &plan.admit {
             let was = self.requests[&id].status;
-            if let Err(e) = self.admit(id, now) {
-                self.unadmit(&admitted)?;
-                return Err(e);
+            match self.admit(id, now) {
+                Ok(lost) => tokens_lost += u64::from(lost),
+                Err(e) => {
+                    self.unadmit(&admitted)?;
+                    return Err(e);
+                }
             }
             admitted.push((id, was));
         }
         // every row's start is known now
-        let rows = self.resolve(&plan)?;
+        let mut rows = match self.resolve(plan.rows) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.unadmit(&admitted)?;
+                return Err(error);
+            }
+        };
 
         // allocate everything the step needs, or nothing
         let need = self.need(&rows);
@@ -470,8 +567,30 @@ impl<D: Device> Engine<D> {
             }
         }
 
-        let leases = self.lease(&rows)?;
-        let lowered = self.lower(&rows)?;
+        self.stats.checkpoint_tokens_lost += tokens_lost;
+        let result = self.reserve_checkpoints(&mut rows).and_then(|()| self.run_rows(&rows, now, stop));
+        // The device runs synchronously. On success the cache owns accepted units, and on
+        // every other path (duplicate, ignored, failed row or step) this was the last holder.
+        for r in &rows {
+            for reservation in &r.reserved {
+                for (s, &unit) in self.layout.state.iter().zip(&reservation.units) {
+                    self.kv.store_mut(s.group).release(unit)?;
+                }
+            }
+        }
+        let outputs = result?;
+        self.event(now, Event::Completed);
+        Ok(outputs)
+    }
+
+    fn run_rows(
+        &mut self,
+        rows: &[ResolvedRow],
+        now: Tick,
+        stop: &mut dyn FnMut(ReqId, u32) -> bool,
+    ) -> Result<Vec<Output>, EngineError> {
+        let lowered = self.lower(rows)?;
+        let leases = self.lease(rows)?;
         self.device_steps += 1;
         let result = self.device.run(&lowered);
         for (g, lease) in leases {
@@ -479,9 +598,7 @@ impl<D: Device> Engine<D> {
         }
         let result = result?;
         result.check_shape(lowered.bindings.b.expect("lowered batch") as usize)?;
-        let outputs = self.commit(&rows, &result, now, stop)?;
-        self.event(now, Event::Completed);
-        Ok(outputs)
+        self.commit(rows, &result, now, stop)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -516,7 +633,7 @@ impl<D: Device> Engine<D> {
             if req.status != ReqStatus::Running && !plan.admit.contains(&r.req) {
                 return bad(format!("a row for request {}, which is {:?} and not admitted", r.req, req.status));
             }
-            if r.checkpoint_at_end && (self.layout.state.is_empty() || self.kv.rules().checkpoint_stride().is_none()) {
+            if !r.checkpoints.is_empty() && (self.layout.state.is_empty() || !self.kv.prefix_cache_enabled()) {
                 return bad(format!("request {}: a checkpoint, but this model keeps none", r.req));
             }
         }
@@ -524,33 +641,41 @@ impl<D: Device> Engine<D> {
     }
 
     /// Rows with their starts, checked against the requests (after admission).
-    fn resolve(&self, plan: &StepPlan) -> Result<Vec<(Row, Pos)>, EngineError> {
+    fn resolve(&self, rows: Vec<Row>) -> Result<Vec<ResolvedRow>, EngineError> {
         let stride = self.kv.rules().checkpoint_stride();
-        plan.rows
-            .iter()
-            .map(|r| {
-                let req = &self.requests[&r.req];
-                let (start, end) = (req.committed, req.committed + r.num_tokens.get());
-                if end > req.path.len() {
-                    return Err(EngineError::Decision(format!(
-                        "request {}: {} tokens from {start} pass its {} known tokens",
-                        r.req,
-                        r.num_tokens,
-                        req.path.len()
-                    )));
+        rows.into_iter()
+            .map(|row| {
+                let req = &self.requests[&row.req];
+                let start = req.committed;
+                let end =
+                    start.checked_add(row.num_tokens.get()).filter(|&end| end <= req.path.len()).ok_or_else(|| {
+                        EngineError::Decision(format!(
+                            "request {}: {} tokens from {start} pass its {} known tokens",
+                            row.req,
+                            row.num_tokens,
+                            req.path.len()
+                        ))
+                    })?;
+                let mut previous = start;
+                for c in &row.checkpoints {
+                    if c.pos <= previous
+                        || c.pos > end
+                        || !stride.is_some_and(|s| c.pos.is_multiple_of(s))
+                        || !req.checkpoints.contains(c)
+                    {
+                        return Err(EngineError::Decision(format!(
+                            "request {}: invalid checkpoint at {}",
+                            row.req, c.pos
+                        )));
+                    }
+                    previous = c.pos;
                 }
-                if r.checkpoint_at_end && !stride.is_some_and(|s| end.is_multiple_of(s)) {
-                    return Err(EngineError::Decision(format!(
-                        "request {}: a checkpoint at {end}, not a multiple of the stride {stride:?}",
-                        r.req
-                    )));
-                }
-                Ok((*r, start))
+                Ok(ResolvedRow { req: row.req, checkpoints: row.checkpoints, start, end, reserved: Vec::new() })
             })
             .collect()
     }
 
-    fn admit(&mut self, id: ReqId, now: Tick) -> Result<(), EngineError> {
+    fn admit(&mut self, id: ReqId, now: Tick) -> Result<u32, EngineError> {
         let req = self.requests.get(&id).expect("checked");
         let cap = req.path.len() - 1;
         let plan = self.kv.acquire(&req.path.path(), cap, ReplayBase::Initial, now)?;
@@ -570,14 +695,20 @@ impl<D: Device> Engine<D> {
                 }
                 GroupResume::Checkpoint { group, unit } => {
                     let i = self.layout.state.iter().position(|s| s.group == *group).expect("active group");
-                    req.fork[i] = *unit;
+                    req.restore[i] = *unit;
                 }
                 GroupResume::Replay { .. } => unreachable!("Replay is rejected at construction"),
             }
         }
+        req.checkpoints = req.placement(&self.cfg.checkpoints, &self.kv, &plan.recipe);
         req.committed = plan.recipe.len;
         req.status = ReqStatus::Running;
-        Ok(())
+        let lost = self
+            .kv
+            .rules()
+            .checkpoint_stride()
+            .map_or(0, |s| (plan.recipe.kv_match / s * s).saturating_sub(plan.recipe.len));
+        Ok(lost)
     }
 
     /// Undo admissions of a step that does not run: each request goes back to its status.
@@ -596,13 +727,12 @@ impl<D: Device> Engine<D> {
     // units
 
     /// New units per cache group the rows need.
-    fn need(&self, rows: &[(Row, Pos)]) -> Vec<u32> {
+    fn need(&self, rows: &[ResolvedRow]) -> Vec<u32> {
         let mut need = vec![0u32; self.kv.spec().groups().len()];
-        for (r, start) in rows {
+        for r in rows {
             let req = &self.requests[&r.req];
-            let end = start + r.num_tokens.get();
             for (i, p) in self.layout.paged.iter().enumerate() {
-                need[p.group] += (end.div_ceil(p.block_size) as usize).saturating_sub(req.pages[i].len()) as u32;
+                need[p.group] += (r.end.div_ceil(p.block_size) as usize).saturating_sub(req.pages[i].len()) as u32;
             }
             for (i, s) in self.layout.state.iter().enumerate() {
                 need[s.group] += req.live[i].is_none() as u32;
@@ -611,12 +741,11 @@ impl<D: Device> Engine<D> {
         need
     }
 
-    fn allocate(&mut self, rows: &[(Row, Pos)]) -> Result<(), EngineError> {
-        for (r, start) in rows {
-            let end = start + r.num_tokens.get();
+    fn allocate(&mut self, rows: &[ResolvedRow]) -> Result<(), EngineError> {
+        for r in rows {
             for i in 0..self.layout.paged.len() {
                 let (g, bs) = (self.layout.paged[i].group, self.layout.paged[i].block_size);
-                while self.requests[&r.req].pages[i].len() < end.div_ceil(bs) as usize {
+                while self.requests[&r.req].pages[i].len() < r.end.div_ceil(bs) as usize {
                     let u = self.kv.store_mut(g).alloc()?;
                     self.requests.get_mut(&r.req).expect("row").pages[i].push(u);
                 }
@@ -631,17 +760,58 @@ impl<D: Device> Engine<D> {
         Ok(())
     }
 
+    fn reserve_checkpoints(&mut self, rows: &mut [ResolvedRow]) -> Result<(), EngineError> {
+        let mut candidates: Vec<_> =
+            rows.iter().enumerate().flat_map(|(b, r)| r.checkpoints.iter().map(move |&c| (b, c))).collect();
+        candidates.sort_by_key(|(_, c)| std::cmp::Reverse(c.tier));
+        self.stats.checkpoints_requested += candidates.len() as u64;
+        let mut seen = HashSet::new();
+        for (b, target) in candidates {
+            let path = &self.requests[&rows[b].req].path;
+            let key = path.keys()[(target.pos / path.base_block_size() - 1) as usize];
+            if !seen.insert((key, target.pos)) || self.kv.has_checkpoint(&path.path(), target.pos) {
+                continue;
+            }
+
+            // Leave capacity for one more live request in each State pool. Live units of
+            // every row in this step have already been allocated.
+            const LIVE_HEADROOM: u32 = 1;
+            let fits = self.layout.state.iter().all(|s| {
+                let free = self.kv.store(s.group).free_count();
+                (free > LIVE_HEADROOM || free + self.kv.evictable(s.group) > LIVE_HEADROOM)
+                    && (free > 0 || self.kv.evictable_checkpoints(s.group, target.tier) > 0)
+            });
+            if !fits {
+                self.stats.checkpoints_dropped += 1;
+                continue;
+            }
+            // Single-threaded preflight above covers all groups before any eviction or write.
+            let mut units = Vec::with_capacity(self.layout.state.len());
+            for s in &self.layout.state {
+                if self.kv.store(s.group).free_count() == 0 {
+                    self.kv.evict_checkpoints(s.group, 1, target.tier)?;
+                }
+            }
+            for s in &self.layout.state {
+                units.push(self.kv.store_mut(s.group).alloc().expect("preflighted checkpoint capacity"));
+            }
+            rows[b].reserved.push(ReservedCheckpoint { target, units });
+            self.stats.checkpoints_reserved += 1;
+        }
+        Ok(())
+    }
+
     /// Lease every unit the step touches: written ones for writing, the rest for reading.
-    fn lease(&mut self, rows: &[(Row, Pos)]) -> Result<Vec<(GroupId, Lease)>, EngineError> {
+    fn lease(&mut self, rows: &[ResolvedRow]) -> Result<Vec<(GroupId, Lease)>, EngineError> {
         let mut units = BTreeSet::new();
-        for (r, start) in rows {
+        for r in rows {
             let req = &self.requests[&r.req];
-            let end = start + r.num_tokens.get();
             for (i, p) in self.layout.paged.iter().enumerate() {
-                units.extend(req.pages[i][..end.div_ceil(p.block_size) as usize].iter().map(|&u| (p.group, u)));
+                units.extend(req.pages[i][..r.end.div_ceil(p.block_size) as usize].iter().map(|&u| (p.group, u)));
             }
             for (i, s) in self.layout.state.iter().enumerate() {
-                units.extend(req.live[i].iter().chain(&req.fork[i]).map(|&u| (s.group, u)));
+                units.extend(req.live[i].iter().chain(&req.restore[i]).map(|&u| (s.group, u)));
+                units.extend(r.reserved.iter().map(|c| (s.group, c.units[i])));
             }
         }
         let mut leases = Vec::with_capacity(units.len());
@@ -664,27 +834,27 @@ impl<D: Device> Engine<D> {
         Ok(leases)
     }
 
-    fn lower(&self, rows: &[(Row, Pos)]) -> Result<Lowered, EngineError> {
+    fn lower(&self, rows: &[ResolvedRow]) -> Result<Lowered, EngineError> {
         let lowered: Vec<LowerRow<'_>> = rows
             .iter()
-            .map(|(r, start)| {
+            .map(|r| {
                 let req = &self.requests[&r.req];
-                let end = start + r.num_tokens.get();
                 LowerRow {
-                    tokens: &req.path.tokens()[*start as usize..end as usize],
-                    start: *start,
-                    sample: end == req.path.len(),
+                    tokens: &req.path.tokens()[r.start as usize..r.end as usize],
+                    start: r.start,
+                    sample: r.end == req.path.len(),
                     sampling: &req.sampling,
                     pages: self
                         .layout
                         .paged
                         .iter()
                         .enumerate()
-                        .map(|(i, p)| &req.pages[i][..end.div_ceil(p.block_size) as usize])
+                        .map(|(i, p)| &req.pages[i][..r.end.div_ceil(p.block_size) as usize])
                         .collect(),
+                    checkpoints: r.reserved.iter().map(|c| (c.target.pos, c.units.as_slice())).collect(),
                     state: (0..self.layout.state.len())
                         .map(|i| {
-                            let input = req.fork[i].or(if *start > 0 { req.live[i] } else { None });
+                            let input = req.restore[i].or(if r.start > 0 { req.live[i] } else { None });
                             (input, req.live[i])
                         })
                         .collect(),
@@ -701,17 +871,17 @@ impl<D: Device> Engine<D> {
 
     fn commit(
         &mut self,
-        rows: &[(Row, Pos)],
+        rows: &[ResolvedRow],
         result: &StepResult,
         now: Tick,
         stop: &mut dyn FnMut(ReqId, u32) -> bool,
     ) -> Result<Vec<Output>, EngineError> {
         // Resolve every sampling row before extending paths, publishing cache units or calling the hook.
         let mut outputs = Vec::with_capacity(rows.len());
-        for (b, (r, start)) in rows.iter().enumerate() {
+        for (b, r) in rows.iter().enumerate() {
             let req = &self.requests[&r.req];
             let mut out = Output { req: r.req, token: None, logprobs: None, finish: None, cached_tokens: None };
-            if start + r.num_tokens.get() == req.path.len() {
+            if r.end == req.path.len() {
                 out.cached_tokens = req.cached_tokens;
                 match u32::try_from(result.next_ids[b]) {
                     Ok(id) if id < self.cfg.vocab_size => {
@@ -726,11 +896,41 @@ impl<D: Device> Engine<D> {
             outputs.push(out);
         }
 
-        for ((r, start), out) in rows.iter().zip(&mut outputs) {
-            let mut req = self.requests.remove(&r.req).expect("row");
-            if out.finish != Some(Finish::Error) {
-                self.commit_cache(&mut req, r, start + r.num_tokens.get(), now)?;
+        // Publish all rows' KV pages first. A checkpoint is usable only once the
+        // pages leading up to its boundary are visible in the prefix index.
+        for (r, out) in rows.iter().zip(&outputs) {
+            let req = self.requests.get_mut(&r.req).expect("row");
+            if req.restore.iter().any(Option::is_some) {
+                self.kv.record_checkpoint_restore(&req.path.path(), r.start, now);
+                for (s, unit) in self.layout.state.iter().zip(&mut req.restore) {
+                    if let Some(u) = unit.take() {
+                        self.kv.store_mut(s.group).release(u)?;
+                    }
+                }
             }
+            if out.finish != Some(Finish::Error) {
+                self.publish_pages(r, now)?;
+            }
+        }
+        for (r, out) in rows.iter().zip(&outputs) {
+            if out.finish == Some(Finish::Error) {
+                continue;
+            }
+            let req = self.requests.get_mut(&r.req).expect("row");
+            let path = req.path.path();
+            for c in &r.reserved {
+                let units: Vec<_> = self.layout.state.iter().zip(&c.units).map(|(s, &u)| (s.group, u)).collect();
+                for &(g, u) in &units {
+                    self.kv.store_mut(g).seal(u)?;
+                }
+                let outcome = self.kv.publish_checkpoint(&path, c.target.pos, &units, c.target.tier, now)?;
+                if outcome == CheckpointOutcome::Accepted && !req.written_checkpoints.contains(&c.target.pos) {
+                    req.written_checkpoints.push(c.target.pos);
+                }
+            }
+        }
+        for (r, out) in rows.iter().zip(&mut outputs) {
+            let mut req = self.requests.remove(&r.req).expect("row");
             if let Some(token) = out.token {
                 req.path.extend(&[token], &[]).map_err(|e| EngineError::Request(e.to_string()))?;
                 req.generated += 1;
@@ -752,48 +952,32 @@ impl<D: Device> Engine<D> {
         Ok(outputs)
     }
 
-    fn commit_cache(&mut self, req: &mut Request, r: &Row, end: Pos, now: Tick) -> Result<(), EngineError> {
-        req.committed = end;
+    fn publish_pages(&mut self, row: &ResolvedRow, now: Tick) -> Result<(), EngineError> {
+        let req = self.requests.get_mut(&row.req).expect("row");
+        req.committed = row.end;
         let mut publish = Vec::new();
-        // whole pages are final: seal and publish them
+        let mut slots = Vec::new();
         for (i, p) in self.layout.paged.iter().enumerate() {
-            let full = (end / p.block_size) as usize;
+            let full = (row.end / p.block_size) as usize;
             for (k, &u) in req.pages[i].iter().enumerate().take(full).skip(req.sealed[i]) {
                 self.kv.store_mut(p.group).seal(u)?;
                 publish.push(Published { pos: (k as u32 + 1) * p.block_size, group: p.group, unit: u });
+                slots.push((i, k));
             }
             req.sealed[i] = req.sealed[i].max(full);
         }
-        for i in 0..self.layout.state.len() {
-            let g = self.layout.state[i].group;
-            // the checkpoint this step forked from is read: the cache keeps its own reference
-            if let Some(u) = req.fork[i].take() {
-                self.kv.release(&[(g, u)])?;
-            }
-            // keep the live state as a checkpoint only if the next step can have a fresh unit
-            // now: a running request never waits for a unit because of a checkpoint
-            if r.checkpoint_at_end {
-                if let Some(fresh) = self.alloc_now(g)? {
-                    let u = req.live[i].replace(fresh).expect("allocated");
-                    self.kv.store_mut(g).seal(u)?;
-                    publish.push(Published { pos: end, group: g, unit: u });
-                    req.fork[i] = Some(u);
-                }
+        let outcomes = self.kv.publish(&req.path.path(), &publish, now)?;
+        // A page this request recomputed is already cached (it resumed before the deepest KV
+        // match): switch to the cached copy. That frees the duplicate at once and keeps the
+        // prefix held, so the pages before this request's later checkpoints stay in the cache.
+        for ((p, (i, k)), outcome) in publish.iter().zip(slots).zip(outcomes) {
+            if let PublishOutcome::Duplicate(existing) = outcome {
+                self.kv.store_mut(p.group).retain(existing)?;
+                self.kv.store_mut(p.group).release(p.unit)?;
+                req.pages[i][k] = existing;
             }
         }
-        self.kv.publish(&req.path.path(), &publish, now)?;
         Ok(())
-    }
-
-    /// A unit of `group`, evicting one if none is free; `None` if none can be had.
-    fn alloc_now(&mut self, group: GroupId) -> Result<Option<UnitId>, EngineError> {
-        if self.kv.store(group).free_count() == 0 {
-            self.kv.evict(group, 1)?;
-        }
-        if self.kv.store(group).free_count() == 0 {
-            return Ok(None);
-        }
-        Ok(Some(self.kv.store_mut(group).alloc()?))
     }
 
     /// Give back every unit a request holds.
@@ -804,7 +988,7 @@ impl<D: Device> Engine<D> {
             req.sealed[i] = 0;
         }
         for (i, s) in self.layout.state.iter().enumerate() {
-            held.extend(req.live[i].take().into_iter().chain(req.fork[i].take()).map(|u| (s.group, u)));
+            held.extend(req.live[i].take().into_iter().chain(req.restore[i].take()).map(|u| (s.group, u)));
         }
         self.kv.release(&held)?;
         Ok(())
@@ -877,13 +1061,13 @@ impl View for EngineView<'_> {
         self.cfg.limits
     }
 
-    fn checkpoint_stride(&self) -> Option<u32> {
-        self.kv.rules().checkpoint_stride()
-    }
-
-    fn resume_len(&self, id: ReqId) -> Pos {
+    fn prefill(&self, id: ReqId) -> (Pos, Vec<Checkpoint>) {
         let req = &self.reqs[&id];
-        self.kv.probe(&req.path.path(), req.path.len() - 1, ReplayBase::Initial).len
+        if req.status == ReqStatus::Running {
+            return (req.committed, req.checkpoints.clone());
+        }
+        let recipe = self.kv.probe(&req.path.path(), req.path.len() - 1, ReplayBase::Initial);
+        (recipe.len, req.placement(&self.cfg.checkpoints, self.kv, &recipe))
     }
 
     /// New units, plus, for admissions, the cached prefix units only the cache holds now:
@@ -892,9 +1076,11 @@ impl View for EngineView<'_> {
     fn demand(&self, plan: &StepPlan) -> Vec<u32> {
         let mut need = vec![0u32; self.kv.spec().groups().len()];
         let mut pinned = HashSet::new();
+        let mut starts = BTreeMap::new();
         for &id in &plan.admit {
             let req = &self.reqs[&id];
             let recipe = self.kv.probe(&req.path.path(), req.path.len() - 1, ReplayBase::Initial);
+            starts.insert(id, recipe.len);
             for g in &recipe.groups {
                 let units: Vec<(GroupId, UnitId)> = match g {
                     GroupResume::Pages { group, pages } => pages.iter().map(|&(_, u)| (*group, u)).collect(),
@@ -911,15 +1097,15 @@ impl View for EngineView<'_> {
         }
         for r in &plan.rows {
             let req = &self.reqs[&r.req];
-            let admitted = plan.admit.contains(&r.req);
-            let start = if admitted { self.resume_len(r.req) } else { req.committed };
+            let admitted = starts.get(&r.req);
+            let start = admitted.copied().unwrap_or(req.committed);
             let end = start + r.num_tokens.get();
             for (i, p) in self.layout.paged.iter().enumerate() {
-                let have = if admitted { (start / p.block_size) as usize } else { req.pages[i].len() };
+                let have = if admitted.is_some() { (start / p.block_size) as usize } else { req.pages[i].len() };
                 need[p.group] += (end.div_ceil(p.block_size) as usize).saturating_sub(have) as u32;
             }
             for (i, s) in self.layout.state.iter().enumerate() {
-                need[s.group] += (admitted || req.live[i].is_none()) as u32;
+                need[s.group] += (admitted.is_some() || req.live[i].is_none()) as u32;
             }
         }
         need
@@ -941,7 +1127,7 @@ impl View for EngineView<'_> {
             .state
             .iter()
             .enumerate()
-            .flat_map(|(i, s)| req.live[i].iter().chain(&req.fork[i]).map(move |&u| (s.group, u)));
+            .flat_map(|(i, s)| req.live[i].iter().chain(&req.restore[i]).map(move |&u| (s.group, u)));
         for (g, u) in pages.chain(state) {
             let s = self.kv.store(g);
             let refs = s.refs(u).expect("held");

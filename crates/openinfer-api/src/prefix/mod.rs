@@ -94,6 +94,11 @@ pub enum PrefixError {
 /// Finds the boundaries of a request's path that are cached. Implementations: none (no caching),
 /// hash (chained block keys), radix (later).
 pub trait PrefixIndex: Send {
+    /// Whether this index caches prefixes.
+    fn enabled(&self) -> bool {
+        true
+    }
+
     /// Whether [`PrefixPath::block_keys`] must be filled. Without it, nothing is hashed.
     fn needs_block_keys(&self) -> bool {
         true

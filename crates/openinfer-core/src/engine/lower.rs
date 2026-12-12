@@ -14,6 +14,7 @@
 //! | `oi.cache.<g>.block_table[B, M]` | paged group `g`: unit of page `k` of the row, `0` (the null unit) past its pages |
 //! | `oi.cache.<g>.write_slots[T]` | paged group `g`: `unit * block_size + offset` of each token's page slot |
 //! | `oi.cache.<g>.in_slots[B]`, `oi.cache.<g>.out_slots[B]` | state group `g`: the unit read / written, -1 for none |
+//! | `oi.cache.<g>.ckpt_slots[T]` | state group `g`: destination for the state after each token, -1 for none |
 //!
 //! Padding to a captured bucket (`pad_to`): every padding row has one token. Padding rows get
 //! token 0, position 0, one token in `cu_seqlens_q`, `seq_lens` 1, `sample_indices` -1, an
@@ -84,6 +85,8 @@ pub struct LowerRow<'a> {
     pub pages: Vec<&'a [UnitId]>,
     /// Per `Layout::state` entry: the unit read (`None`: zero state) and the unit written.
     pub state: Vec<(Option<UnitId>, Option<UnitId>)>,
+    /// Reserved checkpoints: absolute token count and destination units in `Layout::state` order.
+    pub checkpoints: Vec<(Pos, &'a [UnitId])>,
 }
 
 /// A framework input ready to copy into the executor's staging buffer.
@@ -113,6 +116,8 @@ pub enum LowerError {
     TooManyPages { row: usize, group: String, pages: usize, max_blocks: u32 },
     #[error("row {row}: {have} slots for {want} groups ({what})")]
     Groups { row: usize, have: usize, want: usize, what: &'static str },
+    #[error("row {row}: checkpoint position {pos} outside ({start}, {end}]")]
+    CheckpointPosition { row: usize, pos: Pos, start: Pos, end: Pos },
     #[error("cannot pad T = {t}, B = {b} to {pad:?}: padding rows have one token each")]
     Pad { t: i64, b: i64, pad: Bindings },
 }
@@ -186,13 +191,20 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
     for (g, group) in layout.state.iter().enumerate() {
         let mut in_slots = vec![-1; b];
         let mut out_slots = vec![-1; b];
+        let mut ckpt_slots = vec![-1; t];
+        let mut row_start = 0;
         for (i, row) in rows.iter().enumerate() {
             let (read, write) = row.state[g];
             in_slots[i] = read.map_or(-1, |unit| unit.0 as i32);
             out_slots[i] = write.map_or(-1, |unit| unit.0 as i32);
+            for &(pos, units) in &row.checkpoints {
+                ckpt_slots[row_start + (pos - row.start - 1) as usize] = units[g].0 as i32;
+            }
+            row_start += row.tokens.len();
         }
         inputs.push((cache_input(&group.name, "in_slots"), HostInput::I32(in_slots)));
         inputs.push((cache_input(&group.name, "out_slots"), HostInput::I32(out_slots)));
+        inputs.push((cache_input(&group.name, "ckpt_slots"), HostInput::I32(ckpt_slots)));
     }
 
     Ok(Lowered { bindings: Bindings { t: Some(t as i64), b: Some(b as i64), p: None }, inputs })
@@ -222,6 +234,19 @@ fn step_shape(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) 
             }
         }
         let len = row.seq_len();
+        for &(pos, units) in &row.checkpoints {
+            if pos <= row.start || pos > len {
+                return Err(LowerError::CheckpointPosition { row: i, pos, start: row.start, end: len });
+            }
+            if units.len() != layout.state.len() {
+                return Err(LowerError::Groups {
+                    row: i,
+                    have: units.len(),
+                    want: layout.state.len(),
+                    what: "checkpoint",
+                });
+            }
+        }
         for (group, pages) in layout.paged.iter().zip(&row.pages) {
             let have = pages.len();
             if have != len.div_ceil(group.block_size) as usize {

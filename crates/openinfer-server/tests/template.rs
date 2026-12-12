@@ -136,3 +136,62 @@ fn template_file_takes_precedence_over_config() {
     assert_eq!(render(), "file EOS");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn branch_points_end_where_conversations_stop_sharing_text() {
+    let dir = std::env::var_os("OPENINFER_QWEN3_5_4B")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap().join("models/Qwen3.5-4B"));
+    if !dir.join("tokenizer.json").exists() {
+        eprintln!("skipped: no Qwen3.5-4B tokenizer.json");
+        return;
+    }
+    let tok = TextTokenizer::from_dir(&dir).unwrap();
+    let template = ChatTemplate::from_dir(&dir, tok.special_tokens()).unwrap();
+    let kwargs = Map::new();
+    let system =
+        json!({ "role": "system", "content": "You answer questions about the shipping terms below.\n".repeat(20) });
+    let conv = |msgs: Vec<Value>| Value::Array(msgs);
+    let render = |m: &Value, tools: Option<&Value>| template.render(m, tools, true, &kwargs).unwrap();
+    let hints = |m: &Value, tools: Option<&Value>| -> Vec<usize> {
+        let text = render(m, tools);
+        let ids = tok.encode(&text, false).unwrap();
+        template
+            .branch_points(m, tools, &kwargs, &text)
+            .into_iter()
+            .map(|b| tok.encode(&text[..b], false).unwrap().iter().zip(&ids).take_while(|(x, y)| x == y).count())
+            .collect()
+    };
+    let lcp = |a: &Value, b: &Value| {
+        let (x, y) = (tok.encode(&render(a, None), false).unwrap(), tok.encode(&render(b, None), false).unwrap());
+        x.iter().zip(&y).take_while(|(p, q)| p == q).count()
+    };
+
+    // one question: the hint is exactly where two conversations with the same system prompt and
+    // different questions stop sharing tokens
+    let a = conv(vec![system.clone(), json!({ "role": "user", "content": "Can I ship cash?" })]);
+    let b = conv(vec![system.clone(), json!({ "role": "user", "content": "How long does delivery take?" })]);
+    assert_eq!(hints(&a, None), vec![lcp(&a, &b)]);
+
+    // a second turn: the history before the last user message is a second hint, equal to the
+    // tokens shared with a different follow-up question
+    let turn2 = |q: &str| {
+        conv(vec![
+            system.clone(),
+            json!({ "role": "user", "content": "Can I ship cash?" }),
+            json!({ "role": "assistant", "content": "No, cash is not allowed." }),
+            json!({ "role": "user", "content": q }),
+        ])
+    };
+    let (c, d) = (turn2("What about checks?"), turn2("And gift cards?"));
+    let h = hints(&c, None);
+    assert_eq!(h, vec![lcp(&a, &b), lcp(&c, &d)]);
+    assert!(h[0] < h[1]);
+
+    // tools are rendered into the system part, so they are inside the first hint
+    let tools = json!([{ "type": "function", "function": { "name": "track", "parameters": { "type": "object" } } }]);
+    assert!(hints(&a, Some(&tools))[0] > hints(&a, None)[0]);
+
+    // no user message: no hints
+    assert!(template.branch_points(&conv(vec![system]), None, &kwargs, "").is_empty());
+}

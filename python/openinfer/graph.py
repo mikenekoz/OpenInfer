@@ -473,7 +473,9 @@ class StepInputs:
     - `step.token_ids [T]`, `step.positions [T]`, `step.cu_seqlens_q [B+1]`,
       `step.seq_lens [B]` (this step's tokens included), `step.sample_indices [B]`
     - `step.paged(group).block_table [B, max_blocks]`, `step.paged(group).write_slots [T]`
-    - `step.state(group).in_slots [B]`, `step.state(group).out_slots [B]`
+    - `step.state(group).in_slots [B]`, `step.state(group).out_slots [B]`,
+      `step.state(group).ckpt_slots [T]` (destination unit for the state after each
+      packed token, or -1 to skip the write)
 
     These inputs are i32. The optional sampler takes one value per row (shape `[B]`):
     `step.sample.temperature`, `top_p` and `min_p` are f32, `step.sample.top_k` is i32,
@@ -561,6 +563,7 @@ class StateInputs(_Inputs):
 
     in_slots = property(lambda self: self._input("in_slots", [_dim.B]))
     out_slots = property(lambda self: self._input("out_slots", [_dim.B]))
+    ckpt_slots = property(lambda self: self._input("ckpt_slots", [_dim.T]))
 
 
 def _group_name(group) -> str:

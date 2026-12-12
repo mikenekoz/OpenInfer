@@ -108,6 +108,40 @@ impl ChatTemplate {
     }
 }
 
+impl ChatTemplate {
+    /// Byte lengths of `full` (the rendering of `messages`) after which other conversations
+    /// are likely to continue differently: before the first user message (the system prompt and
+    /// tool definitions) and before the last one (the history). Each is found by rendering the
+    /// messages before that user message followed by a placeholder user message and taking the
+    /// common prefix with `full`, so the template decides where the text actually stops being
+    /// shared. Renderings the template refuses are skipped.
+    pub fn branch_points(
+        &self,
+        messages: &Value,
+        tools: Option<&Value>,
+        kwargs: &Map<String, Value>,
+        full: &str,
+    ) -> Vec<usize> {
+        let Some(list) = messages.as_array() else { return Vec::new() };
+        let users: Vec<usize> = list.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).collect();
+        let (Some(&first), Some(&last)) = (users.first(), users.last()) else { return Vec::new() };
+        let mut points = Vec::new();
+        for k in if first == last { vec![first] } else { vec![first, last] } {
+            let mut probe = list[..k].to_vec();
+            probe.push(serde_json::json!({ "role": "user", "content": "\u{1}" }));
+            let Ok(text) = self.render(&Value::Array(probe), tools, false, kwargs) else { continue };
+            let mut n = full.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+            while !full.is_char_boundary(n) {
+                n -= 1;
+            }
+            if n > 0 && !points.contains(&n) {
+                points.push(n);
+            }
+        }
+        points
+    }
+}
+
 /// HF's `tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)`, which is
 /// Python's `json.dumps` with those keyword arguments.
 fn tojson(value: &JinjaValue, options: Kwargs) -> Result<String, Error> {

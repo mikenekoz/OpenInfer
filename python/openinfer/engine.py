@@ -1,6 +1,7 @@
 """Run a traced text model on the calling thread."""
 
 import os
+from collections.abc import Sequence
 
 from . import _core
 from .cache import CacheSpec
@@ -14,6 +15,11 @@ class Engine:
     decode captures powers of two through 64 that fit both limits. Pass `decode_buckets=[]`
     for eager execution. Each state group gets `state_units` units (default 4 * max_rows).
     Paged groups split the remaining memory. Prefix caching defaults to enabled on device 0.
+
+    State checkpoints (models with recurrent state, docs/state-checkpoints.md): each request adds
+    at most `checkpoints_per_request` (2) of them, at least `checkpoint_spacing` (256) tokens
+    apart, counting the one it resumed from. One checkpoint is a whole state unit, so these trade
+    State-pool space for how deep later requests resume.
     """
 
     def __init__(self, graph: Graph, checkpoint, *, memory: int, max_seq_len: int, **kw):
@@ -26,10 +32,16 @@ class Engine:
 
     def submit(self, prompt: list[int], max_new_tokens: int, stop=(), priority: int = 0, *,
                temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0, min_p: float = 0.0,
-               seed: int = 0, top_logprobs: int | None = None) -> int:
-        """Submit a prompt. Set top_logprobs=0 for the sampled logprob or k for k alternatives."""
+               seed: int = 0, top_logprobs: int | None = None, checkpoint_hints: Sequence[int] = ()) -> int:
+        """Submit a prompt. Set top_logprobs=0 for the sampled logprob or k for k alternatives.
+
+        checkpoint_hints are absolute token counts where saving the state may help a later
+        request resume. The engine rounds them down to its checkpoint grid and saves them
+        when space permits.
+        """
         return self._engine.submit(prompt, max_new_tokens, stop, priority, temperature=temperature,
-                                   top_p=top_p, top_k=top_k, min_p=min_p, seed=seed, top_logprobs=top_logprobs)
+                                   top_p=top_p, top_k=top_k, min_p=min_p, seed=seed, top_logprobs=top_logprobs,
+                                   checkpoint_hints=checkpoint_hints)
 
     def step(self) -> list[tuple[int, int | None, str | None]]:
         """Run one scheduling round and return (request id, token, finish reason) events."""
@@ -58,7 +70,7 @@ class Engine:
         return self._engine.pending()
 
     def info(self) -> dict:
-        """Memory usage in bytes, cache units, captured buckets, load report and step counts."""
+        """Memory usage, cache units, captured buckets, load report, step counts and checkpoint statistics."""
         return self._engine.info()
 
     def last_outputs(self) -> dict:

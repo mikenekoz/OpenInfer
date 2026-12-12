@@ -4,8 +4,8 @@ use std::fmt::Display;
 
 use openinfer_core::engine::device::ExecutorDevice;
 use openinfer_core::engine::{
-    build_engine, BuildConfig, BuildError, BuildReport, Engine as CoreEngine, EngineError, Finish, NewRequest, Output,
-    ReqId, Sampling,
+    build_engine, BuildConfig, BuildError, BuildReport, CheckpointPolicy, Engine as CoreEngine, EngineError, Finish,
+    NewRequest, Output, ReqId, Sampling,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -71,7 +71,8 @@ impl Engine {
 impl Engine {
     #[new]
     #[pyo3(signature = (graph_json, cache_json, manifest_json, checkpoint, *, memory, max_seq_len,
-        max_tokens=2048, max_rows=64, decode_buckets=None, state_units=None, prefix_cache=true, device=0))]
+        max_tokens=2048, max_rows=64, decode_buckets=None, state_units=None, prefix_cache=true,
+        checkpoints_per_request=2, checkpoint_spacing=256, device=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -86,6 +87,8 @@ impl Engine {
         decode_buckets: Option<Vec<i64>>,
         state_units: Option<u32>,
         prefix_cache: bool,
+        checkpoints_per_request: u32,
+        checkpoint_spacing: u32,
         device: u32,
     ) -> PyResult<Py<Self>> {
         let cfg = BuildConfig {
@@ -100,6 +103,10 @@ impl Engine {
             decode_buckets,
             state_units,
             prefix_cache,
+            checkpoint_policy: CheckpointPolicy {
+                max_per_request: checkpoints_per_request,
+                min_spacing: checkpoint_spacing,
+            },
             device,
         };
         // detach runs on this same thread; only the Python handle leaves the closure.
@@ -110,7 +117,7 @@ impl Engine {
     }
 
     #[pyo3(signature = (prompt, max_new_tokens, stop=Vec::new(), priority=0, *,
-        temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=0, top_logprobs=None))]
+        temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=0, top_logprobs=None, checkpoint_hints=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
@@ -124,11 +131,12 @@ impl Engine {
         min_p: f32,
         seed: u64,
         top_logprobs: Option<u32>,
+        checkpoint_hints: Vec<u32>,
     ) -> PyResult<ReqId> {
         self.now += 1;
         let sampling = Sampling { temperature, top_p, top_k, min_p, seed, top_logprobs };
         let req = NewRequest { prompt, max_new_tokens, stop_tokens: stop, priority, sampling };
-        self.engine.submit(req, self.now).map_err(engine_err)
+        self.engine.submit_with_checkpoint_hints(req, checkpoint_hints, self.now).map_err(engine_err)
     }
 
     fn step(&mut self) -> PyResult<Vec<StepOutput>> {
@@ -178,6 +186,13 @@ impl Engine {
         let stats = self.engine.device().executor().stats();
         info.set_item("graph_steps", stats.graph_steps)?;
         info.set_item("eager_steps", stats.eager_steps)?;
+        let stats = self.engine.stats();
+        info.set_item("checkpoints_requested", stats.checkpoints_requested)?;
+        info.set_item("checkpoints_reserved", stats.checkpoints_reserved)?;
+        info.set_item("checkpoints_dropped", stats.checkpoints_dropped)?;
+        info.set_item("checkpoints_evicted_probation", stats.checkpoints_evicted_probation)?;
+        info.set_item("checkpoints_evicted_protected", stats.checkpoints_evicted_protected)?;
+        info.set_item("checkpoint_tokens_lost", stats.checkpoint_tokens_lost)?;
         Ok(info)
     }
 }

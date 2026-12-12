@@ -67,12 +67,16 @@ impl View for FakeView {
         self.limits
     }
 
-    fn checkpoint_stride(&self) -> Option<u32> {
-        self.stride
-    }
-
-    fn resume_len(&self, id: ReqId) -> Pos {
-        self.resume_lens.get(&id).copied().unwrap_or(0)
+    fn prefill(&self, id: ReqId) -> (Pos, Vec<Checkpoint>) {
+        let req = self.request(id).unwrap();
+        let resume = self.resume_lens.get(&id).copied().unwrap_or(0);
+        let start = if req.idle() { req.committed_len } else { resume };
+        (
+            start,
+            self.stride.map_or_else(Vec::new, |s| {
+                place_checkpoints(&CheckpointPolicy::default(), s, resume, 0, req.known_len, &[], &[])
+            }),
+        )
     }
 
     fn demand(&self, plan: &StepPlan) -> Vec<u32> {
@@ -92,7 +96,7 @@ fn default_demand(view: &FakeView, plan: &StepPlan) -> Vec<u32> {
     let mut paged = 0;
     for row in &plan.rows {
         let start = if plan.admit.contains(&row.req) {
-            view.resume_len(row.req)
+            view.prefill(row.req).0
         } else {
             view.request(row.req).expect("row request exists").committed_len
         };
@@ -106,8 +110,8 @@ fn default_demand(view: &FakeView, plan: &StepPlan) -> Vec<u32> {
     }
 }
 
-fn row(req: ReqId, num_tokens: u32, checkpoint_at_end: bool) -> Row {
-    Row { req, num_tokens: NonZeroU32::new(num_tokens).unwrap(), checkpoint_at_end }
+fn row(req: ReqId, num_tokens: u32) -> Row {
+    Row { req, num_tokens: NonZeroU32::new(num_tokens).unwrap(), checkpoints: Vec::new() }
 }
 
 fn waiting_req(id: ReqId, known_len: Pos) -> ReqView {
@@ -211,17 +215,14 @@ fn admit_in_order_limited_by_max_rows() {
     sched.on_events(0, &[arrived(1, 1), arrived(2, 2), arrived(3, 3)], &view);
     assert_eq!(
         sched.schedule(0, &view),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 10, false), row(2, 12, false)] }),
-        }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 10), row(2, 12)] }) }
     );
 
     view.requests[0] = inflight_req(1, 10, 10, 0);
     view.requests[1] = inflight_req(2, 12, 12, 0);
     assert_eq!(
         sched.schedule(1, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 8, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 8)] }) }
     );
 }
 
@@ -238,10 +239,7 @@ fn admit_limited_by_max_tokens_no_skipping() {
     // request 2 gets the 20 tokens left in the step; request 3 waits behind it
     assert_eq!(
         sched.schedule(0, &view),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 20, false), row(2, 20, false)] }),
-        }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 20), row(2, 20)] }) }
     );
 
     view.requests[0] = inflight_req(1, 20, 20, 0);
@@ -249,10 +247,7 @@ fn admit_limited_by_max_tokens_no_skipping() {
     view.limits.max_tokens = 60;
     assert_eq!(
         sched.schedule(1, &view),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![3], rows: vec![row(2, 30, false), row(3, 10, false)] }),
-        }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(2, 30), row(3, 10)] }) }
     );
 }
 
@@ -270,7 +265,7 @@ fn admit_limited_by_budget_and_reserve_no_skipping() {
     // Available is 5; running(1) + admit(1) reserves 2, so req 2 (demand 3) fits, req 3 does not.
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 48, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 48)] }) }
     );
 
     // First waiting request fails budget: must not skip ahead to smaller request 2.
@@ -282,7 +277,7 @@ fn admit_limited_by_budget_and_reserve_no_skipping() {
     view2.budgets[0] = budget(4, 0);
     assert_eq!(
         sched2.schedule(1, &view2),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![1], rows: vec![row(1, 48, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![1], rows: vec![row(1, 48)] }) }
     );
 }
 
@@ -304,10 +299,7 @@ fn decode_step_for_idle_running_requests() {
 
     assert_eq!(
         sched.schedule(0, &view),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1, false), row(5, 1, false)] }),
-        }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1), row(5, 1)] }) }
     );
 }
 
@@ -321,12 +313,12 @@ fn decode_streak_yields_to_waiting_requests() {
     );
     sched.on_events(0, &[arrived(1, 2)], &view);
 
-    let decode_one = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1, false)] }) };
+    let decode_one = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1)] }) };
     assert_eq!(sched.schedule(0, &view), decode_one);
     assert_eq!(sched.schedule(1, &view), decode_one);
     assert_eq!(
         sched.schedule(2, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 16, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 16)] }) }
     );
 
     // Streak reset to 0; when waiting request 3 cannot fit, decode still runs past the streak limit.
@@ -335,10 +327,8 @@ fn decode_streak_yields_to_waiting_requests() {
     view.budgets[0] = budget(2, 0);
     sched.on_events(3, &[arrived(2, 3)], &view);
 
-    let decode_two = Decision {
-        preempt: vec![],
-        step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1, false), row(2, 1, false)] }),
-    };
+    let decode_two =
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1), row(2, 1)] }) };
     assert_eq!(sched.schedule(3, &view), decode_two);
     assert_eq!(sched.schedule(4, &view), decode_two);
     assert_eq!(sched.schedule(5, &view), decode_two);
@@ -346,70 +336,22 @@ fn decode_streak_yields_to_waiting_requests() {
     view.budgets[0] = budget(20, 0);
     assert_eq!(
         sched.schedule(6, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 64, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 64)] }) }
     );
     assert_eq!(sched.schedule(7, &view), decode_two);
 }
 
 #[test]
-fn stride_cutting_and_continuation_rows() {
+fn grid_positions_do_not_split_rows() {
+    let limits = Limits { max_tokens: 40, max_rows: 4 };
+    let mut view =
+        FakeView::new(vec![waiting_req(1, 40), waiting_req(2, 32)], vec![budget(100, 0)], limits).with_stride(16);
     let mut sched = SplitScheduler::new(4);
-    let mut view = FakeView::new(
-        vec![waiting_req(1, 40), waiting_req(2, 16)],
-        vec![budget(100, 0)],
-        Limits { max_tokens: 40, max_rows: 4 },
-    )
-    .with_stride(16);
     sched.on_events(0, &[arrived(1, 1), arrived(2, 2)], &view);
-
-    // request 1 stops at its last stride point; request 2 gets the 8 tokens left
-    assert_eq!(
-        sched.schedule(0, &view),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 32, true), row(2, 8, false)] }),
-        }
-    );
-
-    // both continue
-    view.requests[0] = running_req(1, 40, 32, 8);
-    view.requests[1] = running_req(2, 16, 8, 8);
-    assert_eq!(
-        sched.schedule(1, &view),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![], rows: vec![row(1, 8, false), row(2, 8, false)] })
-        }
-    );
-
-    // Exact stride multiple (32 -> cut at 16) and resumed prefix (10..40 -> cut at 32).
-    let mut sched2 = SplitScheduler::new(4);
-    let mut view2 = FakeView::new(
-        vec![waiting_req(1, 32), waiting_req(2, 40)],
-        vec![budget(100, 0)],
-        Limits { max_tokens: 100, max_rows: 4 },
-    )
-    .with_stride(16)
-    .with_resume(2, 10);
-    sched2.on_events(0, &[arrived(1, 1), arrived(2, 2)], &view2);
-
-    assert_eq!(
-        sched2.schedule(0, &view2),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 16, true), row(2, 22, true)] }),
-        }
-    );
-
-    view2.requests[0] = running_req(1, 32, 16, 8);
-    view2.requests[1] = running_req(2, 40, 32, 8);
-    assert_eq!(
-        sched2.schedule(1, &view2),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![], rows: vec![row(1, 16, false), row(2, 8, false)] }),
-        }
-    );
+    let tail = |pos| Checkpoint { pos, tier: CheckpointTier::Probation };
+    assert_eq!(sched.schedule(0, &view).step.unwrap().rows, vec![Row { checkpoints: vec![tail(32)], ..row(1, 40) }]);
+    view.requests.remove(0);
+    assert_eq!(sched.schedule(1, &view).step.unwrap().rows, vec![Row { checkpoints: vec![tail(16)], ..row(2, 32) }]);
 }
 
 #[test]
@@ -425,7 +367,7 @@ fn preemption_newest_first_spares_oldest_and_readmits_first() {
 
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![3, 2], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1, false)] }) }
+        Decision { preempt: vec![3, 2], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1)] }) }
     );
 
     // Preempted requests are readmitted in preemption order (3, then 2) before waiting req 4.
@@ -439,17 +381,14 @@ fn preemption_newest_first_spares_oldest_and_readmits_first() {
 
     assert_eq!(
         sched.schedule(1, &view),
-        Decision {
-            preempt: vec![],
-            step: Some(StepPlan { admit: vec![3, 2], rows: vec![row(3, 1, false), row(2, 17, false)] }),
-        }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3, 2], rows: vec![row(3, 1), row(2, 17)] }) }
     );
 
     view.requests[0] = inflight_req(2, 17, 17, 0);
     view.requests[1] = inflight_req(3, 17, 17, 16);
     assert_eq!(
         sched.schedule(2, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![4], rows: vec![row(4, 16, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![4], rows: vec![row(4, 16)] }) }
     );
 
     // Even if demand exceeds available in a secondary group, the oldest running request is spared.
@@ -463,7 +402,7 @@ fn preemption_newest_first_spares_oldest_and_readmits_first() {
 
     assert_eq!(
         sched_zero.schedule(0, &view_zero),
-        Decision { preempt: vec![2], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1, false)] }) }
+        Decision { preempt: vec![2], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1)] }) }
     );
 }
 
@@ -477,7 +416,7 @@ fn cancelled_requests_never_scheduled() {
 
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 16, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 16)] }) }
     );
 
     // Cancelled preempted request is removed from the front queue and never readmitted.
@@ -495,7 +434,7 @@ fn cancelled_requests_never_scheduled() {
     view2.budgets[0] = budget(100, 0);
     assert_eq!(
         sched2.schedule(1, &view2),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 16, false)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 16)] }) }
     );
 }
 
@@ -524,23 +463,55 @@ fn rows_never_exceed_the_token_limit() {
     sched.on_events(0, &[arrived(0, 0), arrived(1, 1)], &view);
     let step = sched.schedule(0, &view).step.unwrap();
     assert_eq!(step.admit, vec![0]);
-    assert_eq!(step.rows, vec![row(0, 512, false)]);
+    assert_eq!(step.rows, vec![row(0, 512)]);
 
     // the rest follows as a continuation row; the waiting request gets the 24 tokens left over
     let view = FakeView::new(vec![running_req(0, 1000, 512, 8), waiting_req(1, 20)], vec![budget(100, 0)], limits)
         .with_demand(unlimited);
     let step = sched.schedule(1, &view).step.unwrap();
-    assert_eq!(step.rows, vec![row(0, 488, false), row(1, 20, false)]);
+    assert_eq!(step.rows, vec![row(0, 488), row(1, 20)]);
 
-    // with a stride the chunk ends at a stride point inside the limit, keeping a checkpoint
     let view =
         FakeView::new(vec![waiting_req(0, 1000)], vec![budget(100, 0)], limits).with_demand(unlimited).with_stride(96);
     let mut sched = SplitScheduler::new(4);
     sched.on_events(0, &[arrived(0, 0)], &view);
-    assert_eq!(sched.schedule(0, &view).step.unwrap().rows, vec![row(0, 480, true)]);
-    let view = FakeView::new(vec![running_req(0, 1000, 480, 8)], vec![budget(100, 0)], limits)
+    assert_eq!(sched.schedule(0, &view).step.unwrap().rows, vec![row(0, 512)]);
+    let view = FakeView::new(vec![running_req(0, 1000, 512, 8)], vec![budget(100, 0)], limits)
         .with_demand(unlimited)
         .with_stride(96);
-    // 480 + 512 = 992 > the last stride point before 1000 (960): cut there
-    assert_eq!(sched.schedule(1, &view).step.unwrap().rows, vec![row(0, 480, true)]);
+    assert_eq!(
+        sched.schedule(1, &view).step.unwrap().rows,
+        vec![Row { checkpoints: vec![Checkpoint { pos: 960, tier: CheckpointTier::Probation }], ..row(0, 488) }]
+    );
+}
+
+#[test]
+fn checkpoint_placement_spaces_from_the_resume_point() {
+    let at = |v: Vec<Checkpoint>| v.into_iter().map(|c| c.pos).collect::<Vec<_>>();
+    let d = CheckpointPolicy::default();
+    // a cold 544-token prompt with its system prompt ending at 508: the hint, not also the tail
+    assert_eq!(at(place_checkpoints(&d, 64, 0, 0, 544, &[508], &[])), vec![448]);
+    // a sibling resuming at 448 does not add its own tail 64 tokens later
+    assert_eq!(at(place_checkpoints(&d, 64, 448, 511, 528, &[508], &[])), Vec::<u32>::new());
+    // the next turn resuming at 448 keeps the tail 256 tokens on
+    assert_eq!(at(place_checkpoints(&d, 64, 448, 448, 730, &[508, 676], &[])), vec![704]);
+    // a fork point deeper than the resume point
+    assert_eq!(at(place_checkpoints(&d, 64, 0, 700, 1000, &[], &[])), vec![640, 960]);
+}
+
+#[test]
+fn checkpoint_policy_limits_are_configurable() {
+    let at = |v: Vec<Checkpoint>| v.into_iter().map(|c| c.pos).collect::<Vec<_>>();
+    let place = |policy: CheckpointPolicy, resume, prompt, hints: &[u32]| {
+        at(place_checkpoints(&policy, 64, resume, 0, prompt, hints, &[]))
+    };
+    // closer spacing: a sibling resuming at 448 keeps its tail at 512
+    let close = CheckpointPolicy { max_per_request: 2, min_spacing: 64 };
+    assert_eq!(place(close, 448, 528, &[508]), vec![512]);
+    // more per request: a long prompt keeps every hint
+    let many = CheckpointPolicy { max_per_request: 4, min_spacing: 256 };
+    assert_eq!(place(many, 0, 2000, &[300, 700, 1100]), vec![256, 640, 1088, 1984]);
+    // none: nothing is placed
+    let none = CheckpointPolicy { max_per_request: 0, min_spacing: 256 };
+    assert_eq!(place(none, 0, 2000, &[300]), Vec::<u32>::new());
 }

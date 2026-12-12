@@ -15,7 +15,7 @@ use std::num::NonZeroU32;
 use openinfer_api::prefix::Pos;
 
 use super::ReqId;
-use crate::cache::manager::Tick;
+use crate::cache::manager::{CheckpointTier, Tick};
 
 /// What happened since the last call, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,10 +114,8 @@ pub trait View {
     /// By cache group.
     fn budgets(&self) -> &[GroupBudget];
     fn limits(&self) -> Limits;
-    /// Checkpoints are kept only at multiples of this (FromCheckpoint mode).
-    fn checkpoint_stride(&self) -> Option<u32>;
-    /// Where request `id` (waiting or preempted) would resume: its cached prefix length.
-    fn resume_len(&self, id: ReqId) -> Pos;
+    /// Start of the next prefill row and the checkpoints selected for this admission.
+    fn prefill(&self, id: ReqId) -> (Pos, Vec<Checkpoint>);
     /// Units per cache group that `plan` needs beyond what its requests already hold.
     fn demand(&self, plan: &StepPlan) -> Vec<u32>;
     /// Units per cache group that preempting running request `id` makes available (free, or
@@ -125,14 +123,78 @@ pub trait View {
     fn freed_by(&self, id: ReqId) -> Vec<u32>;
 }
 
-/// One request's part of a step.
+/// A state snapshot after the first `pos` prompt tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub pos: Pos,
+    pub tier: CheckpointTier,
+}
+
+/// How many state checkpoints a request may add and how far apart (docs/design.md 7.4.6; the
+/// trade-offs and what to tune are in docs/state-checkpoints.md). One checkpoint is a whole
+/// state unit (tens of MiB for a hybrid model), so these trade State-pool space for how deep a
+/// later request can resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointPolicy {
+    /// New checkpoints per request over its lifetime (0: none).
+    pub max_per_request: u32,
+    /// Tokens between any two of a request's checkpoints, including the one it resumed from.
+    pub min_spacing: u32,
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self { max_per_request: 2, min_spacing: 256 }
+    }
+}
+
+pub(super) fn place_checkpoints(
+    policy: &CheckpointPolicy,
+    stride: u32,
+    resume: Pos,
+    kv_match: Pos,
+    prompt_len: Pos,
+    hints: &[Pos],
+    written: &[Pos],
+) -> Vec<Checkpoint> {
+    use CheckpointTier::{Probation, Protected};
+    let candidates =
+        hints.iter().copied().chain([kv_match]).map(|pos| (pos, Protected)).chain([(prompt_len - 1, Probation)]);
+    let mut selected = Vec::<Checkpoint>::new();
+    // Readmission can rewrite an evicted snapshot. Previously published positions still count
+    // toward this request's spacing and maximum.
+    let mut positions = written.to_vec();
+    for (candidate, tier) in candidates {
+        let pos = candidate / stride * stride;
+        if pos <= resume || pos >= prompt_len || selected.iter().any(|c| c.pos == pos) {
+            continue;
+        }
+        if !positions.contains(&pos) {
+            // the checkpoint this request resumes from counts for the spacing too: a new one
+            // just past it would cost a whole state unit to save a few tokens
+            let too_close =
+                positions.iter().chain((resume > 0).then_some(&resume)).any(|p| p.abs_diff(pos) < policy.min_spacing);
+            if positions.len() >= policy.max_per_request as usize || too_close {
+                continue;
+            }
+            positions.push(pos);
+        }
+        selected.push(Checkpoint { pos, tier });
+        if selected.len() >= policy.max_per_request as usize {
+            break;
+        }
+    }
+    selected.sort_unstable_by_key(|c| c.pos);
+    selected
+}
+
+/// One request's part of a step.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub req: ReqId,
     pub num_tokens: NonZeroU32,
-    /// Keep a state checkpoint at the end of this row (its end must be a multiple of the
-    /// checkpoint stride).
-    pub checkpoint_at_end: bool,
+    /// Optional writes in increasing position order, within (start, end].
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 /// The requests one step runs. Admitted requests must have a row.
@@ -159,9 +221,7 @@ pub struct Decision {
 ///   in every group, where `reserve` is one unit per running request (including the ones admitted
 ///   in this step) in every paged group and 0 in state groups. A request's row runs from its
 ///   resume point towards `known_len`, but takes at most the tokens left in the step (so a prompt
-///   longer than a step advances in chunks instead of blocking the queue). With a checkpoint
-///   stride, a row that would cross a stride point ends at the last one inside it strictly before
-///   `known_len`, with `checkpoint_at_end`. The rest follows as continuation rows. The first
+///   longer than a step advances in chunks instead of blocking the queue). Checkpoints inside the row do not split it. The first
 ///   waiting request that does not fit stops admission (no skipping ahead).
 /// - Continuation rows: an idle running request with `committed_len + 1 < known_len` (an
 ///   unfinished prompt) gets a row in the next prefill step, before any admission, cut the same
@@ -238,7 +298,6 @@ impl SplitScheduler {
     fn build_prefill(&self, view: &dyn View) -> (StepPlan, usize, usize) {
         let limits = view.limits();
         let max_rows = limits.max_rows as usize;
-        let stride = view.checkpoint_stride();
         let running = view.requests().iter().filter(|r| r.status == ReqStatus::Running).count() as u32;
 
         let mut plan = StepPlan::default();
@@ -251,10 +310,11 @@ impl SplitScheduler {
             if !req.idle() || req.committed_len + 1 >= req.known_len {
                 continue;
             }
-            let row = cut_row(req.id, req.committed_len, req.known_len, stride, limits.max_tokens - tokens);
+            let row = cut_row(req, view, limits.max_tokens - tokens);
+            let count = row.num_tokens.get();
             plan.rows.push(row);
             if fits_budget(view, &plan, 0, &[]) {
-                tokens += row.num_tokens.get();
+                tokens += count;
             } else {
                 plan.rows.pop();
             }
@@ -274,12 +334,13 @@ impl SplitScheduler {
                 break;
             }
             let req = view.request(id).expect("queued request missing from view");
-            let row = cut_row(id, view.resume_len(id), req.known_len, stride, limits.max_tokens - tokens);
+            let row = cut_row(req, view, limits.max_tokens - tokens);
             plan.admit.push(id);
+            let count = row.num_tokens.get();
             plan.rows.push(row);
             let reserve = running.saturating_add(plan.admit.len() as u32);
             if fits_budget(view, &plan, reserve, &[]) {
-                tokens += row.num_tokens.get();
+                tokens += count;
                 if from_preempted {
                     admitted_preempted += 1;
                 } else {
@@ -331,32 +392,17 @@ fn build_decode(view: &dyn View) -> StepPlan {
         .iter()
         .filter(|r| r.idle() && r.committed_len + 1 == r.known_len && r.output_remaining > 0)
         .take(cap)
-        .map(|r| Row { req: r.id, num_tokens: one, checkpoint_at_end: false })
+        .map(|r| Row { req: r.id, num_tokens: one, checkpoints: Vec::new() })
         .collect();
     StepPlan { admit: Vec::new(), rows }
 }
 
-/// The row of `req` from `start` towards `end`: at most `max_tokens` (> 0) tokens, so every
-/// request can advance however long its prompt; within that, it ends at the largest multiple of
-/// `stride` strictly before `end`, if any, keeping a checkpoint there.
-fn cut_row(req: ReqId, start: Pos, end: Pos, stride: Option<u32>, max_tokens: u32) -> Row {
-    let limit = end.min(start + max_tokens);
-    let (row_end, checkpoint_at_end) = match stride {
-        Some(s) => {
-            let m = limit.min(end - 1) / s * s;
-            if m > start {
-                (m, true)
-            } else {
-                (limit, false)
-            }
-        }
-        None => (limit, false),
-    };
-    Row {
-        req,
-        num_tokens: NonZeroU32::new(row_end - start).expect("row must have at least one token"),
-        checkpoint_at_end,
-    }
+/// Only the remaining token budget cuts a prefill row.
+fn cut_row(req: &ReqView, view: &dyn View, max_tokens: u32) -> Row {
+    let (start, mut checkpoints) = view.prefill(req.id);
+    let count = (req.known_len - start).min(max_tokens);
+    checkpoints.retain(|c| start < c.pos && c.pos <= start + count);
+    Row { req: req.id, num_tokens: NonZeroU32::new(count).expect("row must have at least one token"), checkpoints }
 }
 
 /// `plan` fits every group, keeping `reserve` units free in every paged group; `credit` (by

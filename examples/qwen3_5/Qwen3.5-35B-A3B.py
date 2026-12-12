@@ -28,4 +28,6 @@ if __name__ == "__main__":
     # of 88 GiB for KV pages and activations
     oi.serve(trace(CONFIG, max_blocks=256), ckpt, served_model_name=NAME, memory=88 << 30, max_seq_len=4096,
              max_rows=32, state_units=64, port=port,
+             # state checkpoints for prefix caching: a tuning point (docs/state-checkpoints.md)
+             checkpoints_per_request=2, checkpoint_spacing=256,
              sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20})

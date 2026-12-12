@@ -547,9 +547,46 @@ oi.CacheManager(state_restore=oi.Replay())                     # recompute state
 - 图的张量新增一类 `Cache { group, entry, part }`：池在捕获 CUDA Graph 之前切好，地址固定。只读时放在节点的 inputs，被写时放在 outputs；不受 SSA 单写者约束，激活规划器忽略它。算子 ABI 不变。
 - 每步的元数据作为框架定义的输入：`positions`、`cu_seqlens_q`、`cached_lens`；每个 Paged 组的 `block_table`、`write_slots`；每个 State 组的 `in_slots`、`out_slots`，以及块内 checkpoint 的位置与目标槽位。kernel 专用的格式由图里的算子从这些输入推导。
 - **补齐行没有缓存副作用**：所有写用 -1 屏蔽。Paged 组保留 0 号空块供读（每块很小）；State 组不保留空单元（太大），用 `in_slot = -1` 表示零初始状态或空行。
-- checkpoint 在一步结束时封存（7.5.4）：调度器让 chunk 结束在间隔点上；以后 kernel 支持块内输出（`mid_chunk` 能力）时，再在发射前预留目标单元、块内直接写出。
+- checkpoint 由 kernel 在 chunk 中途直接写出（`mid_chunk`，见 7.4.6）：引擎在发射前预留目标单元，GPU 完成后封存发布。调度器不再为了存 checkpoint 切步。
 - 推测解码：验证期间不改原来的 state，新状态写到另一个单元；部分接受时从原 state 前进到实际提交的位置（Replay 模式用 replay 图，否则重新前向），并截断 Paged 组的暂存长度。
 - 多 rank：各 rank 先算出各组可行的单元数，取最小值后再切池、捕获图；记录哪些组在 rank 之间是复制的（如 TP 大于 KV head 数），搬运时去重。
+
+#### 7.4.6 State checkpoint 放在哪里、怎么写出（M0，2026-12-12 定）
+
+> 这一块需要后续着重优化，设计尽量不写死。当前设计、各项取舍、可配置项、计数器与后续方向集中在 `docs/state-checkpoints.md`，改动时同步更新它。
+
+起因与测试数据见 `docs/prefix-cache-issues.md`：原来每次 prefill 只在 prompt 末尾之前最后一个 64 的倍数处结束一步并存 checkpoint，共享 system prompt、问题不同的请求够不到它，命中为 0；而且这一刀让每个超过 64 token 的 prompt 多走一步 prefill，在 MoE 上要多读一遍大部分专家权重（约 20–40 ms）。一个 checkpoint 很大（35B 约 61 MiB，相当于约 3000 个 token 的 KV），State 池只有几十个单元，所以放在哪里比放多少更重要。
+
+**机制：kernel 在 chunk 中途写出（`mid_chunk`）**
+- 每个 State 组新增框架定义的输入 `oi.cache.<g>.ckpt_slots [T]`（i32）：打包后第 t 个 token 算完后，若值不是 -1，就把此刻的 state 写进这个单元；形状与 Paged 组的 `write_slots [T]` 对称，补齐行与 decode 全填 -1，兼容 CUDA Graph。位置 p 的 checkpoint（前 p 个 token 之后的状态）对应 `ckpt_slots[row_start + (p - row_start_pos) - 1]`。
+- `gated_delta_rule` 在更新完该 token 的 S 后写出自己那一片 S（f32）；`gdn_conv` 写出到该 token 为止的最后 K−1 个原始输入（不足时取自输入的 conv state 或零）。目标单元与 in / out 单元都不同，原地更新的约定不变。
+- 调度器只按 token 预算切 prefill，不再为 checkpoint 切步；`Row.checkpoint_at_end` 换成本行要写的 checkpoint 位置列表（严格递增、落在 `(start, end]` 内、对齐）。原来"一步末尾封存 live state、下一步换到新单元"的路径去掉，live 单元从准入到结束一直归请求私有。
+- 引擎在发射前先完成必需的分配（live state、KV 页），再按优先级为 checkpoint 预留单元（每个位置所有 State 组一起预留，任一组拿不到就整体放弃，这一步照常发射）；已在缓存里或本步已有别的请求要写同一（前缀，位置）的跳过。GPU 完成后先发布 KV 页，再封存发布 checkpoint；`Duplicate` 时归还单元。可选的 checkpoint 不计入准入需求，永远不让请求等待或被抢占。
+
+**放置策略**
+- 合法位置是 `checkpoint_align`（64）的倍数；KV 页仍按 16 个 token 发布。`every` 不再作为放置间隔。
+- 候选按优先级：
+  - P0 消息边界提示：服务层给出 system（含工具定义）的结尾，以及多轮对话里最后一条用户消息之前的位置，经 `Submission.checkpoint_hints` 交给引擎（尽力而为，不影响前缀身份）。服务层把要提示的那段消息前缀渲染出来、tokenize，与完整 prompt 的 token 取最长公共前缀得到位置，不把各条消息单独 tokenize 再相加。
+  - P0 分叉点：请求的 KV 匹配长度比它能恢复到的 checkpoint 更深时，在 KV 匹配长度（向下取整）处补一个。没有消息结构的请求（completions、RAG 文档与问题同在一条消息）第 2 个请求补上、第 3 个起命中。
+  - P1 prompt 末尾：`align_down(L − 1)`，用于同一 prompt 重发与多轮续接。
+- 同一请求内相邻 checkpoint 至少相隔 `checkpoint_spacing`（默认 256）个 token（请求恢复所用的那个也算在内），每个请求最多新存 `checkpoints_per_request`（默认 2）个；两者是 `oi.serve` / `oi.Engine` 的参数（Rust 侧 `CheckpointPolicy`），由模型入口文件给出。提示随请求常驻，抢占后重新准入时按实际恢复位置重新筛选。decode 不写 checkpoint。
+
+**淘汰**
+- 两层：来自提示或分叉点的、以及被真正用来恢复过的 checkpoint 受保护；末尾 checkpoint 先在观察区，被用来恢复一次就升为受保护。层内按"最近一次被用来恢复"的时间做 LRU（只经过前缀而没用它恢复不算）。
+- 新 checkpoint 只能挤掉层级不高于自己的；State 池余量很少时暂停写可选 checkpoint。
+- 计数器：请求的、预留成功的、因池子紧放弃的、各层被淘汰的 checkpoint 数，以及"KV 命中了但缺 checkpoint 而损失的 token 数"。有数据后再决定是否要更细的分级或按边际收益淘汰。
+
+**不做**：MoE 输出随批次与分块变化（`docs/prefix-cache-issues.md` 问题 2）M0 不处理，以后需要时做成可选的确定性模式（整条链路固定归约顺序，代价大）。
+
+**实施顺序**：① 两个 GDN kernel 支持 `ckpt_slots` 及测试；② 引擎：调度器不再为 checkpoint 切步、发射前预留与完成后发布、分叉点检测、淘汰层级与计数器；③ 服务层计算消息边界提示；④ GPU 上端到端测试与首字延迟对比。
+
+**已实现与实测**（2026-12-12，Qwen3.5-35B-A3B，RTX PRO 6000，`examples/qwen3_5/check_prefix_serving.py`）：
+- 接口：`Engine::submit_with_checkpoint_hints(req, hints, now)`，Python `Engine.submit(..., checkpoint_hints=...)`；服务层 `ChatTemplate::branch_points` 渲染「该用户消息之前的对话 + 占位用户消息」与完整渲染取公共前缀，再把这段文本 tokenize 后与完整 prompt 的 token 取公共前缀得到位置。计数器在 `Engine::stats()` / `engine.info()`。
+- 放置时，请求恢复所用的 checkpoint 也计入间距：共享 system prompt 的兄弟请求恢复在 448，不会再各自在 512 存一个只省 64 个 token 的末尾 checkpoint。
+- kernel：checkpoint 与「只算到该位置」的终态逐位相同，从 checkpoint 恢复后继续算也逐位相同；非法单元号跳过；CUDA Graph 重放时换 checkpoint 单元结果正确。`gated_delta_rule` 里 `ckpt_slots[t]` 要在每个 token 的开头读：放在末尾时每个 token 都要等一次全局内存延迟，prefill 每 token 慢了 10–15%。
+- 命中：4 个共享约 510 token system prompt、问题不同的并发请求从命中 0 变为 448；思考模式多轮每轮命中 448；第 2 轮命中与不命中的回复完全相同。从块中途写出的 checkpoint（704）恢复，与从 448 恢复相比，最后位置 logits 对不命中的相对误差为 3.5e-2 与 2.6e-2，KL 2.4e-3 与 1.8e-3，greedy 32 个 token 都与不命中相同：差异来自每步算的 token 数不同（GEMM 形状不同），不是 checkpoint 有误。
+- 首字延迟：约 540 token 的冷 prompt 在 HTTP 上为 206 ms（改动前两步 prefill 为 188 ms）；单步 prefill 每 token 约 0.38 ms，与改动前相同。预期中「少切一步省 20–40 ms」没有出现：prefill 的时间主要花在串行的 Gated DeltaNet 上，多一个小步只多几毫秒。
+- 多轮对话中每轮只比上一轮多 100–200 个 token 时，受 256 的间距限制，后续轮次只能命中 system prompt 处的 checkpoint，每轮重算之后的历史；这是用 State 池换命中深度的取舍，有计数器数据后再调。
 
 #### 7.4.5 已实现的部分（M0）
 
@@ -643,7 +680,7 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 | `oi.sample.temperature[B]`、`oi.sample.top_p[B]`、`oi.sample.min_p[B]`（f32），`oi.sample.top_k[B]`（i32），`oi.sample.seed[B]`（i64），`oi.sample.top_logprobs[B]`（i32） | 每请求的采样参数（见 7.7）；随机数由 seed 与 `oi.seq_lens` 派生，重新组 batch、分块、抢占都不改变抽样结果 | 不采样 |
 
 - **采样器在建图时接在主图后面**：它仍是 abc.py 里可选的组件，logits 不出显存，执行器不用改。单独成图（logits 留在显存给下一张图）等结构化输出时再做。
-- **checkpoint**（FromCheckpoint 模式）：一步正好结束在配置的间隔点（`every` 与恢复步长的公倍数）上且 `checkpoint_at_end` 时，GPU 完成后把这一步的 live state 封存为 checkpoint 并发布，下一步分叉到新的单元；所有 State 组在同一位置一起封存。下一步要用的新单元在提交时就拿到（必要时淘汰一个旧 checkpoint），拿不到就不封存、继续原地更新：运行中的请求永远不会因为 checkpoint 等单元（否则 State 池很紧时，每个请求都持有自己的 checkpoint、都在等新单元，会互相卡死）。chunk 在哪里结束由调度器决定。
+- **checkpoint**（FromCheckpoint 模式）：由 kernel 在 chunk 中途写进发射前预留的单元，GPU 完成后封存发布（7.4.6）。预留不到就不写：运行中的请求永远不会因为 checkpoint 等单元（否则 State 池很紧时，每个请求都在等新单元，会互相卡死）。
 
 #### 7.5.5 已实现的部分（M0）
 
@@ -854,6 +891,8 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 分组 GEMM 自己写 | 现成方案在 sm_120 上都不可用或要在主机上给分组大小；该卡上 MoE GEMM 受带宽限制，手写即可接近上限 |
 | dispatch 时就按行搬运输入 | `moe_gemm` 的输入永远连续，gate_up 与 down 共用一个算子；专家并行时收到的数据本来就是连续的 |
 | 8 个专家的结果在 f32 里按槽位顺序累加 | 更准，无原子操作，确定且与批次无关 |
+| State checkpoint 由 kernel 在 chunk 中途写出，调度器不再为此切步 | 写一份约 34 μs；切步在 MoE 上要多读一遍大部分专家权重（约 20–40 ms），且共享前缀够不到唯一的 checkpoint |
+| checkpoint 放在消息边界、分叉点和 prompt 末尾，每请求最多新存 2 个 | 一个 checkpoint 约等于 3000 个 token 的 KV，放在最可能被复用的位置 |
 | 框架不带算子；算子由模型作者在 Python 侧声明，一个源文件一个算子，由框架编译 | 声明与模型放在一起，唯一依据清楚；用户不写构建文件和注册代码；只编译、加载模型用到的算子，改一个算子只重编这一个 |
 | 显式并行模块 + `ParallelConfig` | 算子按形状特化，切分后的形状必须显式可见；不引入切分推导器 |
 | PyO3 进程内建图，Rust 负责服务 | 开发调试顺手，请求路径上没有 GIL |

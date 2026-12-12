@@ -223,7 +223,7 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Response {
                     .await?
             }
         };
-        generate(app.clone(), permit, prompt, params, None, false).await
+        generate(app.clone(), permit, prompt, Vec::new(), params, None, false).await
     };
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
@@ -235,16 +235,26 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
         let (input, params) = validate_chat(req, &app.cfg.defaults)?;
         let permit = admit(&app)?;
         let a = app.clone();
-        let prompt = blocking(move || {
+        let (prompt, hints) = blocking(move || {
+            let invalid = |e: String| ApiError::invalid("messages", e);
             let text = a
                 .template
                 .render(&input.messages, input.tools.as_ref(), true, &input.template_kwargs)
-                .map_err(|e| ApiError::invalid("messages", e.to_string()))?;
-            a.tokenizer.encode(&text, false).map_err(|e| ApiError::invalid("messages", e.to_string()))
+                .map_err(|e| invalid(e.to_string()))?;
+            let prompt = a.tokenizer.encode(&text, false).map_err(|e| invalid(e.to_string()))?;
+            // a branch point in tokens: the tokens of the shared text that the whole prompt's
+            // tokenization also has (a token spanning the boundary belongs to neither side)
+            let mut hints = Vec::new();
+            for bytes in a.template.branch_points(&input.messages, input.tools.as_ref(), &input.template_kwargs, &text)
+            {
+                let shared = a.tokenizer.encode(&text[..bytes], false).map_err(|e| invalid(e.to_string()))?;
+                hints.push(shared.iter().zip(&prompt).take_while(|(x, y)| x == y).count() as u32);
+            }
+            Ok((prompt, hints))
         })
         .await?;
         let splitter = app.think.map(|(open, close)| ReasoningSplitter::new(open, close, &prompt));
-        generate(app.clone(), permit, prompt, params, splitter, true).await
+        generate(app.clone(), permit, prompt, hints, params, splitter, true).await
     };
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
@@ -277,6 +287,7 @@ async fn generate(
     app: Arc<App>,
     permit: OwnedSemaphorePermit,
     prompt: Vec<u32>,
+    checkpoint_hints: Vec<u32>,
     params: GenParams,
     splitter: Option<ReasoningSplitter>,
     chat: bool,
@@ -335,6 +346,7 @@ async fn generate(
         max_new_tokens: max_new,
         stop_tokens,
         sampling,
+        checkpoint_hints,
         output: RequestOutput::new(app.tokenizer.clone(), params.stop.clone(), splitter),
         deadline,
         cancel: cancel.clone(),

@@ -25,6 +25,10 @@ pub struct Submission {
     /// EOS and the request's stop token ids.
     pub stop_tokens: Vec<u32>,
     pub sampling: Sampling,
+    /// Prompt token counts where later requests are likely to branch (the end of the system
+    /// prompt, the history before the last user message): the engine prefers to keep state
+    /// checkpoints there (docs/design.md 7.4.6).
+    pub checkpoint_hints: Vec<u32>,
     pub output: RequestOutput,
     pub deadline: Instant,
     /// Set by the HTTP side when the client went away; checked before every step.
@@ -171,7 +175,7 @@ fn run<D: Device>(mut engine: Engine<D>, inbox: Receiver<Command>, healthy: &Ato
                         priority: 0,
                         sampling: s.sampling,
                     };
-                    match engine.submit(req, now) {
+                    match engine.submit_with_checkpoint_hints(req, s.checkpoint_hints, now) {
                         Ok(id) => {
                             let l = Live {
                                 output: s.output,

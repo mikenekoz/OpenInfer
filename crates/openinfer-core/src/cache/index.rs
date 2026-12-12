@@ -11,6 +11,10 @@ use openinfer_api::prefix::{BlockKey, BoundaryId, InternOutcome, Pos, PrefixErro
 pub struct NoneIndex;
 
 impl PrefixIndex for NoneIndex {
+    fn enabled(&self) -> bool {
+        false
+    }
+
     fn needs_block_keys(&self) -> bool {
         false
     }

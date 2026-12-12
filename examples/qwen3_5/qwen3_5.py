@@ -119,7 +119,7 @@ sigmoid_mul = oi.register_op(
 # Gated DeltaNet: causal conv over the projected q|k|v with a per-sequence conv state, the
 # decay / write gates, the recurrence with a per-sequence f32 state, the gated output norm
 gdn_conv = oi.register_op(
-    "gdn_conv_bf16", source="kernel/gdn_conv.cu", inputs=[BF16, BF16, I32, I32, I32], outputs=[BF16, BF16],
+    "gdn_conv_bf16", source="kernel/gdn_conv.cu", inputs=[BF16, BF16, I32, I32, I32, I32], outputs=[BF16, BF16],
     attrs=oi.Attrs(silu=I32), writes=[1],
 )
 gdn_gates = oi.register_op(
@@ -127,7 +127,7 @@ gdn_gates = oi.register_op(
 )
 gated_delta_rule = oi.register_op(
     "gated_delta_rule_bf16", source="kernel/gated_delta_rule.cu",
-    inputs=[BF16, BF16, BF16, F32, F32, I32, I32, I32], outputs=[BF16, F32],
+    inputs=[BF16, BF16, BF16, F32, F32, I32, I32, I32, I32], outputs=[BF16, F32],
     attrs=oi.Attrs(scale=F32, l2norm_qk=I32), writes=[1], shape=lambda q, k, v, *rest, **attrs: [v],
 )
 rmsnorm_gated = oi.register_op(
@@ -137,7 +137,7 @@ rmsnorm_gated = oi.register_op(
 
 HF = "model.language_model"  # checkpoint name prefix of the text model
 BLOCK = 16  # tokens per KV block
-CHECKPOINT_ALIGN = 64  # tokens between Gated DeltaNet state checkpoints
+CHECKPOINT_ALIGN = 64  # token alignment for Gated DeltaNet state checkpoints
 
 
 @dataclass(frozen=True)
@@ -327,14 +327,14 @@ class GatedDeltaNet(oi.Module):
         c = self.cfg
         hk, hv, dk, dv = c.k_heads, c.v_heads, c.k_head_dim, c.v_head_dim
         st = step.state(self.state)
-        y = gdn_conv(self.qkv(x), self.conv, step.cu_seqlens_q, st.in_slots, st.out_slots, silu=1,
-                     out=[self.cache.conv])
+        y = gdn_conv(self.qkv(x), self.conv, step.cu_seqlens_q, st.in_slots, st.out_slots, st.ckpt_slots,
+                     silu=1, out=[self.cache.conv])
         # q, k, v: column slices of the conv output, rows 2 * hk * dk + hv * dv apart
         q = y.slice(1, 0, hk * dk).unflatten(1, [hk, dk])
         k = y.slice(1, hk * dk, hk * dk).unflatten(1, [hk, dk])
         v = y.slice(1, 2 * hk * dk, hv * dv).unflatten(1, [hv, dv])
         g, beta = gdn_gates(self.a(x), self.b(x), self.A_log, self.dt_bias)
-        o = gated_delta_rule(q, k, v, g, beta, step.cu_seqlens_q, st.in_slots, st.out_slots,
+        o = gated_delta_rule(q, k, v, g, beta, step.cu_seqlens_q, st.in_slots, st.out_slots, st.ckpt_slots,
                              scale=dk ** -0.5, l2norm_qk=1, out=[self.cache.ssm])
         o = rmsnorm_gated(o, self.z(x).view(oi.T, hv, dv), self.norm, eps=c.eps)
         return self.out(o.view(oi.T, hv * dv))
