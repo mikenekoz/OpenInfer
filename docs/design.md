@@ -639,6 +639,15 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
   - logprobs 取 temperature 和过滤之前的原始 log-softmax；可选输出 `oi.logprobs[B]` 与 `oi.top_logprobs.ids / .values[B, N]`（N 建图时固定，Qwen 示例为 20），`oi.sample.top_logprobs` 为 -1 的行跳过这部分计算。
   - 引擎送进图的输入带类型（i32 / i64 / f32）；启动时检查图的采样能力，只有 argmax 的图收到采样或 logprobs 请求时直接拒绝，不偷偷退回 greedy。
   - 重复 / presence / frequency 惩罚、logit_bias、结构化输出属于以后的 `LogitsProcessor`；M0 只支持 `n = 1`。
+- **实现细节**（2026-12-12 与 GPT、Gemini 讨论后定稿）：
+  - 框架输入带类型（`HostInput::{I32, I64, F32}`）；两个能力包各自全有或全无，启动时校验 dtype 与符号形状 `[B]`：采样包（`oi.sample.temperature / top_p / top_k / min_p / seed`）、logprobs 包（输入 `oi.sample.top_logprobs`，输出 `oi.logprobs`、`oi.top_logprobs.ids / .values [B, N]`）。凡 `sample_indices` 为 -1 的行（补齐行、不采样的分块）填惰性值（temperature 0、top_logprobs -1）。
+  - `DeviceCapabilities { sampling, max_top_logprobs: Option<u32> }`（`Some(0)`：只有选中 token 的 logprob）；以 `Engine::submit` 的校验为准，服务用同一份能力提前返回 400。seed 在核心库里是 u64，送进图时按位转成 i64；请求没给时服务接收时生成，抢占重算沿用。
+  - 设备返回 `StepResult { next_ids, logprobs, top: TopLogprobs { ids, values, width } }`，`Output` 多一个 `logprobs: Option<TokenLogprobs { logprob, top }>`；提交前校验采样行的 token id。停止钩子仍是 `(req, token)`，服务在一步结束后把文本、logprob、结束原因组装成一个事件发出。logprobs 每步都拷回（B = 64、N = 20 时约 10 KB），没有行请求时不分配。
+  - `sample.cu`：一个算子，输入 logits、五个参数、`seq_lens`（随机数计数器）、`sample_indices`（只判断是否采样）、`top_logprobs`，attr `top_n`，四个输出；不采样的行写 0 后直接返回，没用到的候选位 id 为 -1。
+  - 抽样：所有路径在最终候选上按 token id 升序累加、取第一个累计值大于目标的 token；权重 `exp((l - m) / T)` 转成 Q.40 定点、64 位整数累加（与顺序无关，CPU 参考实现可完全复现），目标 `__umul64hi(r64, total)`；每次抽样一次 Philox4x32-10，key = seed 的高低 32 位，counter = `(seq_len, 0, 0, 0)`。
+  - 路径：greedy（不要 logprobs）一遍 argmax，与原 `argmax.cu` 逐位相同；常见情况第一遍同时求最大值与 11 位直方图，第二遍把边界桶以上的候选（≤ 2048）收进共享内存排序后一次完成过滤与抽样；候选过多或只开 top-p 时退回 11 + 11 + 10 位的三遍精确 radix；只开 min-p 时按 `exp((l - m) / T) ≥ min_p` 过滤。边界上相等的值按 id 升序取；`-0.0` 归一为 `+0.0`，NaN 当 -inf，有 `+inf` 时在其间均分，一行没有有效 token 时写 -1（引擎让该请求出错）。每行一个 block，不用 workspace。
+  - 服务：chat 的 `logprobs: true` 不带 `top_logprobs` 即 `Some(0)`；每个 token 的 bytes 用 `token_bytes`、text 为其有损 UTF-8；EOS、思考标签与思考部分不进 `logprobs.content`；logprob 记录与文本一起暂存、一起放出（一个字符拆成几个 token 时，这几个 token 的记录等字符完整了才放出，`text_offset` 都指向这个字符），文本被停止字符串截断的 token 丢掉其记录；思考标签是停止字符串的边界（标签前暂存的文本归思考部分，停止字符串不跨标签匹配），`</think>` 之后被丢掉的换行既不参与停止字符串匹配、也没有 logprob 记录；`tool_choice: "none"` 时不把 tools 交给模板；值为 -inf 的候选不输出；completions 的 `text_offset` 改为相对整个回答。
+- **已实现（M0）**：核心库的带类型输入、`Sampling` / `DeviceCapabilities` / `StepResult` / `TokenLogprobs` 与启动校验（GPT）；`examples/qwen3_5/kernel/sample.cu` 与带 CPU 参考实现的测试（Gemini，7 项 GPU 测试首次即全部通过：Philox 已知答案向量、greedy 与 argmax 逐位相同、与 CPU 参考逐 token 一致、卡方、并列与特殊值含三遍 radix、logprobs、批次无关）；服务侧的 logprob 记录、随机 seed、能力检查、`text_offset` 修正（`RequestOutput::push` / `take`）。Qwen 图末尾换成 `sample_tokens`；RTX PRO 6000 上 temperature 0 的对齐结果与换采样器前逐数相同，引擎各路径一致；同 seed 可复现；单请求 decode greedy 108 tok/s、Qwen 默认采样 107 tok/s、带 20 个 top logprobs 94 tok/s。同一请求单独与混批时可能在近乎并列处分叉（不同桶的 GEMM 形状使 logits 差一个 ULP），算子本身批次无关。
 - **结构化输出**：`Sampler` 之前的 `LogitsProcessor` 链中的一种处理器，由语法引擎在 CPU 上计算掩码，与 GPU 前向重叠。
 - **推测解码**：跨调度、KV、执行三部分，以后作为这几个组件的组合实现；M0 / M1 不做，块存储预留回滚能力。
 

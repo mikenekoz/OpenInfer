@@ -10,6 +10,11 @@ use openinfer_api::cache::CacheSpec;
 use openinfer_api::graph::{Bindings, Graph};
 use openinfer_core::cache::{CachePools, UnitId};
 use openinfer_core::device::{backend, DeviceArena, HostArena};
+use openinfer_core::engine::{
+    device::ExecutorDevice,
+    lower::{HostInput, Lowered},
+    Device, DeviceCapabilities, EngineError,
+};
 use openinfer_core::exec::{ExecConfig, ExecError, Executor};
 use openinfer_core::ops::OpRegistry;
 use serde_json::{json, Value};
@@ -210,7 +215,6 @@ fn runs_a_step() {
 #[test]
 fn executor_device_keeps_extra_outputs_from_the_last_step() {
     use openinfer_api::dtype::DType;
-    use openinfer_core::engine::{device::ExecutorDevice, lower::Lowered, Device};
 
     let g = json!({
         "version": 1, "ops": [], "nodes": [],
@@ -220,25 +224,138 @@ fn executor_device_keeps_extra_outputs_from_the_last_step() {
         ],
         "outputs": {"oi.next_ids": 1, "tokens": 0}
     });
-    let graph = Graph::from_json(&g.to_string()).unwrap();
-    let arena = DeviceArena::with_capacity(0, 4096).unwrap();
-    let host = HostArena::reserve(4096).unwrap();
-    let cfg = ExecConfig { max: Bindings { t: Some(4), b: Some(1), p: None }, input_slots: 1, graph_buckets: vec![] };
-    let exec = Executor::new(graph, vec![], &arena, &host, cfg).unwrap();
-    let mut device = ExecutorDevice::new(exec).unwrap();
+    let mut device = executor_device(g).unwrap();
     assert!(device.last_outputs().is_empty());
     for tokens in [vec![11i32, 12, 13], vec![42]] {
         let len = tokens.len() as i64;
         let step = Lowered {
             bindings: Bindings { t: Some(len), b: Some(1), p: None },
-            inputs: vec![("oi.token_ids".into(), tokens.clone()), ("oi.seq_lens".into(), vec![len as i32])],
+            inputs: vec![
+                ("oi.token_ids".into(), HostInput::I32(tokens.clone())),
+                ("oi.seq_lens".into(), HostInput::I32(vec![len as i32])),
+            ],
         };
-        assert_eq!(device.run(&step).unwrap(), [len as i32]);
+        assert_eq!(device.run(&step).unwrap().next_ids, [len as i32]);
         assert_eq!(device.last_outputs().len(), 1);
         let out = &device.last_outputs()["tokens"];
         assert_eq!(out.shape, [len]);
         assert_eq!(out.dtype, DType::I32);
         assert_eq!(out.bytes, tokens.into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<_>>());
+    }
+}
+
+fn executor_device(g: Value) -> Result<ExecutorDevice, EngineError> {
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let arena = DeviceArena::with_capacity(0, 16384).unwrap();
+    let host = HostArena::reserve(16384).unwrap();
+    let cfg = ExecConfig { max: Bindings { t: Some(4), b: Some(4), p: None }, input_slots: 1, graph_buckets: vec![] };
+    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap())
+}
+
+/// Echo the inputs to exercise the sampler ABI without a sampling kernel.
+fn sampler_graph() -> Value {
+    json!({
+        "version": 1, "ops": [], "nodes": [],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.sample.temperature", "shape": ["B"], "dtype": "f32"},
+            {"kind": "input", "id": 1, "name": "oi.sample.top_p", "shape": ["B"], "dtype": "f32"},
+            {"kind": "input", "id": 2, "name": "oi.sample.top_k", "shape": ["B"], "dtype": "i32"},
+            {"kind": "input", "id": 3, "name": "oi.sample.min_p", "shape": ["B"], "dtype": "f32"},
+            {"kind": "input", "id": 4, "name": "oi.sample.seed", "shape": ["B"], "dtype": "i64"},
+            {"kind": "input", "id": 5, "name": "oi.sample.top_logprobs", "shape": ["B"], "dtype": "i32"},
+            {"kind": "view", "id": 6, "of": 2, "offset": 0, "shape": ["B", 1], "strides": [1,1], "dtype": "i32"},
+            {"kind": "view", "id": 7, "of": 1, "offset": 0, "shape": ["B", 1], "strides": [1,1], "dtype": "f32"}
+        ],
+        "outputs": {"oi.next_ids": 2, "oi.logprobs": 0, "oi.top_logprobs.ids": 6, "oi.top_logprobs.values": 7, "seed": 4}
+    })
+}
+
+#[test]
+fn executor_device_validates_sampler_tensors_at_construction() {
+    for (field, value, expected) in [
+        ("/tensors/3/name", json!("oi.unused"), "oi.sample.min_p"), // partial sampling pack
+        ("/tensors/5/name", json!("oi.unused"), "oi.sample.top_logprobs"), // outputs without input
+        ("/outputs", json!({"oi.next_ids": 2}), "oi.logprobs"),     // input without outputs
+        ("/tensors/3/name", json!("oi.sample.x"), "oi.sample.x"),
+        ("/tensors/4/dtype", json!("i32"), "oi.sample.seed"),
+        ("/tensors/4/shape", json!(["T"]), "oi.sample.seed"),
+        ("/tensors/5/shape", json!([4]), "oi.sample.top_logprobs"),
+        ("/outputs/oi.next_ids", json!(1), "oi.next_ids"),
+        ("/outputs/oi.next_ids", json!(6), "oi.next_ids"),
+        ("/outputs/oi.logprobs", json!(2), "oi.logprobs"),
+        ("/outputs/oi.top_logprobs.ids", json!(7), "oi.top_logprobs.ids"),
+        ("/tensors/6/shape", json!(["T", 1]), "oi.top_logprobs.ids"),
+        ("/tensors/6/shape", json!(["B", "B//B"]), "oi.top_logprobs.ids"),
+        ("/tensors/7/shape", json!(["B", 0]), "same width"),
+    ] {
+        let mut graph = sampler_graph();
+        *graph.pointer_mut(field).unwrap() = value;
+        let err = executor_device(graph).err().unwrap();
+        assert!(matches!(err, EngineError::Config(ref msg) if msg.contains(expected)), "{field}: {err}");
+    }
+}
+
+#[test]
+fn executor_device_accepts_independent_packs_and_zero_top_width() {
+    let mut sampling_only = sampler_graph();
+    sampling_only["tensors"].as_array_mut().unwrap().truncate(5);
+    sampling_only["outputs"] = json!({"oi.next_ids": 2});
+    assert_eq!(
+        executor_device(sampling_only).unwrap().capabilities(),
+        DeviceCapabilities { sampling: true, max_top_logprobs: None }
+    );
+
+    let logprobs_only = json!({
+        "version": 1, "ops": [], "nodes": [],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.sample.top_logprobs", "shape": ["B"], "dtype": "i32"},
+            {"kind": "weight", "id": 1, "name": "scores", "shape": [4], "dtype": "f32"},
+            {"kind": "view", "id": 2, "of": 1, "offset": 0, "shape": ["B"], "strides": [1], "dtype": "f32"},
+            {"kind": "view", "id": 3, "of": 0, "offset": 0, "shape": ["B", 0], "strides": [0, 1], "dtype": "i32"},
+            {"kind": "view", "id": 4, "of": 1, "offset": 0, "shape": ["B", 0], "strides": [0, 1], "dtype": "f32"}
+        ],
+        "outputs": {"oi.next_ids": 0, "oi.logprobs": 2, "oi.top_logprobs.ids": 3, "oi.top_logprobs.values": 4}
+    });
+    assert_eq!(
+        executor_device(logprobs_only).unwrap().capabilities(),
+        DeviceCapabilities { sampling: false, max_top_logprobs: Some(0) }
+    );
+}
+
+#[test]
+fn executor_device_returns_requested_sampler_results_and_preserves_i64_seeds() {
+    let mut device = executor_device(sampler_graph()).unwrap();
+    assert_eq!(device.capabilities(), DeviceCapabilities { sampling: true, max_top_logprobs: Some(1) });
+
+    let seeds = [i64::MIN + 3, i64::MAX];
+    for k in [-1, 0, 1] {
+        let step = Lowered {
+            bindings: Bindings { t: Some(2), b: Some(2), p: None },
+            inputs: vec![
+                ("oi.sample.temperature".into(), HostInput::F32(vec![0.0, 0.75])),
+                ("oi.sample.top_p".into(), HostInput::F32(vec![1.0, 0.875])),
+                ("oi.sample.top_k".into(), HostInput::I32(vec![0, 7])),
+                ("oi.sample.min_p".into(), HostInput::F32(vec![0.0, 0.25])),
+                ("oi.sample.seed".into(), HostInput::I64(seeds.to_vec())),
+                ("oi.sample.top_logprobs".into(), HostInput::I32(vec![-1, k])),
+            ],
+        };
+        let result = device.run(&step).unwrap();
+        assert_eq!(result.next_ids, [0, 7]);
+        assert_eq!(result.logprobs, (k >= 0).then(|| vec![0.0, 0.75]));
+        if k > 0 {
+            let top = result.top.unwrap();
+            assert_eq!(top.width, 1);
+            assert_eq!(top.ids, [0, 7]);
+            assert_eq!(top.values, [1.0, 0.875]);
+        } else {
+            assert!(result.top.is_none());
+        }
+        assert_eq!(device.last_outputs().len(), 1);
+        assert_eq!(
+            device.last_outputs()["seed"].bytes,
+            seeds.into_iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>()
+        );
     }
 }
 

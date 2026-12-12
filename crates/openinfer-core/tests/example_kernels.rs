@@ -826,6 +826,7 @@ fn engine_batches_and_caches_like_single_requests() {
         let kv = KvManager::new(&pools, StateRestore::FromCheckpoint { every: 16 }, index).unwrap();
         let cfg = EngineConfig {
             limits: Limits { max_tokens: 256, max_rows: 8 },
+            vocab_size: H as u32,
             max_seq_len: (M * BS) as u32,
             decode_streak: 3,
             namespace: NamespaceKey([3; 32]),
@@ -836,7 +837,13 @@ fn engine_batches_and_caches_like_single_requests() {
         let ids: Vec<u64> = prompts
             .iter()
             .map(|p| {
-                let r = NewRequest { prompt: p.clone(), max_new_tokens: 10, stop_tokens: vec![], priority: 0 };
+                let r = NewRequest {
+                    prompt: p.clone(),
+                    max_new_tokens: 10,
+                    stop_tokens: vec![],
+                    priority: 0,
+                    sampling: Default::default(),
+                };
                 e.submit(r, 0).unwrap()
             })
             .collect();

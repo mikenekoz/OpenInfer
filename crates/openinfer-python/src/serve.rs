@@ -53,12 +53,7 @@ pub fn serve_worker(py: Python<'_>, config: &str) -> PyResult<()> {
     let cfg: WorkerConfig = serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?;
     exit_with_parent(cfg.parent_pid);
     let graph = parse(&cfg.graph)?;
-    let sampling = graph.inputs().any(|(name, _)| name.starts_with("oi.sample."));
-    let mut defaults = sampling_defaults(&cfg.checkpoint, &cfg.serve.sampling_defaults)?;
-    if !sampling {
-        // a graph without a sampler decodes greedily
-        defaults.temperature = 0.0;
-    }
+    let defaults = sampling_defaults(&cfg.checkpoint, &cfg.serve.sampling_defaults)?;
     let e = cfg.engine;
     let build = BuildConfig {
         graph,
@@ -81,10 +76,11 @@ pub fn serve_worker(py: Python<'_>, config: &str) -> PyResult<()> {
         model: s.model,
         checkpoint: cfg.checkpoint,
         defaults,
-        sampling,
         max_seq_len: e.max_seq_len,
         max_pending: s.max_pending,
-        timeout: Duration::from_secs_f64(s.timeout),
+        timeout: Duration::try_from_secs_f64(s.timeout).ok().filter(|t| !t.is_zero()).ok_or_else(|| {
+            PyValueError::new_err(format!("timeout must be a positive number of seconds, got {}", s.timeout))
+        })?,
     };
     py.detach(move || {
         serve(serve_cfg, move || {
@@ -115,6 +111,14 @@ fn sampling_defaults(checkpoint: &std::path::Path, given: &Map<String, Value>) -
         }
         Err(_) => Map::new(),
     };
+    for (key, v) in given {
+        if !["temperature", "top_p", "top_k", "min_p"].contains(&key.as_str()) {
+            return Err(PyValueError::new_err(format!("sampling_defaults: unknown key {key:?}")));
+        }
+        if !v.is_number() {
+            return Err(PyValueError::new_err(format!("sampling_defaults: {key} must be a number, got {v}")));
+        }
+    }
     for source in [&generation, given] {
         let f = |key: &str| source.get(key).and_then(Value::as_f64);
         if let Some(v) = f("temperature") {
@@ -133,9 +137,7 @@ fn sampling_defaults(checkpoint: &std::path::Path, given: &Map<String, Value>) -
             d.temperature = 0.0;
         }
     }
-    if let Some(bad) = given.keys().find(|k| !["temperature", "top_p", "top_k", "min_p"].contains(&k.as_str())) {
-        return Err(PyValueError::new_err(format!("sampling_defaults: unknown key {bad:?}")));
-    }
+    d.validate().map_err(PyValueError::new_err)?;
     Ok(d)
 }
 

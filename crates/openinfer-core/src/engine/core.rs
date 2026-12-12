@@ -24,16 +24,76 @@ use crate::cache::manager::{CacheError, KvManager, Published, Tick};
 use crate::cache::resume::{GroupResume, GroupRule, ReplayBase, StateRestore};
 use crate::cache::{Lease, UnitId, UnitState};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCapabilities {
+    pub sampling: bool,
+    /// Largest count the device accepts on the i32 input. `Some(0)` supports just the selected token's logprob.
+    pub max_top_logprobs: Option<u32>,
+}
+
+/// Sampler outputs in batch order, including any padding rows.
+#[derive(Debug, Default)]
+pub struct StepResult {
+    pub next_ids: Vec<i32>,
+    pub logprobs: Option<Vec<f32>>,
+    pub top: Option<TopLogprobs>,
+}
+
+#[derive(Debug)]
+pub struct TopLogprobs {
+    pub ids: Vec<i32>,
+    pub values: Vec<f32>,
+    /// Number of entries per row of both arrays.
+    pub width: usize,
+}
+
+impl StepResult {
+    fn check_shape(&self, batch: usize) -> Result<(), EngineError> {
+        if self.next_ids.len() != batch || self.logprobs.as_ref().is_some_and(|p| p.len() != batch) {
+            return Err(EngineError::Device(format!("sampled ids and logprobs must have {batch} rows")));
+        }
+        if let Some(top) = &self.top {
+            if batch.checked_mul(top.width) != Some(top.ids.len()) || top.ids.len() != top.values.len() {
+                return Err(EngineError::Device(format!("expected top logprobs of shape [{batch}, {}]", top.width)));
+            }
+        }
+        Ok(())
+    }
+
+    fn token_logprobs(&self, row: usize, k: usize) -> Result<TokenLogprobs, EngineError> {
+        let logprobs =
+            self.logprobs.as_ref().ok_or_else(|| EngineError::Device("missing requested logprobs".into()))?;
+        let mut entries = Vec::new();
+        if k > 0 {
+            let top = self
+                .top
+                .as_ref()
+                .filter(|top| top.width >= k)
+                .ok_or_else(|| EngineError::Device(format!("missing {k} requested top logprobs")))?;
+            let start = row * top.width;
+            entries.reserve(k);
+            for i in start..start + k {
+                if let Ok(id) = u32::try_from(top.ids[i]) {
+                    entries.push((id, top.values[i]));
+                }
+            }
+        }
+        Ok(TokenLogprobs { logprob: logprobs[row], top: entries })
+    }
+}
+
 /// Runs lowered steps. The executor-backed one is [`super::device::ExecutorDevice`].
 pub trait Device {
+    fn capabilities(&self) -> DeviceCapabilities {
+        DeviceCapabilities::default()
+    }
     /// Whether the graph has this input.
     fn has_input(&self, name: &str) -> bool;
     /// The width of the block table input of paged group `group`, if the graph has it.
     fn block_table_width(&self, group: &str) -> Option<u32>;
     /// The smallest captured decode bucket (`T == B`) with at least `rows` rows.
     fn decode_bucket(&self, rows: u32) -> Option<Bindings>;
-    /// Run a step; returns `oi.next_ids`, one token per row (padding rows included).
-    fn run(&mut self, step: &Lowered) -> Result<Vec<i32>, EngineError>;
+    fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,10 +125,56 @@ pub struct EngineConfig {
     pub limits: Limits,
     /// Longest request (prompt and output).
     pub max_seq_len: u32,
+    /// Sampled token ids must be below this bound.
+    pub vocab_size: u32,
     /// Decode steps in a row before waiting requests get a chance.
     pub decode_streak: u32,
     /// The namespace of every request's prefix keys.
     pub namespace: NamespaceKey,
+}
+
+/// Per-request sampler inputs. The default uses greedy decoding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub seed: u64,
+    /// `None` skips logprobs. `Some(0)` returns only the sampled token's logprob.
+    pub top_logprobs: Option<u32>,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Self { temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, seed: 0, top_logprobs: None }
+    }
+}
+
+impl Sampling {
+    fn validate(&self, caps: DeviceCapabilities) -> Result<(), EngineError> {
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err(EngineError::Request("temperature must be finite and nonnegative".into()));
+        }
+        if !(0.0 < self.top_p && self.top_p <= 1.0) {
+            return Err(EngineError::Request("top_p must be in (0, 1]".into()));
+        }
+        if !(0.0..=1.0).contains(&self.min_p) {
+            return Err(EngineError::Request("min_p must be in [0, 1]".into()));
+        }
+        if self.top_k > i32::MAX as u32 {
+            return Err(EngineError::Request("top_k exceeds i32::MAX".into()));
+        }
+        if self.temperature > 0.0 && !caps.sampling {
+            return Err(EngineError::Request("this graph only supports greedy decoding".into()));
+        }
+        if let Some(k) = self.top_logprobs {
+            if caps.max_top_logprobs.is_none_or(|n| k > n) {
+                return Err(EngineError::Request(format!("this graph does not support top_logprobs={k}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A request as submitted.
@@ -79,6 +185,7 @@ pub struct NewRequest {
     /// Generation stops after any of these.
     pub stop_tokens: Vec<u32>,
     pub priority: i32,
+    pub sampling: Sampling,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,13 +195,22 @@ pub enum Finish {
     /// `max_new_tokens` or the longest sequence was reached.
     Length,
     Cancelled,
+    /// The sampler returned an invalid token id.
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprobs {
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
 }
 
 /// What a step produced for one request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Output {
     pub req: ReqId,
     pub token: Option<u32>,
+    pub logprobs: Option<TokenLogprobs>,
     pub finish: Option<Finish>,
     /// Prompt tokens served from the prefix cache at first admission, on the first output only.
     /// Cancelling before admission reports zero.
@@ -106,6 +222,7 @@ struct Request {
     path: RequestPath,
     max_new_tokens: u32,
     stop: Vec<u32>,
+    sampling: Sampling,
     priority: i32,
     arrival: Tick,
     status: ReqStatus,
@@ -148,7 +265,16 @@ impl<D: Device> Engine<D> {
             return Err(EngineError::Config("Replay restore is not supported yet".into()));
         }
         let spec = kv.spec();
-        let mut layout = Layout { paged: Vec::new(), state: Vec::new() };
+        if cfg.vocab_size == 0 {
+            return Err(EngineError::Config("vocab_size must be positive".into()));
+        }
+        let caps = device.capabilities();
+        let mut layout = Layout {
+            paged: Vec::new(),
+            state: Vec::new(),
+            sampling: caps.sampling,
+            logprobs: caps.max_top_logprobs.is_some(),
+        };
         for (g, rule) in rules.groups().iter().enumerate() {
             let name = spec.groups()[g].name.clone();
             match *rule {
@@ -192,6 +318,10 @@ impl<D: Device> Engine<D> {
         &self.device
     }
 
+    pub fn capabilities(&self) -> DeviceCapabilities {
+        self.device.capabilities()
+    }
+
     /// Requests not finished yet.
     pub fn pending(&self) -> usize {
         self.requests.len()
@@ -206,6 +336,7 @@ impl<D: Device> Engine<D> {
                 self.cfg.max_seq_len, req.max_new_tokens
             )));
         }
+        req.sampling.validate(self.capabilities())?;
         let base = self.kv.rules().base_block_size();
         let mut path = RequestPath::new(self.cfg.namespace, base, self.kv.needs_block_keys());
         path.extend(&req.prompt, &[]).map_err(|e| EngineError::Request(e.to_string()))?;
@@ -218,6 +349,7 @@ impl<D: Device> Engine<D> {
                 path,
                 max_new_tokens: req.max_new_tokens,
                 stop: req.stop_tokens,
+                sampling: req.sampling,
                 priority: req.priority,
                 arrival: now,
                 status: ReqStatus::Waiting,
@@ -239,7 +371,13 @@ impl<D: Device> Engine<D> {
         let mut req = self.requests.remove(&id).ok_or(EngineError::NoRequest(id))?;
         self.release_all(&mut req)?;
         self.event(now, Event::Cancelled(id));
-        Ok(Output { req: id, token: None, finish: Some(Finish::Cancelled), cached_tokens: req.cached_tokens })
+        Ok(Output {
+            req: id,
+            token: None,
+            logprobs: None,
+            finish: Some(Finish::Cancelled),
+            cached_tokens: req.cached_tokens,
+        })
     }
 
     /// One scheduling round; returns what the step produced (empty if nothing ran).
@@ -335,12 +473,13 @@ impl<D: Device> Engine<D> {
         let leases = self.lease(&rows)?;
         let lowered = self.lower(&rows)?;
         self.device_steps += 1;
-        let next = self.device.run(&lowered);
+        let result = self.device.run(&lowered);
         for (g, lease) in leases {
             self.kv.store_mut(g).end_lease(lease)?;
         }
-        let next = next?;
-        let outputs = self.commit(&rows, &next, now, stop)?;
+        let result = result?;
+        result.check_shape(lowered.bindings.b.expect("lowered batch") as usize)?;
+        let outputs = self.commit(&rows, &result, now, stop)?;
         self.event(now, Event::Completed);
         Ok(outputs)
     }
@@ -535,6 +674,7 @@ impl<D: Device> Engine<D> {
                     tokens: &req.path.tokens()[*start as usize..end as usize],
                     start: *start,
                     sample: end == req.path.len(),
+                    sampling: &req.sampling,
                     pages: self
                         .layout
                         .paged
@@ -562,51 +702,39 @@ impl<D: Device> Engine<D> {
     fn commit(
         &mut self,
         rows: &[(Row, Pos)],
-        next: &[i32],
+        result: &StepResult,
         now: Tick,
         stop: &mut dyn FnMut(ReqId, u32) -> bool,
     ) -> Result<Vec<Output>, EngineError> {
-        let mut outputs = Vec::new();
+        // Resolve every sampling row before extending paths, publishing cache units or calling the hook.
+        let mut outputs = Vec::with_capacity(rows.len());
         for (b, (r, start)) in rows.iter().enumerate() {
-            let end = start + r.num_tokens.get();
-            let mut req = self.requests.remove(&r.req).expect("row");
-            req.committed = end;
-            let mut publish = Vec::new();
-            // whole pages are final: seal and publish them
-            for (i, p) in self.layout.paged.iter().enumerate() {
-                let full = (end / p.block_size) as usize;
-                for (k, &u) in req.pages[i].iter().enumerate().take(full).skip(req.sealed[i]) {
-                    self.kv.store_mut(p.group).seal(u)?;
-                    publish.push(Published { pos: (k as u32 + 1) * p.block_size, group: p.group, unit: u });
-                }
-                req.sealed[i] = req.sealed[i].max(full);
-            }
-            for i in 0..self.layout.state.len() {
-                let g = self.layout.state[i].group;
-                // the checkpoint this step forked from is read: the cache keeps its own reference
-                if let Some(u) = req.fork[i].take() {
-                    self.kv.release(&[(g, u)])?;
-                }
-                // keep the live state as a checkpoint only if the next step can have a fresh unit
-                // now: a running request never waits for a unit because of a checkpoint
-                if r.checkpoint_at_end {
-                    if let Some(fresh) = self.alloc_now(g)? {
-                        let u = req.live[i].replace(fresh).expect("allocated");
-                        self.kv.store_mut(g).seal(u)?;
-                        publish.push(Published { pos: end, group: g, unit: u });
-                        req.fork[i] = Some(u);
+            let req = &self.requests[&r.req];
+            let mut out = Output { req: r.req, token: None, logprobs: None, finish: None, cached_tokens: None };
+            if start + r.num_tokens.get() == req.path.len() {
+                out.cached_tokens = req.cached_tokens;
+                match u32::try_from(result.next_ids[b]) {
+                    Ok(id) if id < self.cfg.vocab_size => {
+                        out.token = Some(id);
+                        if let Some(k) = req.sampling.top_logprobs {
+                            out.logprobs = Some(result.token_logprobs(b, k as usize)?);
+                        }
                     }
+                    _ => out.finish = Some(Finish::Error),
                 }
             }
-            self.kv.publish(&req.path.path(), &publish, now)?;
+            outputs.push(out);
+        }
 
-            let mut out = Output { req: r.req, token: None, finish: None, cached_tokens: None };
-            if end == req.path.len() {
-                let token = next[b] as u32;
+        for ((r, start), out) in rows.iter().zip(&mut outputs) {
+            let mut req = self.requests.remove(&r.req).expect("row");
+            if out.finish != Some(Finish::Error) {
+                self.commit_cache(&mut req, r, start + r.num_tokens.get(), now)?;
+            }
+            if let Some(token) = out.token {
                 req.path.extend(&[token], &[]).map_err(|e| EngineError::Request(e.to_string()))?;
                 req.generated += 1;
-                out.token = Some(token);
-                out.cached_tokens = req.cached_tokens.take();
+                req.cached_tokens = None;
                 if req.stop.contains(&token) || stop(r.req, token) {
                     out.finish = Some(Finish::Stop);
                 } else if req.generated >= req.max_new_tokens || req.path.len() >= self.cfg.max_seq_len {
@@ -619,11 +747,42 @@ impl<D: Device> Engine<D> {
             } else {
                 self.requests.insert(r.req, req);
             }
-            if out.token.is_some() || out.finish.is_some() {
-                outputs.push(out);
+        }
+        outputs.retain(|out| out.token.is_some() || out.finish.is_some());
+        Ok(outputs)
+    }
+
+    fn commit_cache(&mut self, req: &mut Request, r: &Row, end: Pos, now: Tick) -> Result<(), EngineError> {
+        req.committed = end;
+        let mut publish = Vec::new();
+        // whole pages are final: seal and publish them
+        for (i, p) in self.layout.paged.iter().enumerate() {
+            let full = (end / p.block_size) as usize;
+            for (k, &u) in req.pages[i].iter().enumerate().take(full).skip(req.sealed[i]) {
+                self.kv.store_mut(p.group).seal(u)?;
+                publish.push(Published { pos: (k as u32 + 1) * p.block_size, group: p.group, unit: u });
+            }
+            req.sealed[i] = req.sealed[i].max(full);
+        }
+        for i in 0..self.layout.state.len() {
+            let g = self.layout.state[i].group;
+            // the checkpoint this step forked from is read: the cache keeps its own reference
+            if let Some(u) = req.fork[i].take() {
+                self.kv.release(&[(g, u)])?;
+            }
+            // keep the live state as a checkpoint only if the next step can have a fresh unit
+            // now: a running request never waits for a unit because of a checkpoint
+            if r.checkpoint_at_end {
+                if let Some(fresh) = self.alloc_now(g)? {
+                    let u = req.live[i].replace(fresh).expect("allocated");
+                    self.kv.store_mut(g).seal(u)?;
+                    publish.push(Published { pos: end, group: g, unit: u });
+                    req.fork[i] = Some(u);
+                }
             }
         }
-        Ok(outputs)
+        self.kv.publish(&req.path.path(), &publish, now)?;
+        Ok(())
     }
 
     /// A unit of `group`, evicting one if none is free; `None` if none can be had.

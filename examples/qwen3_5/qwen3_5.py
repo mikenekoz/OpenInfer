@@ -47,10 +47,25 @@ linear_f32 = oi.register_op(
     "linear_bf16_f32", source="kernel/linear.cu", inputs=[BF16, BF16], outputs=[F32],
     link=["cublasLt"], shape=lambda x, w: [[x[0], w[0]]],
 )
-argmax = oi.register_op(
-    "argmax_f32", source="kernel/argmax.cu", inputs=[F32], outputs=[I32],
-    shape=lambda logits: [logits[:-1]],
+# the sampler (docs/design.md 7.7): temperature -> top-k -> top-p -> min-p, Philox keyed by the
+# request's seed at its position; raw log-softmax logprobs of the chosen token and the top `top_n`
+sample = oi.register_op(
+    "sample_f32", source="kernel/sample.cu",
+    inputs=[F32, F32, F32, I32, F32, oi.i64, I32, I32, I32], outputs=[I32, F32, I32, F32],
+    attrs=oi.Attrs(top_n=I32),
+    shape=lambda logits, *rest, top_n: [[logits[0]], [logits[0]], [logits[0], top_n], [logits[0], top_n]],
 )
+TOP_LOGPROBS = 20  # OpenAI's largest top_logprobs
+
+
+def sample_tokens(logits, step: oi.Step, top_n: int = TOP_LOGPROBS) -> dict:
+    """The graph outputs of sampling `logits` [B, V] (each sequence's sampling row)."""
+    s = step.sample
+    ids, logprobs, top_ids, top_values = sample(
+        logits, s.temperature, s.top_p, s.top_k, s.min_p, s.seed, step.seq_lens, step.sample_indices,
+        s.top_logprobs, top_n=top_n)
+    return {"oi.next_ids": ids, "oi.logprobs": logprobs, "oi.top_logprobs.ids": top_ids,
+            "oi.top_logprobs.values": top_values}
 # picks each sampling row's last token before the head (-1: the row does not sample)
 gather_rows = oi.register_op(
     "gather_rows_bf16", source="kernel/gather_rows.cu", inputs=[BF16, I32], outputs=[BF16],
@@ -332,7 +347,7 @@ class Qwen3_5(oi.Module):
             hidden[f"hidden.{i}"] = h
         # the head only on each sequence's sampling row
         logits = linear_f32(self.final_norm(gather_rows(h, step.sample_indices)), self.embed_tokens)
-        out = {"oi.next_ids": argmax(logits)}
+        out = sample_tokens(logits, step)
         if self.debug:
             out.update(hidden, logits=logits)
         return out

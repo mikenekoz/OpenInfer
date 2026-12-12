@@ -10,6 +10,7 @@
 //! | `oi.cu_seqlens_q[B + 1]` | `0`, then the running sum of the rows' token counts |
 //! | `oi.seq_lens[B]` | `start + tokens.len()` (this step's tokens included) |
 //! | `oi.sample_indices[B]` | index in `0..T` of the row's last token if it samples, else -1 |
+//! | `oi.sample.*[B]` | sampling parameters for active sampling rows, greedy defaults for the rest |
 //! | `oi.cache.<g>.block_table[B, M]` | paged group `g`: unit of page `k` of the row, `0` (the null unit) past its pages |
 //! | `oi.cache.<g>.write_slots[T]` | paged group `g`: `unit * block_size + offset` of each token's page slot |
 //! | `oi.cache.<g>.in_slots[B]`, `oi.cache.<g>.out_slots[B]` | state group `g`: the unit read / written, -1 for none |
@@ -23,6 +24,7 @@ use openinfer_api::cache::GroupId;
 use openinfer_api::graph::Bindings;
 use openinfer_api::prefix::Pos;
 
+use super::Sampling;
 use crate::cache::UnitId;
 
 pub const TOKEN_IDS: &str = "oi.token_ids";
@@ -30,6 +32,12 @@ pub const POSITIONS: &str = "oi.positions";
 pub const CU_SEQLENS_Q: &str = "oi.cu_seqlens_q";
 pub const SEQ_LENS: &str = "oi.seq_lens";
 pub const SAMPLE_INDICES: &str = "oi.sample_indices";
+pub const TEMPERATURE: &str = "oi.sample.temperature";
+pub const TOP_P: &str = "oi.sample.top_p";
+pub const TOP_K: &str = "oi.sample.top_k";
+pub const MIN_P: &str = "oi.sample.min_p";
+pub const SEED: &str = "oi.sample.seed";
+pub const TOP_LOGPROBS: &str = "oi.sample.top_logprobs";
 /// The graph output with one sampled token per row (`[B]`, i32).
 pub const NEXT_IDS: &str = "oi.next_ids";
 
@@ -38,11 +46,13 @@ pub fn cache_input(group: &str, what: &str) -> String {
     format!("oi.cache.{group}.{what}")
 }
 
-/// The cache groups whose inputs a step carries, in this order.
+/// Cache groups (in input order) and optional sampler inputs carried by a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub paged: Vec<PagedLayout>,
     pub state: Vec<StateLayout>,
+    pub sampling: bool,
+    pub logprobs: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +78,7 @@ pub struct LowerRow<'a> {
     /// Tokens of the request before them.
     pub start: Pos,
     pub sample: bool,
+    pub sampling: &'a Sampling,
     /// Per `Layout::paged` entry: the units of pages `0, 1, ...` covering `[0, start + tokens.len())`
     /// (exactly `ceil((start + tokens.len()) / block_size)` of them).
     pub pages: Vec<&'a [UnitId]>,
@@ -75,11 +86,19 @@ pub struct LowerRow<'a> {
     pub state: Vec<(Option<UnitId>, Option<UnitId>)>,
 }
 
-/// A lowered step: its bindings and every input, all i32.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A framework input ready to copy into the executor's staging buffer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostInput {
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+    F32(Vec<f32>),
+}
+
+/// A lowered step with its shape bindings and typed framework inputs.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Lowered {
     pub bindings: Bindings,
-    pub inputs: Vec<(String, Vec<i32>)>,
+    pub inputs: Vec<(String, HostInput)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -123,12 +142,29 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
     positions.resize(t, 0);
 
     let mut inputs = vec![
-        (TOKEN_IDS.into(), token_ids),
-        (POSITIONS.into(), positions),
-        (CU_SEQLENS_Q.into(), cu_seqlens_q),
-        (SEQ_LENS.into(), seq_lens),
-        (SAMPLE_INDICES.into(), sample_indices),
+        (TOKEN_IDS.into(), HostInput::I32(token_ids)),
+        (POSITIONS.into(), HostInput::I32(positions)),
+        (CU_SEQLENS_Q.into(), HostInput::I32(cu_seqlens_q)),
+        (SEQ_LENS.into(), HostInput::I32(seq_lens)),
+        (SAMPLE_INDICES.into(), HostInput::I32(sample_indices)),
     ];
+    let inert = Sampling::default();
+    let params = || {
+        rows.iter().map(|row| if row.sample { row.sampling } else { &inert }).chain(std::iter::repeat(&inert)).take(b)
+    };
+    if layout.sampling {
+        inputs.extend([
+            (TEMPERATURE.into(), HostInput::F32(params().map(|p| p.temperature).collect())),
+            (TOP_P.into(), HostInput::F32(params().map(|p| p.top_p).collect())),
+            (TOP_K.into(), HostInput::I32(params().map(|p| p.top_k as i32).collect())),
+            (MIN_P.into(), HostInput::F32(params().map(|p| p.min_p).collect())),
+            (SEED.into(), HostInput::I64(params().map(|p| p.seed as i64).collect())),
+        ]);
+    }
+    if layout.logprobs {
+        let counts = params().map(|p| p.top_logprobs.map_or(-1, |k| k as i32)).collect();
+        inputs.push((TOP_LOGPROBS.into(), HostInput::I32(counts)));
+    }
     for (g, group) in layout.paged.iter().enumerate() {
         let width = group.max_blocks as usize;
         let mut block_table = vec![0; b * width];
@@ -144,8 +180,8 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
             }));
         }
         write_slots.resize(t, -1);
-        inputs.push((cache_input(&group.name, "block_table"), block_table));
-        inputs.push((cache_input(&group.name, "write_slots"), write_slots));
+        inputs.push((cache_input(&group.name, "block_table"), HostInput::I32(block_table)));
+        inputs.push((cache_input(&group.name, "write_slots"), HostInput::I32(write_slots)));
     }
     for (g, group) in layout.state.iter().enumerate() {
         let mut in_slots = vec![-1; b];
@@ -155,8 +191,8 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
             in_slots[i] = read.map_or(-1, |unit| unit.0 as i32);
             out_slots[i] = write.map_or(-1, |unit| unit.0 as i32);
         }
-        inputs.push((cache_input(&group.name, "in_slots"), in_slots));
-        inputs.push((cache_input(&group.name, "out_slots"), out_slots));
+        inputs.push((cache_input(&group.name, "in_slots"), HostInput::I32(in_slots)));
+        inputs.push((cache_input(&group.name, "out_slots"), HostInput::I32(out_slots)));
     }
 
     Ok(Lowered { bindings: Bindings { t: Some(t as i64), b: Some(b as i64), p: None }, inputs })

@@ -1,5 +1,7 @@
 //! The HTTP server: OpenAI-compatible routes over the engine thread (docs/design.md 7.9).
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use openinfer_core::engine::{Device, Engine};
+use openinfer_core::engine::{Device, Engine, Sampling};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -37,9 +39,9 @@ pub struct ServeConfig {
     pub model: String,
     /// The checkpoint directory: tokenizer, chat template, EOS ids.
     pub checkpoint: PathBuf,
+    /// Used when a request does not say; a graph without a sampler decodes greedily whatever these
+    /// are.
     pub defaults: SamplingDefaults,
-    /// Whether the graph samples (`oi.sample.*` inputs); without it only greedy requests are served.
-    pub sampling: bool,
     /// The engine's longest request (prompt and output).
     pub max_seq_len: u32,
     /// Requests admitted at once (tokenizing, waiting or running); more get 503.
@@ -66,6 +68,18 @@ struct App {
     admission: Arc<Semaphore>,
     created: u64,
     next_id: AtomicU64,
+    /// Feeds the seeds of requests that give none.
+    seeds: AtomicU64,
+}
+
+impl App {
+    /// A seed no other request of this process gets (SplitMix64 over a per-process start).
+    fn fresh_seed(&self) -> u64 {
+        let mut z = self.seeds.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
 }
 
 /// A model's HTTP routes and their engine thread.
@@ -86,7 +100,12 @@ impl Server {
             .map_err(|e| ServeError::Setup(e.to_string()))?;
         let think = tokenizer.token_id("<think>").zip(tokenizer.token_id("</think>"));
         let engine = EngineHandle::start(build).map_err(ServeError::Setup)?;
+        let mut cfg = cfg;
+        if !engine.capabilities().sampling {
+            cfg.defaults.temperature = 0.0;
+        }
         let app = Arc::new(App {
+            seeds: AtomicU64::new(RandomState::new().hash_one(unix_time())),
             admission: Arc::new(Semaphore::new(cfg.max_pending)),
             created: unix_time(),
             next_id: AtomicU64::new(0),
@@ -265,6 +284,9 @@ async fn generate(
     let deadline = Instant::now() + app.cfg.timeout;
     let param = if chat { "messages" } else { "prompt" };
     let max_seq = app.cfg.max_seq_len as usize;
+    if prompt.is_empty() {
+        return Err(ApiError::invalid(param, "the prompt is empty"));
+    }
     if prompt.len() >= max_seq {
         return Err(ApiError::invalid(
             param,
@@ -279,12 +301,28 @@ async fn generate(
             format!("max_tokens must be 1..={room} for this prompt of {} tokens", prompt.len()),
         ));
     }
-    if !app.cfg.sampling && (params.temperature > 0.0 || params.logprobs.is_some()) {
-        return Err(ApiError::invalid(
-            "temperature",
-            "this model's graph only decodes greedily: use temperature 0 and no logprobs",
-        ));
+    let caps = app.engine.capabilities();
+    if params.temperature > 0.0 && !caps.sampling {
+        return Err(ApiError::invalid("temperature", "this model's graph only decodes greedily: use temperature 0"));
     }
+    if let Some(k) = params.logprobs {
+        if caps.max_top_logprobs.is_none_or(|n| k > n) {
+            let what = caps.max_top_logprobs.map_or("no logprobs".to_string(), |n| format!("at most {n} top logprobs"));
+            return Err(ApiError::invalid(
+                if chat { "top_logprobs" } else { "logprobs" },
+                format!("this model's graph gives {what}"),
+            ));
+        }
+    }
+    let sampling = Sampling {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        top_k: params.top_k as u32,
+        min_p: params.min_p,
+        // the bits of a client's seed, else a fresh one: preemption keeps the request's seed
+        seed: params.seed.map_or_else(|| app.fresh_seed(), |s| s as u64),
+        top_logprobs: params.logprobs,
+    };
     let mut stop_tokens = params.stop_token_ids.clone();
     if !params.ignore_eos {
         stop_tokens.extend_from_slice(app.tokenizer.eos_ids());
@@ -296,6 +334,7 @@ async fn generate(
         prompt,
         max_new_tokens: max_new,
         stop_tokens,
+        sampling,
         output: RequestOutput::new(app.tokenizer.clone(), params.stop.clone(), splitter),
         deadline,
         cancel: cancel.clone(),
@@ -311,7 +350,8 @@ async fn generate(
         created: unix_time(),
         model: app.cfg.model.clone(),
     };
-    let reply = Reply { header, chat, prompt_tokens, include_usage: params.include_usage };
+    let reply =
+        Reply { header, chat, prompt_tokens, include_usage: params.include_usage, logprobs: params.logprobs.is_some() };
     if params.stream {
         Ok(Sse::new(reply.stream(rx, guard)).keep_alive(KeepAlive::default()).into_response())
     } else {
@@ -324,6 +364,8 @@ struct Reply {
     chat: bool,
     prompt_tokens: u32,
     include_usage: bool,
+    /// The request asked for logprobs.
+    logprobs: bool,
 }
 
 impl Reply {
@@ -332,20 +374,22 @@ impl Reply {
     }
 
     async fn collect(self, mut rx: UnboundedReceiver<Event>, _guard: Guard) -> Result<Value, ApiError> {
-        let (mut content, mut reasoning) = (String::new(), String::new());
+        let (mut content, mut reasoning, mut lps) = (String::new(), String::new(), Vec::new());
         while let Some(ev) = rx.recv().await {
             match ev {
-                Event::Text(t) => {
-                    content.push_str(&t.content);
-                    reasoning.push_str(&t.reasoning);
+                Event::Delta(d) => {
+                    content.push_str(&d.text.content);
+                    reasoning.push_str(&d.text.reasoning);
+                    lps.extend(d.logprobs);
                 }
                 Event::Done { stopped, completion_tokens, cached_tokens } => {
                     let finish = if stopped { FinishReason::Stop } else { FinishReason::Length };
                     let usage = self.usage(completion_tokens, cached_tokens);
+                    let lps = self.logprobs.then_some(lps.as_slice());
                     return Ok(if self.chat {
-                        chat_response(&self.header, &content, &reasoning, finish, None, &usage)
+                        chat_response(&self.header, &content, &reasoning, finish, lps, &usage)
                     } else {
-                        completion_response(&self.header, &content, finish, None, &usage)
+                        completion_response(&self.header, &content, finish, lps, &usage)
                     });
                 }
                 Event::Error(e) => return Err(ApiError::internal(e)),
@@ -371,14 +415,16 @@ impl Reply {
                 }
                 guard.as_ref()?; // finished
                 match rx.recv().await {
-                    Some(Event::Text(t)) => {
-                        if t.content.is_empty() && t.reasoning.is_empty() && !(reply.chat && first) {
+                    Some(Event::Delta(d)) => {
+                        let t = &d.text;
+                        let lps = (reply.logprobs && !d.logprobs.is_empty()).then_some(d.logprobs.as_slice());
+                        if t.content.is_empty() && t.reasoning.is_empty() && lps.is_none() && !(reply.chat && first) {
                             continue;
                         }
                         queue.push_back(json(if reply.chat {
-                            chat_chunk(&reply.header, first, &t.content, &t.reasoning, None, None)
+                            chat_chunk(&reply.header, first, &t.content, &t.reasoning, None, lps)
                         } else {
-                            completion_chunk(&reply.header, &t.content, None, None)
+                            completion_chunk(&reply.header, &t.content, None, lps)
                         }));
                         first = false;
                     }

@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use openinfer_core::engine::TokenLogprobs;
 use openinfer_server::output::{ReasoningSplitter, RequestOutput, Split};
+use openinfer_server::protocol::TokenLogprob;
 use openinfer_server::tokenizer::TextTokenizer;
 
 fn tokenizer() -> Option<Arc<TextTokenizer>> {
@@ -17,25 +19,40 @@ fn tokenizer() -> Option<Arc<TextTokenizer>> {
     Some(Arc::new(TextTokenizer::from_dir(&dir).unwrap()))
 }
 
-/// Run `ids` through a fresh `RequestOutput`; the collected parts and whether a stop string ended
-/// it (then the tokens after it are not pushed).
-fn run(tok: &Arc<TextTokenizer>, ids: &[u32], stop: &[&str], prompt: Option<&[u32]>) -> (Split, bool) {
+/// Run `ids` through a fresh `RequestOutput` the way the engine thread does (push in the hook,
+/// take after the step), each token scored with logprob `-(index + 1)`; the collected parts, the
+/// logprob records and whether a stop string ended it (the tokens after it are not pushed).
+fn run_scored(
+    tok: &Arc<TextTokenizer>,
+    ids: &[u32],
+    stop: &[&str],
+    prompt: Option<&[u32]>,
+) -> (Split, Vec<TokenLogprob>, bool) {
     let splitter =
         prompt.map(|p| ReasoningSplitter::new(tok.token_id("<think>").unwrap(), tok.token_id("</think>").unwrap(), p));
     let mut out = RequestOutput::new(tok.clone(), stop.iter().map(|s| s.to_string()).collect(), splitter);
-    let mut all = Split::default();
-    for &id in ids {
-        let (part, stopped) = out.push(id).unwrap();
-        all.reasoning.push_str(&part.reasoning);
-        all.content.push_str(&part.content);
+    let (mut all, mut records) = (Split::default(), Vec::new());
+    let mut add = |d: openinfer_server::output::Delta| {
+        all.reasoning.push_str(&d.text.reasoning);
+        all.content.push_str(&d.text.content);
+        records.extend(d.logprobs);
+    };
+    for (i, &id) in ids.iter().enumerate() {
+        let stopped = out.push(id).unwrap();
+        let scores = TokenLogprobs { logprob: -(i as f32 + 1.0), top: vec![(id, -0.5), (0, f32::NEG_INFINITY)] };
+        add(out.take(Some(&scores)));
         if stopped {
-            return (all, true);
+            return (all, records, true);
         }
     }
-    let part = out.finish().unwrap();
-    all.reasoning.push_str(&part.reasoning);
-    all.content.push_str(&part.content);
-    (all, false)
+    out.finish().unwrap();
+    add(out.take(None));
+    (all, records, false)
+}
+
+fn run(tok: &Arc<TextTokenizer>, ids: &[u32], stop: &[&str], prompt: Option<&[u32]>) -> (Split, bool) {
+    let (split, _, stopped) = run_scored(tok, ids, stop, prompt);
+    (split, stopped)
 }
 
 #[test]
@@ -77,4 +94,86 @@ fn stop_strings_end_the_reply_on_their_token() {
     let (out, stopped) = run(&tok, &ids, &[" STOP"], Some(&prompt));
     assert!(stopped);
     assert_eq!((out.reasoning.as_str(), out.content.as_str()), ("Plan A.", ""));
+}
+
+#[test]
+fn logprob_records_follow_their_text() {
+    let Some(tok) = tokenizer() else { return };
+    let ids = tok.encode("Hello world. Bye 🙂", false).unwrap();
+    // every content token has a record, in order, with its bytes and a running character offset
+    let (out, records, _) = run_scored(&tok, &ids, &[], None);
+    assert_eq!(records.len(), ids.len());
+    let joined: Vec<u8> = records.iter().flat_map(|r| r.bytes.clone()).collect();
+    assert_eq!(String::from_utf8(joined).unwrap(), out.content);
+    for (i, r) in records.iter().enumerate() {
+        assert_eq!(r.logprob, -(i as f32 + 1.0));
+        assert_eq!(r.top.len(), 1, "the -inf candidate is dropped");
+        let before: usize = records[..i].iter().map(|r| r.text.chars().count()).sum();
+        assert_eq!(r.offset, before);
+    }
+    // a stop string cutting a token drops that token's record (its bytes would show the cut text)
+    let (out, records, stopped) = run_scored(&tok, &ids, &[" Bye"], None);
+    assert!(stopped);
+    assert_eq!(out.content, "Hello world.");
+    let joined: Vec<u8> = records.iter().flat_map(|r| r.bytes.clone()).collect();
+    assert_eq!(String::from_utf8(joined).unwrap(), "Hello world.");
+    // reasoning tokens and thinking tags have no records
+    let prompt = tok.encode("<think>\n", false).unwrap();
+    let ids = tok.encode("Plan.\n</think>\n\nAnswer", false).unwrap();
+    let (out, records, _) = run_scored(&tok, &ids, &[], Some(&prompt));
+    assert_eq!((out.reasoning.as_str(), out.content.as_str()), ("Plan.", "Answer"));
+    let joined: Vec<u8> = records.iter().flat_map(|r| r.bytes.clone()).collect();
+    assert_eq!(String::from_utf8_lossy(&joined).trim_start_matches('\n'), "Answer");
+}
+
+#[test]
+fn the_closing_tag_bounds_stop_strings_and_newlines() {
+    let Some(tok) = tokenizer() else { return };
+    let close = tok.token_id("</think>").unwrap();
+    let prompt = tok.encode("<think>\n", false).unwrap();
+    let enc = |s: &str| tok.encode(s, false).unwrap();
+    // reasoning ends with "E", the start of the stop string "END": it stays in the reasoning, and
+    // "END" does not match across the tag
+    let ids = [enc("Think E"), vec![close], enc("ND answer")].concat();
+    let (out, records, stopped) = run_scored(&tok, &ids, &["END"], Some(&prompt));
+    assert!(!stopped);
+    assert_eq!((out.reasoning.as_str(), out.content.as_str()), ("Think E", "ND answer"));
+    let joined: Vec<u8> = records.iter().flat_map(|r| r.bytes.clone()).collect();
+    assert_eq!(String::from_utf8(joined).unwrap(), "ND answer");
+    // the newlines after the tag are dropped: "\n\n" as a stop string does not see them, and
+    // they have no logprob records
+    let ids = [enc("Plan.\n"), vec![close], enc("\n\nFirst.\n\nSecond.")].concat();
+    let (out, records, stopped) = run_scored(&tok, &ids, &["\n\n"], Some(&prompt));
+    assert!(stopped);
+    assert_eq!((out.reasoning.as_str(), out.content.as_str()), ("Plan.", "First."));
+    let joined: Vec<u8> = records.iter().flat_map(|r| r.bytes.clone()).collect();
+    assert_eq!(String::from_utf8(joined).unwrap(), "First.");
+}
+
+#[test]
+fn characters_split_over_tokens_keep_their_records_together() {
+    let Some(tok) = tokenizer() else { return };
+    // a character the tokenizer spells with several byte-level tokens
+    let ch = ["𓀀", "𪚥", "🫠", "𝔘", "龘"].into_iter().find(|c| tok.encode(c, false).unwrap().len() > 1).unwrap();
+    let ids = tok.encode(&format!("ab{ch}cd{ch}"), false).unwrap();
+    let (out, records, _) = run_scored(&tok, &ids, &[], None);
+    assert_eq!(out.content, format!("ab{ch}cd{ch}"));
+    let joined: Vec<u8> = records.iter().flat_map(|r| r.bytes.clone()).collect();
+    assert_eq!(String::from_utf8(joined).unwrap(), out.content);
+    // offsets are character positions in the text: the pieces of one character share it
+    let text: Vec<char> = out.content.chars().collect();
+    for r in &records {
+        assert!(r.offset <= text.len());
+        if !r.text.contains('\u{fffd}') {
+            assert_eq!(text[r.offset..].iter().take(r.text.chars().count()).collect::<String>(), r.text);
+        }
+    }
+    let ch_at = out.content.chars().position(|c| c.to_string() == ch).unwrap();
+    assert!(records.iter().filter(|r| r.text.contains('\u{fffd}')).all(|r| r.offset == ch_at || r.offset == ch_at + 3));
+    // a stop string on the split character: no record of its pieces escapes
+    let (out, records, stopped) = run_scored(&tok, &ids, &[ch], None);
+    assert!(stopped);
+    assert_eq!(out.content, "ab");
+    let joined: Vec<u8> = records.iter().flat_map(|r| r.bytes.clone()).collect();
+    assert_eq!(String::from_utf8(joined).unwrap(), "ab");
 }

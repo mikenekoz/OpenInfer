@@ -13,8 +13,8 @@ use http_body_util::BodyExt;
 use openinfer_core::api::{cache::CacheSpec, graph::Bindings, prefix::NamespaceKey};
 use openinfer_core::cache::{index::NoneIndex, manager::KvManager, resume::StateRestore, CachePools};
 use openinfer_core::device::DeviceArena;
-use openinfer_core::engine::lower::{Lowered, CU_SEQLENS_Q, TOKEN_IDS};
-use openinfer_core::engine::{sched::Limits, Device, Engine, EngineConfig, EngineError};
+use openinfer_core::engine::lower::{HostInput, Lowered, CU_SEQLENS_Q, TOKEN_IDS};
+use openinfer_core::engine::{sched::Limits, Device, Engine, EngineConfig, EngineError, StepResult};
 use openinfer_server::http::{ServeConfig, Server};
 use openinfer_server::protocol::SamplingDefaults;
 use serde_json::{json, Value};
@@ -47,20 +47,24 @@ impl Device for FakeDevice {
         None
     }
 
-    fn run(&mut self, step: &Lowered) -> Result<Vec<i32>, EngineError> {
+    fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError> {
         if let Some(steps) = &self.steps {
             steps.recv_timeout(Duration::from_secs(5)).map_err(|e| EngineError::Device(e.to_string()))?;
         }
-        let input = |name| &step.inputs.iter().find(|(n, _)| n == name).unwrap().1;
+        let input = |name| match &step.inputs.iter().find(|(n, _)| n == name).unwrap().1 {
+            HostInput::I32(v) => v,
+            _ => panic!("expected i32 {name}"),
+        };
         let ids = input(TOKEN_IDS);
-        Ok(input(CU_SEQLENS_Q)[1..]
+        let next_ids = input(CU_SEQLENS_Q)[1..]
             .iter()
             .map(|&end| {
                 let last = ids[end as usize - 1];
                 let next = self.reply.iter().position(|&id| id == last).map_or(0, |i| i + 1);
                 self.reply.get(next).copied().unwrap_or(self.eos)
             })
-            .collect())
+            .collect();
+        Ok(StepResult { next_ids, ..Default::default() })
     }
 }
 
@@ -78,6 +82,7 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>) -> Option<(Router, us
     let n = reply.len();
     assert_eq!(reply.iter().collect::<HashSet<_>>().len(), n, "the scripted tokens must be distinct");
     let device = FakeDevice { reply, eos: tokenizer.token_to_id("<|im_end|>").unwrap() as i32, steps };
+    let vocab_size = tokenizer.get_vocab_size(true) as u32;
     drop(tokenizer);
     let cfg = ServeConfig {
         host: "127.0.0.1".into(),
@@ -85,7 +90,6 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>) -> Option<(Router, us
         model: MODEL.into(),
         checkpoint,
         defaults: SamplingDefaults { temperature: 0.0, ..Default::default() },
-        sampling: false,
         max_seq_len: MAX_SEQ_LEN,
         max_pending,
         timeout: Duration::from_secs(30),
@@ -101,6 +105,7 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>) -> Option<(Router, us
         let kv = KvManager::new(&pools, StateRestore::FromCheckpoint { every: BLOCK }, Box::new(NoneIndex)).unwrap();
         let cfg = EngineConfig {
             limits: Limits { max_tokens: MAX_SEQ_LEN, max_rows: 1 },
+            vocab_size,
             max_seq_len: MAX_SEQ_LEN,
             decode_streak: 4,
             namespace: NamespaceKey([0; 32]),

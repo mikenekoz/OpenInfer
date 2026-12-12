@@ -13,10 +13,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use openinfer_core::engine::{Device, Engine, Finish, NewRequest, ReqId};
+use openinfer_core::engine::{Device, DeviceCapabilities, Engine, Finish, NewRequest, ReqId, Sampling};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::output::{RequestOutput, Split};
+use crate::output::{Delta, RequestOutput};
 
 /// One request for the engine thread.
 pub struct Submission {
@@ -24,6 +24,7 @@ pub struct Submission {
     pub max_new_tokens: u32,
     /// EOS and the request's stop token ids.
     pub stop_tokens: Vec<u32>,
+    pub sampling: Sampling,
     pub output: RequestOutput,
     pub deadline: Instant,
     /// Set by the HTTP side when the client went away; checked before every step.
@@ -34,8 +35,13 @@ pub struct Submission {
 /// What a request's HTTP handler receives, in order: text, then exactly one `Done` or `Error`.
 #[derive(Debug)]
 pub enum Event {
-    Text(Split),
-    Done { stopped: bool, completion_tokens: u32, cached_tokens: u32 },
+    /// New text and the logprob records that go with it.
+    Delta(Delta),
+    Done {
+        stopped: bool,
+        completion_tokens: u32,
+        cached_tokens: u32,
+    },
     Error(String),
 }
 
@@ -54,12 +60,15 @@ struct Live {
     cached: u32,
     /// A stop string matched: its text is already final.
     stopped: bool,
+    /// Output processing failed in the hook (the hook stopped the request).
+    failed: Option<String>,
 }
 
 /// The engine thread and the channel into it.
 pub struct EngineHandle {
     commands: Sender<Command>,
     healthy: Arc<AtomicBool>,
+    capabilities: DeviceCapabilities,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -79,7 +88,7 @@ impl EngineHandle {
             .name("oi-engine".into())
             .spawn(move || match build() {
                 Ok(engine) => {
-                    built_tx.send(Ok(())).ok();
+                    built_tx.send(Ok(engine.capabilities())).ok();
                     run(engine, inbox, &flag);
                 }
                 Err(e) => {
@@ -87,13 +96,18 @@ impl EngineHandle {
                 }
             })
             .map_err(|e| e.to_string())?;
-        built_rx.recv().map_err(|_| "the engine thread panicked while building".to_string())??;
-        Ok(Self { commands, healthy, thread: Some(thread) })
+        let capabilities = built_rx.recv().map_err(|_| "the engine thread panicked while building".to_string())??;
+        Ok(Self { commands, healthy, capabilities, thread: Some(thread) })
     }
 
     /// Hand a request to the engine thread. `false`: the engine is gone.
     pub fn submit(&self, s: Submission) -> bool {
         self.commands.send(Command::Submit(Box::new(s))).is_ok()
+    }
+
+    /// What the engine's graph can do (sampling, logprobs).
+    pub fn capabilities(&self) -> DeviceCapabilities {
+        self.capabilities
     }
 
     /// False after the engine failed: every request since ends with an error.
@@ -155,6 +169,7 @@ fn run<D: Device>(mut engine: Engine<D>, inbox: Receiver<Command>, healthy: &Ato
                         max_new_tokens: s.max_new_tokens,
                         stop_tokens: s.stop_tokens,
                         priority: 0,
+                        sampling: s.sampling,
                     };
                     match engine.submit(req, now) {
                         Ok(id) => {
@@ -166,6 +181,7 @@ fn run<D: Device>(mut engine: Engine<D>, inbox: Receiver<Command>, healthy: &Ato
                                 tokens: 0,
                                 cached: 0,
                                 stopped: false,
+                                failed: None,
                             };
                             live.insert(id, l);
                         }
@@ -201,19 +217,16 @@ fn run<D: Device>(mut engine: Engine<D>, inbox: Receiver<Command>, healthy: &Ato
         }
 
         now += 1;
+        // the hook only decides stop strings; text and logprobs go out together after the step
         let mut hook = |req: ReqId, token: u32| {
             let l = live.get_mut(&req).expect("every engine request is live");
             match l.output.push(token) {
-                Ok((text, stopped)) => {
-                    if !text.reasoning.is_empty() || !text.content.is_empty() {
-                        l.events.send(Event::Text(text)).ok();
-                    }
+                Ok(stopped) => {
                     l.stopped = stopped;
                     stopped
                 }
                 Err(e) => {
-                    l.events.send(Event::Error(e.to_string())).ok();
-                    l.stopped = true;
+                    l.failed = Some(e.to_string());
                     true
                 }
             }
@@ -232,23 +245,39 @@ fn run<D: Device>(mut engine: Engine<D>, inbox: Receiver<Command>, healthy: &Ato
             if let Some(c) = o.cached_tokens {
                 l.cached = c;
             }
-            let Some(finish) = o.finish else { continue };
-            let mut l = live.remove(&o.req).expect("present");
-            let done =
-                Event::Done { stopped: finish == Finish::Stop, completion_tokens: l.tokens, cached_tokens: l.cached };
-            if !l.stopped {
-                // EOS or length: the text still held back
-                match l.output.finish() {
-                    Ok(text) => {
-                        l.events.send(Event::Text(text)).ok();
-                    }
-                    Err(e) => {
-                        l.events.send(Event::Error(e.to_string())).ok();
-                        continue;
-                    }
+            if let Some(why) = l.failed.take() {
+                // the hook stopped the request: the engine has finished it
+                let l = live.remove(&o.req).expect("present");
+                l.events.send(Event::Error(why)).ok();
+                continue;
+            }
+            if o.finish == Some(Finish::Error) {
+                let l = live.remove(&o.req).expect("present");
+                l.events.send(Event::Error("the model produced no valid token".into())).ok();
+                continue;
+            }
+            let ends = o.finish.is_some() && !l.stopped;
+            if ends {
+                // EOS or length: the text still held back goes out too
+                if let Err(e) = l.output.finish() {
+                    let l = live.remove(&o.req).expect("present");
+                    l.events.send(Event::Error(e.to_string())).ok();
+                    continue;
                 }
             }
-            l.events.send(done).ok();
+            let delta = l.output.take(o.logprobs.as_ref());
+            if !delta.is_empty() {
+                l.events.send(Event::Delta(delta)).ok();
+            }
+            if let Some(finish) = o.finish {
+                let l = live.remove(&o.req).expect("present");
+                let done = Event::Done {
+                    stopped: finish == Finish::Stop,
+                    completion_tokens: l.tokens,
+                    cached_tokens: l.cached,
+                };
+                l.events.send(done).ok();
+            }
         }
         if engine.stalled_steps() >= 2 {
             // nothing pending can advance (requests are checked against the pools at admission,

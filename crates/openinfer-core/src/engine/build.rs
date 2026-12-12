@@ -1,17 +1,19 @@
 //! Build an executor-backed engine on its device thread.
 
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use openinfer_api::cache::{CacheSpec, GroupKind};
-use openinfer_api::graph::{Bindings, Graph};
+use openinfer_api::dtype::DType;
+use openinfer_api::graph::{Bindings, Graph, TensorKind};
 use openinfer_api::memory::{DeviceRegion, MemTag, DEFAULT_ALIGN};
 use openinfer_api::prefix::{NamespaceKey, PrefixIndex};
 use openinfer_api::weights::WeightManifest;
 
 use super::device::ExecutorDevice;
+use super::lower::NEXT_IDS;
 use super::sched::Limits;
 use super::{Engine, EngineConfig};
 use crate::cache::index::{HashIndex, NoneIndex};
@@ -106,6 +108,7 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         prefix_cache,
         device,
     } = cfg;
+    let vocab_size = vocab_size(&graph, &checkpoint)?;
     let checkpoint = Checkpoint::open(&checkpoint).map_err(config_err)?;
     if max_seq_len < 2 || max_tokens == 0 || max_rows == 0 || memory == 0 {
         return Err(config_err("max_seq_len must be at least 2 and max_tokens, max_rows and memory must be positive"));
@@ -147,6 +150,7 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
     let config = EngineConfig {
         limits: Limits { max_tokens, max_rows },
         max_seq_len,
+        vocab_size,
         decode_streak: 8,
         namespace: NamespaceKey([0; 32]),
     };
@@ -168,6 +172,43 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         load,
     };
     Ok((engine, report))
+}
+
+/// The sampler's logits have shape [B, vocab]. For a graph that computes token ids inside an
+/// opaque op, use the vocabulary declared by the text model in the checkpoint.
+fn vocab_size(graph: &Graph, checkpoint: &Path) -> Result<u32, BuildError> {
+    let sampler_logits = graph.outputs().get(NEXT_IDS).and_then(|&id| {
+        let TensorKind::Activation { producer } = graph.tensors()[id].kind else { return None };
+        let node = &graph.nodes()[producer];
+        match graph.ops()[node.op].name.as_str() {
+            "argmax" | "argmax_f32" | "sample" | "sample_f32" => node.inputs.first(),
+            _ => None,
+        }
+    });
+    for &id in sampler_logits.into_iter().chain(graph.outputs().get("logits")) {
+        let t = &graph.tensors()[id];
+        if let (DType::F32 | DType::BF16 | DType::F16, [_, width]) = (t.dtype, t.shape.as_slice()) {
+            if let Ok(n) = width.eval(&Bindings::default()) {
+                return u32::try_from(n)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| config_err("invalid logits vocabulary width"));
+            }
+        }
+    }
+    let dir = if checkpoint.is_dir() { checkpoint } else { checkpoint.parent().unwrap_or(checkpoint) };
+    let path = dir.join("config.json");
+    let err =
+        |why: &str| config_err(format!("cannot determine vocab_size from graph logits or {}: {why}", path.display()));
+    let bytes = std::fs::read(&path).map_err(|e| err(&e.to_string()))?;
+    let config: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| err(&e.to_string()))?;
+    config
+        .pointer("/text_config/vocab_size")
+        .or_else(|| config.get("vocab_size"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| err("expected a positive integer vocab_size"))
 }
 
 // Find the largest equal byte share for the paged groups. State pools have a fixed size.
@@ -266,4 +307,26 @@ fn host_bytes(plan: &ExecPlan, max: &Bindings) -> Result<u64, BuildError> {
             .ok_or_else(|| config_err("host output slots exceed u64"))?;
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn vocab_bound_comes_from_the_logits_used_to_sample() {
+        let graph = json!({
+            "version": 1,
+            "ops": [{"name": "argmax_f32", "source": "argmax.cu", "inputs": ["f32"], "outputs": ["i32"], "attrs": []}],
+            "tensors": [
+                {"id": 0, "kind": "input", "name": "scores", "dtype": "f32", "shape": ["B", 17]},
+                {"id": 1, "kind": "activation", "dtype": "i32", "shape": ["B"]},
+            ],
+            "nodes": [{"op": 0, "inputs": [0], "outputs": [1]}],
+            "outputs": {"oi.next_ids": 1},
+        });
+        let graph = Graph::from_json(&graph.to_string()).unwrap();
+        assert_eq!(vocab_size(&graph, Path::new("no-checkpoint")).unwrap(), 17);
+    }
 }

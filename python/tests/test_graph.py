@@ -109,6 +109,33 @@ def test_rust_accepts_and_binds():
         g.shapes()
 
 
+def test_sample_inputs():
+    dtypes = {"temperature": "f32", "top_p": "f32", "top_k": "i32", "min_p": "f32",
+              "seed": "i64", "top_logprobs": "i32"}
+
+    class M(oi.Module):
+        def forward(self, step):
+            assert step.sample.temperature is step.sample.temperature
+            return {name: getattr(step.sample, name) for name in dtypes}
+
+    graph = oi.trace(M(), inputs=oi.StepInputs(max_blocks=0))
+    graph.validate()
+    assert {t["name"]: (t["shape"], t["dtype"]) for t in graph.data["tensors"]} == {
+        f"oi.sample.{name}": (["B"], dtype) for name, dtype in dtypes.items()
+    }
+
+
+@pytest.mark.parametrize(("shape", "dtype"), [([oi.T], oi.i64), ([oi.B], oi.f32)])
+def test_conflicting_sample_input(shape, dtype):
+    class M(oi.Module):
+        def forward(self, step):
+            step._input("sample.seed", shape, dtype)
+            return step.sample.seed
+
+    with pytest.raises(ValueError, match=r"oi\.sample\.seed.*was declared"):
+        oi.trace(M(), inputs=oi.StepInputs(max_blocks=0))
+
+
 def test_rust_rejects_tampered_graph():
     g = tiny_graph()
     g.data["nodes"][0]["inputs"] = [0]
@@ -295,13 +322,19 @@ def test_example_traces():
     g = mod.trace(mod.Config(layers=4))  # 3 Gated DeltaNet layers, then full attention
     g.validate()
     out = g.data["outputs"]
-    assert list(out) == ["oi.next_ids"]
-    assert g.shapes(T=3, B=2)[out["oi.next_ids"]] == [2]
+    samples = ["oi.next_ids", "oi.logprobs", "oi.top_logprobs.ids", "oi.top_logprobs.values"]
+    assert list(out) == samples
+    shapes = g.shapes(T=3, B=2)
+    assert [shapes[out[n]] for n in samples] == [[2], [2], [2, 20], [2, 20]]
+    # the sampler's per-row inputs, typed
+    inputs = {t["name"]: t["dtype"] for t in g.data["tensors"] if t["kind"] == "input" and "sample." in t["name"]}
+    assert inputs == {"oi.sample.temperature": "f32", "oi.sample.top_p": "f32", "oi.sample.top_k": "i32",
+                      "oi.sample.min_p": "f32", "oi.sample.seed": "i64", "oi.sample.top_logprobs": "i32"}
     assert [op["name"] for op in g.data["ops"]] == [
         "embedding_bf16", "rmsnorm_bf16", "linear_bf16", "gdn_conv_bf16", "gdn_gates_bf16",
         "gated_delta_rule_bf16", "rmsnorm_gated_bf16", "add_bf16", "silu_mul_bf16", "rope_bf16",
         "kv_write_bf16", "paged_attention_bf16", "sigmoid_mul_bf16", "gather_rows_bf16", "linear_bf16_f32",
-        "argmax_f32",
+        "sample_f32",
     ]
     groups = {grp["name"]: grp for grp in g.cache.data["groups"]}
     assert [e["name"] for e in groups["full_kv"]["entries"]] == ["layers.3.mixer.cache"]
@@ -314,7 +347,7 @@ def test_example_traces():
         (0, ["T", 16, 128]), (2048, ["T", 16, 128]), (4096, ["T", 32, 128])]
     # the debug graph also outputs every layer's hidden state and the logits
     d = mod.trace(mod.Config(layers=4), debug=True)
-    assert list(d.data["outputs"]) == ["oi.next_ids", "hidden.0", "hidden.1", "hidden.2", "hidden.3", "logits"]
+    assert list(d.data["outputs"]) == samples + ["hidden.0", "hidden.1", "hidden.2", "hidden.3", "logits"]
     assert d.shapes(T=3, B=2)[d.data["outputs"]["logits"]] == [2, 248320]
 
 

@@ -24,15 +24,30 @@ class Engine:
         )
         self._deferred = []
 
-    def submit(self, prompt: list[int], max_new_tokens: int, stop=(), priority: int = 0) -> int:
-        return self._engine.submit(prompt, max_new_tokens, stop, priority)
+    def submit(self, prompt: list[int], max_new_tokens: int, stop=(), priority: int = 0, *,
+               temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0, min_p: float = 0.0,
+               seed: int = 0, top_logprobs: int | None = None) -> int:
+        """Submit a prompt. Set top_logprobs=0 for the sampled logprob or k for k alternatives."""
+        return self._engine.submit(prompt, max_new_tokens, stop, priority, temperature=temperature,
+                                   top_p=top_p, top_k=top_k, min_p=min_p, seed=seed, top_logprobs=top_logprobs)
 
     def step(self) -> list[tuple[int, int | None, str | None]]:
         """Run one scheduling round and return (request id, token, finish reason) events."""
         events = self._engine.step()
         if self._deferred:
-            events = self._deferred + events
-            self._deferred = []
+            events[:0] = [event[:3] for event in self._deferred]
+            self._deferred.clear()
+        return events
+
+    def step_detailed(self) -> list[tuple[int, int | None, str | None, tuple[float, list[tuple[int, float]]] | None]]:
+        """Return (request id, token, finish reason, logprobs) events from one round.
+
+        When requested for the emitted token, logprobs is (logprob, [(token id, logprob), ...]).
+        Other events carry None.
+        """
+        events = self._engine.step_detailed()
+        events[:0] = self._deferred
+        self._deferred.clear()
         return events
 
     def cancel(self, req: int) -> None:
@@ -66,18 +81,19 @@ class Engine:
         return outputs
 
     def generate(self, prompts: list[list[int]], max_new_tokens: int, stop=()) -> list[list[int]]:
-        """Generate in prompt order. Events for other requests are saved for the next step()."""
+        """Generate in prompt order. Both step methods can retrieve events for other requests."""
         tokens = []
         active = {}
         deferred = []
+        failed = None
         try:
             for prompt in prompts:
                 req = self.submit(prompt, max_new_tokens, stop)
                 active[req] = []
                 tokens.append(active[req])
             while active:
-                for event in self.step():
-                    req, token, finish = event
+                for event in self.step_detailed():
+                    req, token, finish, _ = event
                     if req not in active:
                         deferred.append(event)
                         continue
@@ -85,6 +101,10 @@ class Engine:
                         active[req].append(token)
                     if finish is not None:
                         del active[req]
+                    if finish == "error":
+                        failed = req
+            if failed is not None:
+                raise RuntimeError(f"sampling failed for request {failed}")
         finally:
             self._deferred.extend(deferred)
             for req in active:

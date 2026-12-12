@@ -5,7 +5,7 @@ use std::fmt::Display;
 use openinfer_core::engine::device::ExecutorDevice;
 use openinfer_core::engine::{
     build_engine, BuildConfig, BuildError, BuildReport, Engine as CoreEngine, EngineError, Finish, NewRequest, Output,
-    ReqId,
+    ReqId, Sampling,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -36,6 +36,7 @@ fn engine_err(e: EngineError) -> PyErr {
 }
 
 type StepOutput = (ReqId, Option<u32>, Option<&'static str>);
+type DetailedStepOutput = (ReqId, Option<u32>, Option<&'static str>, Option<(f32, Vec<(u32, f32)>)>);
 
 #[pyclass(unsendable, module = "openinfer._core")]
 pub struct Engine {
@@ -43,6 +44,27 @@ pub struct Engine {
     now: u64,
     cancelled: Vec<Output>,
     report: BuildReport,
+}
+
+impl Engine {
+    fn advance(&mut self) -> PyResult<impl Iterator<Item = DetailedStepOutput> + '_> {
+        self.now += 1;
+        let outputs = self.engine.step(self.now).map_err(engine_err)?;
+        // A round containing only preemption is progress. Two stalled rounds mean that no
+        // pending request can advance.
+        if self.engine.pending() > 0 && self.engine.stalled_steps() >= 2 {
+            return Err(runtime_err("no pending request can advance within the cache budget"));
+        }
+        Ok(self.cancelled.drain(..).chain(outputs).map(|o| {
+            let finish = o.finish.map(|f| match f {
+                Finish::Stop => "stop",
+                Finish::Length => "length",
+                Finish::Cancelled => "cancelled",
+                Finish::Error => "error",
+            });
+            (o.req, o.token, finish, o.logprobs.map(|p| (p.logprob, p.top)))
+        }))
+    }
 }
 
 #[pymethods]
@@ -87,34 +109,34 @@ impl Engine {
         })
     }
 
-    #[pyo3(signature = (prompt, max_new_tokens, stop=Vec::new(), priority=0))]
-    fn submit(&mut self, prompt: Vec<u32>, max_new_tokens: u32, stop: Vec<u32>, priority: i32) -> PyResult<ReqId> {
+    #[pyo3(signature = (prompt, max_new_tokens, stop=Vec::new(), priority=0, *,
+        temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=0, top_logprobs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &mut self,
+        prompt: Vec<u32>,
+        max_new_tokens: u32,
+        stop: Vec<u32>,
+        priority: i32,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        min_p: f32,
+        seed: u64,
+        top_logprobs: Option<u32>,
+    ) -> PyResult<ReqId> {
         self.now += 1;
-        let req = NewRequest { prompt, max_new_tokens, stop_tokens: stop, priority };
+        let sampling = Sampling { temperature, top_p, top_k, min_p, seed, top_logprobs };
+        let req = NewRequest { prompt, max_new_tokens, stop_tokens: stop, priority, sampling };
         self.engine.submit(req, self.now).map_err(engine_err)
     }
 
     fn step(&mut self) -> PyResult<Vec<StepOutput>> {
-        self.now += 1;
-        let outputs = self.engine.step(self.now).map_err(engine_err)?;
-        // a step that only preempts frees memory and is progress; a second step in a row with
-        // neither device work nor preemption means no pending request can advance
-        if self.engine.pending() > 0 && self.engine.stalled_steps() >= 2 {
-            return Err(runtime_err("no pending request can advance within the cache budget"));
-        }
-        Ok(self
-            .cancelled
-            .drain(..)
-            .chain(outputs)
-            .map(|o| {
-                let finish = o.finish.map(|f| match f {
-                    Finish::Stop => "stop",
-                    Finish::Length => "length",
-                    Finish::Cancelled => "cancelled",
-                });
-                (o.req, o.token, finish)
-            })
-            .collect())
+        Ok(self.advance()?.map(|(req, token, finish, _)| (req, token, finish)).collect())
+    }
+
+    fn step_detailed(&mut self) -> PyResult<Vec<DetailedStepOutput>> {
+        Ok(self.advance()?.collect())
     }
 
     fn cancel(&mut self, req: ReqId) -> PyResult<()> {

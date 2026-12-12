@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,43 @@ import pytest
 import openinfer as oi
 from openinfer import _core
 from test_graph import has_gpu, load_example
+
+
+@pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
+def test_sampler_events(tmp_path, monkeypatch):
+    class Echo(oi.Module):
+        def forward(self, step):
+            # Expose the inputs as outputs so the full binding can run without a kernel.
+            s = step.sample
+            return {"oi.next_ids": s.top_k, "oi.logprobs": s.temperature,
+                    "oi.top_logprobs.ids": s.top_logprobs.view(oi.B, 1),
+                    "oi.top_logprobs.values": s.min_p.view(oi.B, 1), "seed": s.seed, "top_p": s.top_p}
+
+    # An op-free graph only runs the compiler's --version probe.
+    monkeypatch.setenv("OPENINFER_NVCC", sys.executable)
+    monkeypatch.setenv("OPENINFER_CUDA_ARCH", "80")
+    (tmp_path / "config.json").write_text('{"vocab_size": 64}')
+    (tmp_path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+    graph = oi.trace(Echo(), inputs=oi.StepInputs(max_blocks=0))
+    engine = oi.Engine(graph, tmp_path, memory=1 << 16, max_seq_len=8, max_tokens=8, max_rows=2,
+                       decode_buckets=[])
+
+    def submit():
+        return engine.submit([2], 1, temperature=0.75, top_p=0.5, top_k=3, min_p=0.25,
+                             seed=2**64 - 1, top_logprobs=1)
+
+    req = submit()
+    assert engine.generate([[1]], 1) == [[0]]
+    debug = engine.last_outputs()
+    assert set(debug) == {"seed", "top_p"}
+    assert debug["seed"].tolist() == [-1, 0]
+    assert debug["top_p"].tolist() == [0.5, 1.0]
+    assert engine.step_detailed() == [(req, 3, "length", (0.75, [(1, 0.25)]))]
+    req = submit()
+    assert engine.step() == [(req, 3, "length")]
+    invalid = engine.submit([2], 1, top_k=64)
+    req = submit()
+    assert engine.step_detailed() == [(invalid, None, "error", None), (req, 3, "length", (0.75, [(1, 0.25)]))]
 
 
 @pytest.mark.skipif(not _core.CUDA or not has_gpu(), reason="needs the CUDA extension and a GPU")

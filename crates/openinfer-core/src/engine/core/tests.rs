@@ -14,7 +14,9 @@ use super::*;
 use crate::cache::index::{HashIndex, NoneIndex};
 use crate::cache::CachePools;
 use crate::device::DeviceArena;
-use crate::engine::lower::{cache_input, CU_SEQLENS_Q, SAMPLE_INDICES, SEQ_LENS, TOKEN_IDS};
+use crate::engine::lower::{
+    cache_input, HostInput, CU_SEQLENS_Q, SAMPLE_INDICES, SEED, SEQ_LENS, TEMPERATURE, TOKEN_IDS, TOP_LOGPROBS,
+};
 
 const VOCAB: u64 = 1000;
 const BLOCK: u32 = 4;
@@ -41,6 +43,7 @@ fn expected(prompt: &[u32], n: usize, state: bool) -> Vec<u32> {
 }
 
 struct RefDevice {
+    caps: DeviceCapabilities,
     kv: Vec<u32>,
     state: Vec<u64>,
     buckets: Vec<i64>,
@@ -50,14 +53,22 @@ struct RefDevice {
 }
 
 impl RefDevice {
-    fn new(kv_units: usize, state_units: usize, buckets: Vec<i64>) -> Self {
-        Self { kv: vec![0; kv_units * BLOCK as usize], state: vec![0; state_units], buckets, tokens: 0, steps: 0 }
+    fn new(kv_units: usize, state_units: usize, buckets: Vec<i64>, caps: DeviceCapabilities) -> Self {
+        Self { kv: vec![0; kv_units * BLOCK as usize], state: vec![0; state_units], buckets, caps, tokens: 0, steps: 0 }
     }
 }
 
 impl Device for RefDevice {
-    fn has_input(&self, _name: &str) -> bool {
-        true
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.caps
+    }
+
+    fn has_input(&self, name: &str) -> bool {
+        if name == TOP_LOGPROBS {
+            self.caps.max_top_logprobs.is_some()
+        } else {
+            !name.starts_with("oi.sample.") || self.caps.sampling
+        }
     }
 
     fn block_table_width(&self, _group: &str) -> Option<u32> {
@@ -69,21 +80,32 @@ impl Device for RefDevice {
         Some(Bindings { t: Some(n), b: Some(n), p: None })
     }
 
-    fn run(&mut self, step: &Lowered) -> Result<Vec<i32>, EngineError> {
-        let input: HashMap<&str, &[i32]> = step.inputs.iter().map(|(n, v)| (n.as_str(), v.as_slice())).collect();
-        let (tokens, cu, lens, sample) =
-            (input[TOKEN_IDS], input[CU_SEQLENS_Q], input[SEQ_LENS], input[SAMPLE_INDICES]);
-        let table = input[cache_input("kv", "block_table").as_str()];
-        let slots = input[cache_input("kv", "write_slots").as_str()];
-        let state_in = input.get(cache_input("state", "in_slots").as_str()).copied();
-        let state_out = input.get(cache_input("state", "out_slots").as_str()).copied();
+    fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError> {
+        let inputs: HashMap<_, _> = step.inputs.iter().map(|(n, v)| (n.as_str(), v)).collect();
+        let i32s = |name: &str| match inputs.get(name)? {
+            HostInput::I32(values) => Some(values.as_slice()),
+            _ => panic!("expected i32 input {name}"),
+        };
+        let sampler = self.caps.sampling.then(|| {
+            let (HostInput::F32(temperatures), HostInput::I64(seeds)) = (inputs[TEMPERATURE], inputs[SEED]) else {
+                panic!("incorrect sampler input types")
+            };
+            (temperatures, seeds)
+        });
+        let [tokens, cu, lens, sample] =
+            [TOKEN_IDS, CU_SEQLENS_Q, SEQ_LENS, SAMPLE_INDICES].map(|name| i32s(name).unwrap());
+        let table = i32s(&cache_input("kv", "block_table")).unwrap();
+        let slots = i32s(&cache_input("kv", "write_slots")).unwrap();
+        let state_in = i32s(&cache_input("state", "in_slots"));
+        let state_out = i32s(&cache_input("state", "out_slots"));
         for (t, &slot) in slots.iter().enumerate() {
             if slot >= 0 {
                 self.kv[slot as usize] = tokens[t] as u32;
             }
         }
         let rows = lens.len();
-        let mut next = vec![0; rows];
+        // Non-sampling rows have no meaningful output id.
+        let mut next = vec![-1; rows];
         for b in 0..rows {
             let mut s = state_in.map_or(0, |i| if i[b] < 0 { 0 } else { self.state[i[b] as usize] });
             for &t in &tokens[cu[b] as usize..cu[b + 1] as usize] {
@@ -101,6 +123,10 @@ impl Device for RefDevice {
                     .sum();
                 let state = if state_in.is_some() { s } else { 0 };
                 next[b] = (kv.wrapping_add(state) % VOCAB) as i32;
+                // Stand in for stochastic sampling by echoing the row's seed as its token.
+                if let Some((_, seeds)) = sampler.filter(|(temperatures, _)| temperatures[b] > 0.0) {
+                    next[b] = seeds[b] as i32;
+                }
             }
             // padding rows read only the null unit: their block table row is all zero
             if table[b * MAX_BLOCKS as usize..(b + 1) * MAX_BLOCKS as usize].iter().any(|&u| u != 0) {
@@ -108,17 +134,38 @@ impl Device for RefDevice {
             }
         }
         self.steps += 1;
-        Ok(next)
+        let counts = i32s(TOP_LOGPROBS).unwrap_or_default();
+        let logprobs = counts.iter().any(|&k| k >= 0).then(|| next.iter().map(|&id| -(id as f32)).collect());
+        let top = counts.iter().any(|&k| k > 0).then(|| {
+            let width = self.caps.max_top_logprobs.unwrap() as usize;
+            let mut ids = Vec::new();
+            let mut values = Vec::new();
+            for &id in &next {
+                for rank in 0..width as i32 {
+                    ids.push(if rank == 1 { -1 } else { id + rank });
+                    values.push(-((id + rank) as f32));
+                }
+            }
+            TopLogprobs { ids, values, width }
+        });
+        Ok(StepResult { next_ids: next, logprobs, top })
     }
 }
 
 /// A kv group (4-token pages) and, with `state`, a state group checkpointed every 8 tokens.
 fn engine(state: bool, kv_units: u64, state_units: u64, cache: bool) -> Engine<RefDevice> {
-    engine_with(state, kv_units, state_units, cache, 64)
+    engine_with(state, kv_units, state_units, cache, 64, DeviceCapabilities::default())
 }
 
 /// Like [`engine`], with at most `max_tokens` tokens per step.
-fn engine_with(state: bool, kv_units: u64, state_units: u64, cache: bool, max_tokens: u32) -> Engine<RefDevice> {
+fn engine_with(
+    state: bool,
+    kv_units: u64,
+    state_units: u64,
+    cache: bool,
+    max_tokens: u32,
+    caps: DeviceCapabilities,
+) -> Engine<RefDevice> {
     let mut groups = vec![json!({"name": "kv", "kind": "paged", "block_size": BLOCK, "entries": [
         {"name": "l", "parts": [{"name": "k", "shape": [BLOCK], "dtype": "i32"}]}]})];
     let mut units = vec![kv_units];
@@ -135,17 +182,24 @@ fn engine_with(state: bool, kv_units: u64, state_units: u64, cache: bool, max_to
         if cache { Box::new(HashIndex::new()) } else { Box::new(NoneIndex) };
     let kv = KvManager::new(&pools, StateRestore::FromCheckpoint { every: 8 }, index).unwrap();
     let cfg = EngineConfig {
+        vocab_size: VOCAB as u32,
         limits: Limits { max_tokens, max_rows: 8 },
         max_seq_len: 64,
         decode_streak: 4,
         namespace: NamespaceKey([1; 32]),
     };
-    let device = RefDevice::new(kv_units as usize, state_units as usize, vec![1, 2, 4, 8]);
+    let device = RefDevice::new(kv_units as usize, state_units as usize, vec![1, 2, 4, 8], caps);
     Engine::new(cfg, kv, device).unwrap()
 }
 
 fn request(prompt: &[u32], n: u32) -> NewRequest {
-    NewRequest { prompt: prompt.to_vec(), max_new_tokens: n, stop_tokens: vec![], priority: 0 }
+    NewRequest {
+        prompt: prompt.to_vec(),
+        max_new_tokens: n,
+        stop_tokens: vec![],
+        priority: 0,
+        sampling: Sampling::default(),
+    }
 }
 
 /// Step until every request finishes, keeping its outputs in order.
@@ -254,7 +308,7 @@ fn memory_pressure_preempts_and_still_matches() {
 fn a_step_that_only_preempts_is_progress() {
     // a long prompt still in chunked prefill while a short one decodes; each fits the 10 kv units
     // alone, not together: the decode step preempts the decoding request and runs nothing
-    let mut e = engine_with(true, 10, 4, false, 12);
+    let mut e = engine_with(true, 10, 4, false, 12, DeviceCapabilities::default());
     let prompts = [prompt(1, 30), prompt(2, 3)];
     let ids = [e.submit(request(&prompts[0], 4), 0).unwrap(), e.submit(request(&prompts[1], 30), 0).unwrap()];
     let mut out: HashMap<ReqId, Vec<u32>> = HashMap::new();
@@ -289,7 +343,7 @@ fn an_idle_engine_is_not_stalled() {
 #[test]
 fn a_request_larger_than_the_cache_stalls() {
     // 44 tokens need 11 pages; 8 units hold 7 besides the null one
-    let mut e = engine_with(false, 8, 4, false, 16);
+    let mut e = engine_with(false, 8, 4, false, 16, DeviceCapabilities::default());
     e.submit(request(&prompt(1, 40), 4), 0).unwrap();
     for now in 1..10 {
         e.step(now).unwrap();
@@ -374,7 +428,7 @@ fn first_output_reports_the_acquired_prompt_prefix() {
 #[test]
 fn cancel_reports_the_prefix_if_no_token_has_been_emitted() {
     let p = prompt(3, 13);
-    let mut e = engine_with(false, 40, 0, true, BLOCK);
+    let mut e = engine_with(false, 40, 0, true, BLOCK, DeviceCapabilities::default());
     let prime = e.submit(request(&p[..BLOCK as usize + 1], 1), 0).unwrap();
     run(&mut e, &[prime]); // one cached page
     let waiting = e.submit(request(&p, 2), 101).unwrap();
@@ -385,7 +439,13 @@ fn cancel_reports_the_prefix_if_no_token_has_been_emitted() {
     let finish = e.cancel(admitted, 105).unwrap();
     assert_eq!(
         finish,
-        Output { req: admitted, token: None, finish: Some(Finish::Cancelled), cached_tokens: Some(BLOCK) }
+        Output {
+            req: admitted,
+            token: None,
+            finish: Some(Finish::Cancelled),
+            cached_tokens: Some(BLOCK),
+            logprobs: None
+        }
     );
     assert_no_leaks(&mut e);
 }
@@ -408,7 +468,7 @@ fn rolled_back_admission_does_not_count_the_acquired_prefix() {
 
 #[test]
 fn preemption_during_prefill_preserves_first_admission_usage() {
-    let mut e = engine_with(false, 40, 0, true, BLOCK);
+    let mut e = engine_with(false, 40, 0, true, BLOCK, DeviceCapabilities::default());
     let id = e.submit(request(&prompt(3, BLOCK + 1), 1), 0).unwrap();
     assert!(e.step(1).unwrap().is_empty()); // cold admission, one full page computed
     let preempt = Decision { preempt: vec![id], step: None };
@@ -429,7 +489,7 @@ fn stop_tokens_and_cancel() {
     let p = prompt(3, 9);
     let want = expected(&p, 10, true);
     let stop = want[4];
-    let a = e.submit(NewRequest { prompt: p.clone(), max_new_tokens: 10, stop_tokens: vec![stop], priority: 0 }, 0);
+    let a = e.submit(NewRequest { stop_tokens: vec![stop], ..request(&p, 10) }, 0);
     let b = e.submit(request(&prompt(4, 9), 10), 0).unwrap();
     let a = a.unwrap();
     let mut got = Vec::new();
@@ -461,10 +521,120 @@ fn bad_requests_are_rejected() {
 }
 
 #[test]
+fn invalid_sampling_parameters_do_not_consume_request_ids() {
+    let caps = DeviceCapabilities { sampling: true, max_top_logprobs: Some(3) };
+    let mut e = engine_with(false, 40, 0, false, 64, caps);
+    for sampling in [
+        Sampling { temperature: -0.01, ..Default::default() },
+        Sampling { temperature: f32::INFINITY, ..Default::default() },
+        Sampling { temperature: f32::NAN, ..Default::default() },
+        Sampling { top_p: 0.0, ..Default::default() },
+        Sampling { top_p: 1.01, ..Default::default() },
+        Sampling { top_p: f32::NAN, ..Default::default() },
+        Sampling { min_p: -0.01, ..Default::default() },
+        Sampling { min_p: 1.01, ..Default::default() },
+        Sampling { min_p: f32::NAN, ..Default::default() },
+        Sampling { top_k: i32::MAX as u32 + 1, ..Default::default() },
+        Sampling { top_logprobs: Some(4), ..Default::default() },
+    ] {
+        assert!(matches!(e.submit(NewRequest { sampling, ..request(&[1], 1) }, 0), Err(EngineError::Request(_))));
+    }
+    assert_eq!(e.pending(), 0);
+    assert_eq!(e.submit(request(&[1], 1), 0).unwrap(), 0);
+}
+
+#[test]
+fn sampling_and_logprob_capabilities_are_independent() {
+    for supports_sampling in [false, true] {
+        for width in [None, Some(0), Some(3)] {
+            let caps = DeviceCapabilities { sampling: supports_sampling, max_top_logprobs: width };
+            let mut e = engine_with(false, 40, 0, false, 64, caps);
+            assert_eq!(e.capabilities(), caps);
+            let greedy = Sampling { top_p: 0.5, min_p: 1.0, top_k: i32::MAX as u32, seed: 77, ..Default::default() };
+            let id = e.submit(NewRequest { sampling: greedy, ..request(&[1], 1) }, 0).unwrap();
+            for (sampling, supported) in [
+                (Sampling { temperature: 0.1, ..Default::default() }, supports_sampling),
+                (Sampling { top_logprobs: Some(0), ..Default::default() }, width.is_some()),
+                (Sampling { top_logprobs: Some(3), ..Default::default() }, width == Some(3)),
+            ] {
+                let result = e.submit(NewRequest { sampling, ..request(&[1], 1) }, 0);
+                if supported {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(EngineError::Request(_))));
+                }
+            }
+            let out = run_steps(&mut e, Engine::step);
+            assert_eq!(out[&id][0].token, Some(oracle(&[1], false)));
+            assert_eq!(out[&id][0].logprobs, None);
+        }
+    }
+}
+
+#[test]
+fn each_request_receives_its_sample_and_requested_logprobs() {
+    let caps = DeviceCapabilities { sampling: true, max_top_logprobs: Some(3) };
+    let mut e = engine_with(false, 40, 0, false, 64, caps);
+    let requests = [(None, 10), (Some(0), 20), (Some(1), 30), (Some(2), 40), (Some(3), 50)];
+    let ids = requests.map(|(count, seed)| {
+        let sampling = Sampling { temperature: 1.0, seed, top_logprobs: count, ..Default::default() };
+        e.submit(NewRequest { sampling, ..request(&[1], 2) }, 0).unwrap()
+    });
+    let out = run_steps(&mut e, Engine::step);
+    for (id, (count, seed)) in ids.into_iter().zip(requests) {
+        let token = seed as u32;
+        let want = count.map(|k| {
+            let top = [(token, -(token as f32)), (token + 2, -((token + 2) as f32))];
+            // The reference device leaves a hole (id -1) at rank 1.
+            let kept = [0, 1, 1, 2][k as usize];
+            TokenLogprobs { logprob: -(token as f32), top: top[..kept].to_vec() }
+        });
+        assert_eq!(out[&id].len(), 2);
+        for o in &out[&id] {
+            assert_eq!(o.token, Some(token));
+            assert_eq!(o.logprobs, want);
+        }
+    }
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn invalid_sampled_ids_finish_only_the_affected_rows_and_release_units() {
+    for state in [false, true] {
+        let mut e = engine_with(state, 40, 8, true, 64, DeviceCapabilities { sampling: true, max_top_logprobs: None });
+        let p = prompt(8, 8);
+        let bad_ids = [u64::MAX, VOCAB].map(|seed| {
+            let sampling = Sampling { temperature: 1.0, seed, ..Default::default() };
+            e.submit(NewRequest { sampling, ..request(&p, 2) }, 0).unwrap()
+        });
+        let good = e.submit(request(&[10], 2), 0).unwrap();
+        let out = run_steps(&mut e, |e, now| {
+            e.step_with(now, &mut |id, _| {
+                assert_eq!(id, good, "invalid tokens must not reach the stop hook");
+                false
+            })
+        });
+        for bad in bad_ids {
+            assert_eq!(out[&bad].len(), 1);
+            assert_eq!(out[&bad][0].finish, Some(Finish::Error));
+            assert_eq!(out[&bad][0].token, None);
+            assert_eq!(out[&bad][0].logprobs, None);
+        }
+        assert_eq!(out[&good].iter().filter_map(|o| o.token).collect::<Vec<_>>(), expected(&[10], 2, state));
+        assert_eq!(out[&good][1].finish, Some(Finish::Length));
+
+        // The failed rows ended on a page boundary. Their step must not have published the pages.
+        let retry = e.submit(request(&prompt(8, 9), 1), 1).unwrap();
+        assert_eq!(run_steps(&mut e, Engine::step)[&retry][0].cached_tokens, Some(0));
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
 fn prompts_longer_than_a_step_advance_in_chunks() {
     for state in [false, true] {
         // 8 tokens per step: every prompt here takes several steps, cut at stride points
-        let mut e = engine_with(state, 60, 8, true, 8);
+        let mut e = engine_with(state, 60, 8, true, 8, DeviceCapabilities::default());
         let prompts: Vec<Vec<u32>> = (0..3).map(|i| prompt(20 + i, 30 + 3 * i)).collect();
         let ids: Vec<ReqId> = prompts.iter().map(|p| e.submit(request(p, 6), 0).unwrap()).collect();
         let out = run(&mut e, &ids);

@@ -13,7 +13,10 @@ pub mod device;
 pub mod lower;
 pub mod sched;
 
-pub use self::core::{Device, Engine, EngineConfig, EngineError, Finish, NewRequest, Output};
+pub use self::core::{
+    Device, DeviceCapabilities, Engine, EngineConfig, EngineError, Finish, NewRequest, Output, Sampling, StepResult,
+    TokenLogprobs, TopLogprobs,
+};
 pub use build::{build_engine, BuildConfig, BuildError, BuildReport};
 
 /// A request, numbered by the engine in arrival order.

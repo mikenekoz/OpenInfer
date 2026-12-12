@@ -97,6 +97,11 @@ impl ReasoningSplitter {
         }
     }
 
+    /// Whether `id` is one of the tags (which [`ReasoningSplitter::token`] consumes).
+    pub fn is_tag(&self, id: u32) -> bool {
+        id == self.open || id == self.close
+    }
+
     /// Whether the reply is currently in its reasoning part.
     pub fn in_reasoning(&self) -> bool {
         matches!(self.state, State::Reasoning { .. })

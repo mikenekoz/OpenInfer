@@ -150,6 +150,22 @@ impl Default for SamplingDefaults {
     }
 }
 
+impl SamplingDefaults {
+    /// The same ranges a request's own values must be in.
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = (0.0..=2.0).contains(&self.temperature)
+            && self.top_p > 0.0
+            && self.top_p <= 1.0
+            && self.top_k >= -1
+            && (0.0..=1.0).contains(&self.min_p);
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("sampling defaults out of range: {self:?}"))
+        }
+    }
+}
+
 /// Everything the engine and the output processing need from a request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenParams {
@@ -276,7 +292,9 @@ pub fn validate_chat(req: ChatRequest, defaults: &SamplingDefaults) -> Result<(C
         }
     }
     let params = validate_common(req.common, defaults, max_tokens, logprobs)?;
-    Ok((ChatInput { messages: Value::Array(messages), tools: req.tools, template_kwargs }, params))
+    // "none": the model is not offered the tools at all
+    let tools = req.tools.filter(|_| req.tool_choice.as_ref().and_then(Value::as_str) != Some("none"));
+    Ok((ChatInput { messages: Value::Array(messages), tools, template_kwargs }, params))
 }
 
 fn normalize_message(msg: &mut Value) -> Result<(), ApiError> {
@@ -425,6 +443,8 @@ pub struct TokenLogprob {
     pub bytes: Vec<u8>,
     pub logprob: f32,
     pub top: Vec<(String, Vec<u8>, f32)>,
+    /// Where the token's text starts in the whole completion, in characters (`text_offset`).
+    pub offset: usize,
 }
 
 /// Why generation ended (`cancel` never reaches a client).
@@ -582,14 +602,12 @@ fn completion_logprobs(items: &[TokenLogprob]) -> Value {
     let mut token_logprobs = Vec::with_capacity(items.len());
     let mut top_logprobs = Vec::with_capacity(items.len());
     let mut text_offset = Vec::with_capacity(items.len());
-    let mut offset = 0usize;
     for item in items {
         tokens.push(Value::String(item.text.clone()));
         token_logprobs.push(Value::from(item.logprob));
         let top: Map<String, Value> = item.top.iter().map(|(tok, _, lp)| (tok.clone(), Value::from(*lp))).collect();
         top_logprobs.push(Value::Object(top));
-        text_offset.push(Value::from(offset));
-        offset += item.text.chars().count();
+        text_offset.push(Value::from(item.offset));
     }
     json!({
         "tokens": tokens,
@@ -815,13 +833,35 @@ mod tests {
         assert_eq!(params.top_k, 0);
         assert_eq!(params.stop, vec!["a", "b", "c", "d"]);
 
-        let (_, p) = parse_chat(json!({
+        let tools = json!([{ "type": "function", "function": { "name": "f" } }]);
+        let (chat, p) = parse_chat(json!({
             "messages": [{ "role": "user", "content": "hi" }],
+            "tools": tools,
             "tool_choice": "none",
             "logprobs": true
         }))
         .unwrap();
         assert_eq!(p.logprobs, Some(0));
+        // "none": the template is not given the tools
+        assert_eq!(chat.tools, None);
+        let (chat, _) =
+            parse_chat(json!({ "messages": [{ "role": "user", "content": "hi" }], "tools": tools })).unwrap();
+        assert_eq!(chat.tools, Some(tools));
+    }
+
+    #[test]
+    fn sampling_defaults_ranges() {
+        assert!(SamplingDefaults::default().validate().is_ok());
+        let qwen = SamplingDefaults { temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0 };
+        assert!(qwen.validate().is_ok());
+        for bad in [
+            SamplingDefaults { temperature: -1.0, ..qwen.clone() },
+            SamplingDefaults { top_p: 0.0, ..qwen.clone() },
+            SamplingDefaults { top_k: -2, ..qwen.clone() },
+            SamplingDefaults { min_p: f32::NAN, ..qwen.clone() },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1024,12 +1064,19 @@ mod tests {
         let h = ResponseHeader { id: "id-1".into(), created: 1700000000, model: "qwen".into() };
         let usage = Usage { prompt_tokens: 10, completion_tokens: 3, cached_tokens: 4 };
         let lps = vec![
-            TokenLogprob { text: "你好".into(), bytes: "你好".as_bytes().to_vec(), logprob: -0.5, top: vec![] },
+            TokenLogprob {
+                text: "你好".into(),
+                bytes: "你好".as_bytes().to_vec(),
+                logprob: -0.5,
+                top: vec![],
+                offset: 0,
+            },
             TokenLogprob {
                 text: "!".into(),
                 bytes: b"!".to_vec(),
                 logprob: -0.25,
                 top: vec![("!".into(), b"!".to_vec(), -0.25), ("?".into(), b"?".to_vec(), -1.5)],
+                offset: 2,
             },
         ];
 

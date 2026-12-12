@@ -1,8 +1,14 @@
 use super::*;
+use HostInput::{F32, I32, I64};
+
+const SAMPLING: Sampling =
+    Sampling { temperature: 0.75, top_p: 0.9, top_k: 23, min_p: 0.1, seed: u64::MAX, top_logprobs: Some(2) };
 
 #[test]
 fn packs_prefill_and_decode_across_paged_and_state_groups() {
     let layout = Layout {
+        sampling: false,
+        logprobs: false,
         paged: vec![
             PagedLayout { group: 2, name: "wide".into(), block_size: 3, max_blocks: 3 },
             PagedLayout { group: 0, name: "narrow".into(), block_size: 2, max_blocks: 4 },
@@ -15,6 +21,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             tokens: &[17, 11, 15, 12, 14],
             start: 1,
             sample: true,
+            sampling: &SAMPLING,
             pages: vec![&[UnitId(7), UnitId(2)], &[UnitId(4), UnitId(1), UnitId(8)]],
             state: vec![(None, Some(UnitId(5)))],
         },
@@ -22,6 +29,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             tokens: &[19],
             start: 6,
             sample: true,
+            sampling: &SAMPLING,
             pages: vec![&[UnitId(3), UnitId(9), UnitId(1)], &[UnitId(6), UnitId(2), UnitId(5), UnitId(3)]],
             state: vec![(Some(UnitId(8)), None)],
         },
@@ -31,23 +39,25 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
     assert_eq!(
         result.inputs,
         vec![
-            ("oi.token_ids".into(), vec![17, 11, 15, 12, 14, 19]),
-            ("oi.positions".into(), vec![1, 2, 3, 4, 5, 6]),
-            ("oi.cu_seqlens_q".into(), vec![0, 5, 6]),
-            ("oi.seq_lens".into(), vec![6, 7]),
-            ("oi.sample_indices".into(), vec![4, 5]),
-            ("oi.cache.wide.block_table".into(), vec![7, 2, 0, 3, 9, 1]),
-            ("oi.cache.wide.write_slots".into(), vec![22, 23, 6, 7, 8, 3]),
-            ("oi.cache.narrow.block_table".into(), vec![4, 1, 8, 0, 6, 2, 5, 3]),
-            ("oi.cache.narrow.write_slots".into(), vec![9, 2, 3, 16, 17, 6]),
-            ("oi.cache.ssm.in_slots".into(), vec![-1, 8]),
-            ("oi.cache.ssm.out_slots".into(), vec![5, -1]),
+            ("oi.token_ids".into(), I32(vec![17, 11, 15, 12, 14, 19])),
+            ("oi.positions".into(), I32(vec![1, 2, 3, 4, 5, 6])),
+            ("oi.cu_seqlens_q".into(), I32(vec![0, 5, 6])),
+            ("oi.seq_lens".into(), I32(vec![6, 7])),
+            ("oi.sample_indices".into(), I32(vec![4, 5])),
+            ("oi.cache.wide.block_table".into(), I32(vec![7, 2, 0, 3, 9, 1])),
+            ("oi.cache.wide.write_slots".into(), I32(vec![22, 23, 6, 7, 8, 3])),
+            ("oi.cache.narrow.block_table".into(), I32(vec![4, 1, 8, 0, 6, 2, 5, 3])),
+            ("oi.cache.narrow.write_slots".into(), I32(vec![9, 2, 3, 16, 17, 6])),
+            ("oi.cache.ssm.in_slots".into(), I32(vec![-1, 8])),
+            ("oi.cache.ssm.out_slots".into(), I32(vec![5, -1])),
         ]
     );
 }
 
 fn layout() -> Layout {
     Layout {
+        sampling: false,
+        logprobs: false,
         paged: vec![PagedLayout { group: 0, name: "kv".into(), block_size: 2, max_blocks: 2 }],
         state: vec![StateLayout { group: 1, name: "ssm".into() }],
     }
@@ -58,6 +68,7 @@ fn row() -> LowerRow<'static> {
         tokens: &[31],
         start: 1,
         sample: false,
+        sampling: &SAMPLING,
         pages: vec![&[UnitId(4)]],
         state: vec![(Some(UnitId(0)), Some(UnitId(3)))],
     }
@@ -72,17 +83,44 @@ fn pads_each_added_row_with_one_token_and_unused_cache_slots() {
     assert_eq!(
         result.inputs,
         vec![
-            ("oi.token_ids".into(), vec![31, 29, 0, 0]),
-            ("oi.positions".into(), vec![0, 1, 0, 0]),
-            ("oi.cu_seqlens_q".into(), vec![0, 2, 3, 4]),
-            ("oi.seq_lens".into(), vec![2, 1, 1]),
-            ("oi.sample_indices".into(), vec![-1, -1, -1]),
-            ("oi.cache.kv.block_table".into(), vec![4, 0, 0, 0, 0, 0]),
-            ("oi.cache.kv.write_slots".into(), vec![8, 9, -1, -1]),
-            ("oi.cache.ssm.in_slots".into(), vec![0, -1, -1]),
-            ("oi.cache.ssm.out_slots".into(), vec![3, -1, -1]),
+            ("oi.token_ids".into(), I32(vec![31, 29, 0, 0])),
+            ("oi.positions".into(), I32(vec![0, 1, 0, 0])),
+            ("oi.cu_seqlens_q".into(), I32(vec![0, 2, 3, 4])),
+            ("oi.seq_lens".into(), I32(vec![2, 1, 1])),
+            ("oi.sample_indices".into(), I32(vec![-1, -1, -1])),
+            ("oi.cache.kv.block_table".into(), I32(vec![4, 0, 0, 0, 0, 0])),
+            ("oi.cache.kv.write_slots".into(), I32(vec![8, 9, -1, -1])),
+            ("oi.cache.ssm.in_slots".into(), I32(vec![0, -1, -1])),
+            ("oi.cache.ssm.out_slots".into(), I32(vec![3, -1, -1])),
         ]
     );
+}
+
+#[test]
+fn sampler_inputs_follow_the_layout_and_only_active_sampling_rows_get_parameters() {
+    let rows = [LowerRow { sample: true, ..row() }, row()];
+    let pad = Bindings { t: Some(3), b: Some(3), p: None };
+    for sampling in [false, true] {
+        for logprobs in [false, true] {
+            let layout = Layout { sampling, logprobs, ..layout() };
+            let result = lower(&layout, &rows, Some(pad)).unwrap();
+            let actual: Vec<_> = result.inputs.into_iter().filter(|(name, _)| name.starts_with("oi.sample.")).collect();
+            let mut expected = Vec::new();
+            if sampling {
+                expected.extend([
+                    (TEMPERATURE.into(), F32(vec![0.75, 0.0, 0.0])),
+                    (TOP_P.into(), F32(vec![0.9, 1.0, 1.0])),
+                    (TOP_K.into(), I32(vec![23, 0, 0])),
+                    (MIN_P.into(), F32(vec![0.1, 0.0, 0.0])),
+                    (SEED.into(), I64(vec![-1, 0, 0])),
+                ]);
+            }
+            if logprobs {
+                expected.push((TOP_LOGPROBS.into(), I32(vec![2, -1, -1])));
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 }
 
 #[test]

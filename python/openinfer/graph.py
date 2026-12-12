@@ -16,7 +16,7 @@ from typing import Callable
 
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
-from .types import Attrs, ScalarType, check_dtype, i32
+from .types import Attrs, ScalarType, check_dtype, f32, i32, i64
 from .weights import WeightExpr, WeightManifest, weight_manifest
 
 GRAPH_VERSION = 1
@@ -475,8 +475,15 @@ class StepInputs:
     - `step.paged(group).block_table [B, max_blocks]`, `step.paged(group).write_slots [T]`
     - `step.state(group).in_slots [B]`, `step.state(group).out_slots [B]`
 
-    All are i32. `max_blocks` is the block table width: an int for every paged group, or a dict
-    by group name. The graph's sampled tokens are its output `oi.next_ids` `[B]`.
+    These inputs are i32. The optional sampler takes one value per row (shape `[B]`):
+    `step.sample.temperature`, `top_p` and `min_p` are f32, `step.sample.top_k` is i32,
+    and `step.sample.seed` is i64. A graph that returns logprobs also reads
+    `step.sample.top_logprobs` (i32). A negative value skips logprobs for that row,
+    zero requests the sampled token's logprob, and a positive value also requests that
+    many top alternatives.
+
+    `max_blocks` is the block table width, an int for every paged group or a dict by group
+    name. The graph's sampled tokens are its output `oi.next_ids` `[B]`.
     """
 
     def __init__(self, max_blocks: int | dict[str, int]):
@@ -497,11 +504,16 @@ class _Inputs:
         self._builder = builder
         self._prefix = prefix
 
-    def _input(self, name: str, shape) -> Tensor:
+    def _input(self, name: str, shape, dtype: ScalarType = i32) -> Tensor:
         full = self._prefix + name
         t = self._builder.inputs.get(full)
         if t is None:
-            t = self._builder.inputs[full] = self._builder.new_tensor("input", shape, i32, name=full)
+            t = self._builder.inputs[full] = self._builder.new_tensor("input", shape, dtype, name=full)
+        elif t.dtype is not dtype or [_dim.to_json(d) for d in shape] != self._builder.tensors[t.id]["shape"]:
+            raise ValueError(
+                f"input {full!r} was declared as {t.dtype.name} {_fmt(t.shape)}, "
+                f"requested {dtype.name} {_fmt(shape)}"
+            )
         return t
 
 
@@ -509,6 +521,7 @@ class Step(_Inputs):
     def __init__(self, builder: "_Builder", spec: StepInputs):
         super().__init__(builder, "oi.")
         self._spec = spec
+        self.sample = SampleInputs(builder, "oi.sample.")
 
     token_ids = property(lambda self: self._input("token_ids", [_dim.T]))
     positions = property(lambda self: self._input("positions", [_dim.T]))
@@ -522,6 +535,15 @@ class Step(_Inputs):
 
     def state(self, group) -> "StateInputs":
         return StateInputs(self._builder, _group_name(group))
+
+
+class SampleInputs(_Inputs):
+    temperature = property(lambda self: self._input("temperature", [_dim.B], f32))
+    top_p = property(lambda self: self._input("top_p", [_dim.B], f32))
+    min_p = property(lambda self: self._input("min_p", [_dim.B], f32))
+    top_k = property(lambda self: self._input("top_k", [_dim.B]))
+    seed = property(lambda self: self._input("seed", [_dim.B], i64))
+    top_logprobs = property(lambda self: self._input("top_logprobs", [_dim.B]))
 
 
 class PagedInputs(_Inputs):
