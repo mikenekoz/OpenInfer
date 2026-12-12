@@ -83,7 +83,7 @@ pub struct NewRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
-    /// A stop token was produced (it is part of the output).
+    /// A stop token or the stop hook ended generation (the token is part of the output).
     Stop,
     /// `max_new_tokens` or the longest sequence was reached.
     Length,
@@ -96,6 +96,9 @@ pub struct Output {
     pub req: ReqId,
     pub token: Option<u32>,
     pub finish: Option<Finish>,
+    /// Prompt tokens served from the prefix cache at first admission, on the first output only.
+    /// Cancelling before admission reports zero.
+    pub cached_tokens: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -107,6 +110,8 @@ struct Request {
     arrival: Tick,
     status: ReqStatus,
     generated: u32,
+    /// First admission's prefix length (zero while waiting), taken by the first output.
+    cached_tokens: Option<u32>,
     /// Tokens whose cache is computed.
     committed: Pos,
     /// Per `Layout::paged` entry: the units of pages `0, 1, ...` (the null unit for pages a
@@ -217,6 +222,7 @@ impl<D: Device> Engine<D> {
                 arrival: now,
                 status: ReqStatus::Waiting,
                 generated: 0,
+                cached_tokens: Some(0),
                 committed: 0,
                 pages: vec![Vec::new(); np],
                 sealed: vec![0; np],
@@ -233,18 +239,29 @@ impl<D: Device> Engine<D> {
         let mut req = self.requests.remove(&id).ok_or(EngineError::NoRequest(id))?;
         self.release_all(&mut req)?;
         self.event(now, Event::Cancelled(id));
-        Ok(Output { req: id, token: None, finish: Some(Finish::Cancelled) })
+        Ok(Output { req: id, token: None, finish: Some(Finish::Cancelled), cached_tokens: req.cached_tokens })
     }
 
     /// One scheduling round; returns what the step produced (empty if nothing ran).
     pub fn step(&mut self, now: Tick) -> Result<Vec<Output>, EngineError> {
+        self.step_with(now, &mut |_, _| false)
+    }
+
+    /// Like [`Self::step`], with a hook for each generated token. After checking the request's
+    /// stop tokens and before its length limit, `stop(req, token)` can end it with [`Finish::Stop`].
+    /// A stop token ends the request without calling the hook.
+    pub fn step_with(
+        &mut self,
+        now: Tick,
+        stop: &mut dyn FnMut(ReqId, u32) -> bool,
+    ) -> Result<Vec<Output>, EngineError> {
         let events = std::mem::take(&mut self.events);
         let view = EngineView::new(&self.cfg, &self.kv, &self.layout, &self.requests);
         self.sched.on_events(now, &events, &view);
         let decision = self.sched.schedule(now, &view);
         let preempted = !decision.preempt.is_empty();
         let steps = self.device_steps;
-        let outputs = self.apply(decision, now)?;
+        let outputs = self.apply(decision, now, stop)?;
         // an idle engine is not stalled: polling it must not count against the next request
         let progressed = self.requests.is_empty() || preempted || self.device_steps != steps;
         self.stalled = if progressed { 0 } else { self.stalled.saturating_add(1) };
@@ -258,7 +275,12 @@ impl<D: Device> Engine<D> {
         self.stalled
     }
 
-    fn apply(&mut self, d: Decision, now: Tick) -> Result<Vec<Output>, EngineError> {
+    fn apply(
+        &mut self,
+        d: Decision,
+        now: Tick,
+        stop: &mut dyn FnMut(ReqId, u32) -> bool,
+    ) -> Result<Vec<Output>, EngineError> {
         for &id in &d.preempt {
             let req = self.requests.get_mut(&id).ok_or(EngineError::NoRequest(id))?;
             if req.status != ReqStatus::Running {
@@ -303,6 +325,12 @@ impl<D: Device> Engine<D> {
             return Ok(Vec::new());
         }
         self.allocate(&rows)?;
+        for (id, was) in admitted {
+            if was == ReqStatus::Waiting {
+                let req = self.requests.get_mut(&id).expect("admitted");
+                req.cached_tokens = Some(req.committed);
+            }
+        }
 
         let leases = self.lease(&rows)?;
         let lowered = self.lower(&rows)?;
@@ -312,7 +340,7 @@ impl<D: Device> Engine<D> {
             self.kv.store_mut(g).end_lease(lease)?;
         }
         let next = next?;
-        let outputs = self.commit(&rows, &next, now)?;
+        let outputs = self.commit(&rows, &next, now, stop)?;
         self.event(now, Event::Completed);
         Ok(outputs)
     }
@@ -531,7 +559,13 @@ impl<D: Device> Engine<D> {
     // ---------------------------------------------------------------------------------------
     // after the step
 
-    fn commit(&mut self, rows: &[(Row, Pos)], next: &[i32], now: Tick) -> Result<Vec<Output>, EngineError> {
+    fn commit(
+        &mut self,
+        rows: &[(Row, Pos)],
+        next: &[i32],
+        now: Tick,
+        stop: &mut dyn FnMut(ReqId, u32) -> bool,
+    ) -> Result<Vec<Output>, EngineError> {
         let mut outputs = Vec::new();
         for (b, (r, start)) in rows.iter().enumerate() {
             let end = start + r.num_tokens.get();
@@ -541,8 +575,7 @@ impl<D: Device> Engine<D> {
             // whole pages are final: seal and publish them
             for (i, p) in self.layout.paged.iter().enumerate() {
                 let full = (end / p.block_size) as usize;
-                for k in req.sealed[i]..full {
-                    let u = req.pages[i][k];
+                for (k, &u) in req.pages[i].iter().enumerate().take(full).skip(req.sealed[i]) {
                     self.kv.store_mut(p.group).seal(u)?;
                     publish.push(Published { pos: (k as u32 + 1) * p.block_size, group: p.group, unit: u });
                 }
@@ -567,13 +600,14 @@ impl<D: Device> Engine<D> {
             }
             self.kv.publish(&req.path.path(), &publish, now)?;
 
-            let mut out = Output { req: r.req, token: None, finish: None };
+            let mut out = Output { req: r.req, token: None, finish: None, cached_tokens: None };
             if end == req.path.len() {
                 let token = next[b] as u32;
                 req.path.extend(&[token], &[]).map_err(|e| EngineError::Request(e.to_string()))?;
                 req.generated += 1;
                 out.token = Some(token);
-                if req.stop.contains(&token) {
+                out.cached_tokens = req.cached_tokens.take();
+                if req.stop.contains(&token) || stop(r.req, token) {
                     out.finish = Some(Finish::Stop);
                 } else if req.generated >= req.max_new_tokens || req.path.len() >= self.cfg.max_seq_len {
                     out.finish = Some(Finish::Length);

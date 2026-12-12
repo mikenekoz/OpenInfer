@@ -334,6 +334,7 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
   - `examples/qwen3_5/`：`qwen3_5.py`（完整文本模型，`Config.from_checkpoint`，`debug=True` 导出各层隐状态与 logits）、`hf_reference.py`（HF 参照，可选递归 prefill、只取前 N 层、f32）、`compare_hf.py`（逐层、logits、teacher forcing、greedy）、`check_engine.py`（引擎各条路径与单条运行比 token）。Python 侧 `oi.Engine`（加载图、配方与 checkpoint，submit / step / generate，`last_outputs` 取调试输出）。
   - 校准：前 4 层对照 HF 的 f32 结果，我们的误差（第 0 层相对 L2 3.0–4.5e-3）与 HF 自己 bf16 的误差（2.8–4.9e-3）同量级，logits 的 KL 还略小；HF 分块与递归算法之间只差约 3e-4。所以与 HF-bf16 之间约 4e-3 的差距是 bf16 舍入位置不同，不是实现错误。
   - 32 层对照 HF-bf16：各层隐状态相对 L2 ≤ 2.8e-2（余弦 ≥ 0.99983）；最后位置 logits 的 KL ≤ 6e-4，teacher forcing 平均 KL ≤ 4.8e-4；greedy 32 步两条完全一致，另三条在第 10、24、30 步分叉：前两处 HF 自己的前两名 logits 完全相等（bf16 并列），第三处只差 0.125（该幅值下 bf16 的一个间隔）。
+  - 2026-12-12 在 RTX PRO 6000（Blackwell，96 GB）上用同一组 prompt（`examples/qwen3_5/align_prompts.json`，由 `make_align_prompts.py` 生成）重测：各层隐状态相对 L2 ≤ 2.0e-2，最后位置 KL ≤ 5.8e-4，teacher forcing 平均 KL ≤ 5.3e-4；greedy 三条完全一致，两条分别在第 11、30 步分叉，分叉处 HF 自己的前两名 logits 完全相等；引擎各条路径与单条运行逐 token 相同。换卡后 cuBLAS 选的算法不同，并列时的取舍随之不同。
   - Python 侧的 `step` 只在连续两步既没跑设备、也没抢占时才判定卡住（`Engine::stalled_steps`）：只抢占的一步释放了显存，是进展。
   - 引擎自身：CUDA Graph decode、混批、混批 + CUDA Graph、分块 prefill（每步 48 token）、前缀命中与命中后加长的 prompt，与单条、eager、整段 prefill、无前缀缓存的结果逐 token 相同。
 
@@ -547,7 +548,7 @@ class Attention(oi.Module):
 | 部分 | 在哪里 | 负责 |
 |---|---|---|
 | HTTP / tokenizer / detokenizer | 其他线程 | 解析请求、建 `RequestPath`（块 key 只算一次）、增量解码与流式输出 |
-| **控制线程**（rank 0，一个） | CPU | 请求表、KV 管理器、调度器、校验、翻译成张量、补齐；唯一能判定请求结束的地方（EOS、长度、停止字符串都在这里裁定） |
+| **控制线程**（rank 0，一个） | CPU | 请求表、KV 管理器、调度器、校验、翻译成张量、补齐；唯一能判定请求结束的地方（EOS、长度、停止字符串都在这里裁定；停止字符串经服务层注入的钩子在提交 token 时判定，见 7.9） |
 | 设备线程（每个 rank 一个） | 唯一调用 CUDA 的线程 | 只做 `begin / set / submit / finish`，把结果交回控制线程 |
 
 - **策略与机制分开**：调度器只做逻辑决策（哪些请求、各推进几个 token、抢占谁、在哪里留 checkpoint），看不到物理单元。引擎负责其余一切：校验计划（不合法即崩溃）；先 acquire 前缀、再淘汰；一步所需的各组单元原子分配，不够时淘汰，仍不够就整体放弃这一步，绝不发半步；选桶、补齐、生成张量。所以每个调度实验都继承同一套缓存与补齐的正确性。
@@ -589,7 +590,7 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 | `oi.sample_indices[B]` | 每个采样行最后一个 token 的下标，在 lm_head 之前先挑出来 | 不采样 |
 | `oi.cache.<g>.block_table[B, M]`、`oi.cache.<g>.write_slots[T]` | Paged 组的块表与写入位置（`unit * block_size + offset`） | 读空块 0，写 -1 |
 | `oi.cache.<g>.in_slots[B]`、`oi.cache.<g>.out_slots[B]` | State 组的读写单元，-1 表示零初始状态 / 不写 | -1 |
-| `oi.sample.*` | 每请求的采样参数与随机数种子（按请求和输出位置派生，重新组 batch 不改变抽样结果） | 不推进随机数 |
+| `oi.sample.temperature[B]`、`oi.sample.top_p[B]`、`oi.sample.min_p[B]`（f32），`oi.sample.top_k[B]`（i32），`oi.sample.seed[B]`（i64），`oi.sample.top_logprobs[B]`（i32） | 每请求的采样参数（见 7.7）；随机数由 seed 与 `oi.seq_lens` 派生，重新组 batch、分块、抢占都不改变抽样结果 | 不采样 |
 
 - **采样器在建图时接在主图后面**：它仍是 abc.py 里可选的组件，logits 不出显存，执行器不用改。单独成图（logits 留在显存给下一张图）等结构化输出时再做。
 - **checkpoint**（FromCheckpoint 模式）：一步正好结束在配置的间隔点（`every` 与恢复步长的公倍数）上且 `checkpoint_at_end` 时，GPU 完成后把这一步的 live state 封存为 checkpoint 并发布，下一步分叉到新的单元；所有 State 组在同一位置一起封存。下一步要用的新单元在提交时就拿到（必要时淘汰一个旧 checkpoint），拿不到就不封存、继续原地更新：运行中的请求永远不会因为 checkpoint 等单元（否则 State 池很紧时，每个请求都持有自己的 checkpoint、都在等新单元，会互相卡死）。chunk 在哪里结束由调度器决定。
@@ -632,6 +633,12 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 
 ### 7.7 采样
 - `Sampler` 是组件槽位，内部调用采样算子（由模型自己的算子提供 argmax、top-k / top-p 等），每个请求的采样参数以张量形式传入；支持返回 logprobs。
+- **M0 的约定**（模型在图里调用自己的采样算子，读 `step.sample.*`，写 `oi.next_ids`）：
+  - 顺序与 HF `generate` 一致：temperature → top-k → top-p（在剩下的候选上重新归一化）→ min-p（相对剩下的最大概率）→ 抽样；temperature 为 0 即 greedy；至少留一个候选；并列取较小的 id。
+  - 随机数：Philox4x32，key 是 seed（请求没给时服务端在接收时生成并固定），计数器由 `oi.seq_lens` 派生。同一请求在同一位置的抽样与批次组成、分块、抢占无关（GEMM 形状不同造成的 logits 差异除外）。
+  - logprobs 取 temperature 和过滤之前的原始 log-softmax；可选输出 `oi.logprobs[B]` 与 `oi.top_logprobs.ids / .values[B, N]`（N 建图时固定，Qwen 示例为 20），`oi.sample.top_logprobs` 为 -1 的行跳过这部分计算。
+  - 引擎送进图的输入带类型（i32 / i64 / f32）；启动时检查图的采样能力，只有 argmax 的图收到采样或 logprobs 请求时直接拒绝，不偷偷退回 greedy。
+  - 重复 / presence / frequency 惩罚、logit_bias、结构化输出属于以后的 `LogitsProcessor`；M0 只支持 `n = 1`。
 - **结构化输出**：`Sampler` 之前的 `LogitsProcessor` 链中的一种处理器，由语法引擎在 CPU 上计算掩码，与 GPU 前向重叠。
 - **推测解码**：跨调度、KV、执行三部分，以后作为这几个组件的组合实现；M0 / M1 不做，块存储预留回滚能力。
 
@@ -649,6 +656,22 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 
 ### 7.9 服务
 - Rust 实现 HTTP / OpenAI 兼容接口、tokenizer、流式输出，请求路径上没有 GIL。
+- **M0 的形态**：
+  - 入口 `oi.serve(graph, checkpoint, served_model_name=..., memory=..., max_seq_len=..., port=..., sampling_defaults=...)`：主进程（不碰 CUDA）启动一个 worker（`python -m openinfer._worker`），worker 同时负责 HTTP 和引擎；两者之间只有启动、就绪、退出的消息。worker 设 `PR_SET_PDEATHSIG`，主进程转发 Ctrl-C / SIGTERM 并回收。`oi.Engine` 保留给同步调用。分配显存、加载权重、捕获、建缓存抽成核心库里的 `build_engine`，同步绑定与 worker 共用。
+  - 新 crate `openinfer-server`：axum + tokio（HTTP、SSE），`tokenizers`（onig），`minijinja` + `minijinja-contrib`；输出处理（增量解码、停止匹配、思考拆分）是同步模块，不需要 GPU 就能测试。
+  - 线程：一条专用的引擎线程创建、运行、销毁 `Engine`；进引擎的通道无界，HTTP 入口用信号量限制在途请求数（满了返回 503 + `Retry-After`），取消和关闭永不阻塞、不丢；每个请求一条无界的出通道，引擎不会被慢客户端卡住。每个请求带取消标记（HTTP 侧守卫释放即置位，比如客户端断开）和从收到请求起算的墙钟截止时刻，引擎每步检查。引擎出致命错误时 `/health` 返回 503，在途请求以错误结束。
+  - tokenizer：`tokenizers` 加载 tokenizer.json，聊天模板渲染出的文本不再加特殊 token；增量解码用 `DecodeStream`，结束时补齐半截 UTF-8；logprobs 的原始字节启动时预建查表。
+  - 聊天模板：minijinja 开 `trim_blocks`、`lstrip_blocks`、`preserve_order`，pycompat 提供 Python 字符串方法，注册 `raise_exception`，`tojson` 与 Python `json.dumps` 一致；`chat_template_kwargs` 只放行 `enable_thinking`。用 HF 生成的固定样例（渲染出的字符串与 token id）逐字比对。
+  - 思考内容：按 `</think>` 的 token id 拆出 `reasoning_content`（Qwen 的模板已在 prompt 末尾写了 `<think>\n`）。工具：`tools` 与历史工具消息交给模板渲染；把生成的工具调用解析成 `tool_calls` 以后再做。
+  - 停止：EOS = tokenizer 的 eos ∪ config（含 `text_config`）的 `eos_token_id` ∪ `generation_config.json` ∪ 请求的 `stop_token_ids`（Qwen3.5：248046 与 248044）。停止字符串在引擎线程上判定：核心引擎提交每个 token 时调用服务层的钩子（核心库不依赖 tokenizer），钩子增量解码并匹配，只扣留可能是停止串前缀的末尾文本；命中时截掉停止串及其后内容，结束原因为 stop（优先于同一 token 上的 length）。
+  - API：`/health`、`/v1/models`、`/v1/completions`、`/v1/chat/completions`，SSE 流式（chat 首包带 role；`include_usage` 时在结束包之后、`[DONE]` 之前单独发 usage 包）；completions 的 `logprobs` 是整数（0–5），chat 的是布尔加 `top_logprobs`（0–20）；扩展参数 `top_k`（0 与 -1 都是关闭）、`min_p`、`stop_token_ids`、`ignore_eos`、`chat_template_kwargs`；未知字段忽略，不支持的功能取了会生效的值才返回 400（`n > 1`、`echo`、惩罚项等）；不给 `max_tokens` 时用到上下文剩余长度；usage 的 `cached_tokens` 由引擎在接收请求、确定前缀后回报；请求体上限 32 MB。
+  - 采样默认值，从高到低：请求 → `oi.serve` 传入 → `generation_config.json` → 框架兜底（与 OpenAI 一致）。Qwen 示例传 0.6 / 0.95 / 20，模型名 `Qwen/Qwen3.5-4B`（不给时取 checkpoint 目录名）。
+  - 顺序：纯 CPU 的 tokenizer / 模板 / 输出处理（对照 HF 固定样例）→ `build_engine`、worker 与 HTTP，先用 greedy 跑通两个接口 → typed 输入、`sample.cu` 与 logprobs。
+- **已实现（前两阶段）**：
+  - `openinfer-server`：`tokenizer`（`TextTokenizer`、`Detokenizer`）、`template`（`ChatTemplate`）、`output`（`StopMatcher`、`ReasoningSplitter`、`RequestOutput`）、`protocol`（请求、校验、响应与流式数据包）、`backend`（引擎线程 `EngineHandle`）、`http`（`Server` / `serve`）。HF transformers 5.27.0 生成的固定样例（`tests/fixtures/make_qwen3_5.py`）逐字节对上：10 段对话的渲染字符串与 token id（含 3 个模板报错）、9 段文本的编码、10 组解码与逐 token 增量解码。
+  - 核心库：`engine::build_engine`（同步绑定与 worker 共用）、`Engine::step_with`（每个 token 的停止钩子：先查停止 token，再调钩子，最后查长度）、`Output::cached_tokens`（第一次成功接收时命中的前缀长度，只报一次）。
+  - Python：`oi.serve` 与 `openinfer._worker`；`examples/qwen3_5/qwen3_5.py CHECKPOINT [PORT]` 直接启动服务（13 GiB、`max_rows=16`、48 个 state 单元：一个 Gated DeltaNet state 单元约 49 MiB，默认的 `4 × max_rows` 放不下）。
+  - 在 RTX 5060 Ti 上：权重 7.83 GiB、激活 128 MiB、5608 个 KV 页（约 9 万 token）、decode 桶 1–16；思考开 / 关、流式、停止字符串、前缀命中（同一 300 token 的 prompt 第二次 `cached_tokens` 256）、错误格式、12 个并发请求都正确。图里还没有采样器，所以现在只做 greedy，带 temperature 的请求返回 400。
 
 ### 7.10 错误处理与故障恢复
 - **组件非法决策或 panic**：debug 与 release 构建下都**直接崩溃**，由外部进程管理器重启。内核一旦发现不变量被破坏就立即停止，不带着可疑状态继续运行。因此**启动速度很重要**（权重预处理缓存、CUDA Graph 录制耗时等是后续优化点）。
@@ -761,6 +784,9 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 二进制 ABI 只有算子一套 | 算子数量多、编译慢，需要独立分发；传输和存储交给 NIXL |
 | 传输 / 存储的二进制扩展走 NIXL | NIXL 已有 UCX、GDS、Mooncake 等后端和插件机制，主流推理框架都在用 |
 | 算子 ABI 带 `oi_context_t` 与可选 `init` / `destroy` | 通信器、IPC 缓冲区等需要多 rank 协调的资源由框架创建 |
+| 采样在模型图里，参数是 `oi.sample.*` 输入，随机数由 seed 与 `seq_lens` 派生 | 可被 CUDA Graph 捕获，logits 不出显存；同一请求的抽样与批次组成、分块、抢占无关 |
+| 停止字符串在引擎线程上经钩子判定，不在 HTTP 侧检测后取消 | 只有一个地方判定结束，不会与长度上限竞态，不多算 token，usage 准确；核心库仍不依赖 tokenizer |
+| M0 就启动一个 worker 进程，worker 同时负责 HTTP 与引擎 | 主进程不碰 CUDA，与 M1 同构；退出可靠；`Engine` 不必跨线程移动 |
 | cuBLASLt handle 由算子按设备共享，不经 `oi_context_t` | 框架核心不链接 cuBLAS；算子保持自包含；每个节点一个 handle 太多（约 250 个 linear 节点） |
 | 可选的 `oi_prepare`，捕获每个桶之前调用 | 选 GEMM 算法这类主机端准备不能放在捕获期间；拿真实数据预热会写坏缓存 |
 | M0 只拼 MLP 的 gate+up，其余投影分开 | 输出都是连续张量，现有算子不用改；唯一的跨步拆分（conv 之后的 q / k / v）用 `unflatten` |

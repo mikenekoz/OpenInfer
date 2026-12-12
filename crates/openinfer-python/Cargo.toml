@@ -12,7 +12,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 openinfer-core.workspace = true
+openinfer-server.workspace = true
 pyo3 = "0.29"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [features]
 cuda = ["openinfer-core/cuda"]

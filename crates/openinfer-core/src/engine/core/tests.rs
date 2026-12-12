@@ -148,20 +148,29 @@ fn request(prompt: &[u32], n: u32) -> NewRequest {
     NewRequest { prompt: prompt.to_vec(), max_new_tokens: n, stop_tokens: vec![], priority: 0 }
 }
 
-/// Step until every request finished; the tokens of each, in submission order.
-fn run(e: &mut Engine<RefDevice>, ids: &[ReqId]) -> Vec<Vec<u32>> {
-    let mut out: HashMap<ReqId, Vec<u32>> = HashMap::new();
+/// Step until every request finishes, keeping its outputs in order.
+fn run_steps(
+    e: &mut Engine<RefDevice>,
+    mut step: impl FnMut(&mut Engine<RefDevice>, Tick) -> Result<Vec<Output>, EngineError>,
+) -> HashMap<ReqId, Vec<Output>> {
+    let mut out: HashMap<ReqId, Vec<Output>> = HashMap::new();
     let mut now = 100;
     while e.pending() > 0 {
         now += 1;
-        for o in e.step(now).unwrap() {
-            out.entry(o.req).or_default().extend(o.token);
+        for o in step(e, now).unwrap() {
+            out.entry(o.req).or_default().push(o);
         }
         // a step that could not run is retried and then advances: requests never stall
         assert!(e.stalled_steps() < 2, "stalled with {} requests pending", e.pending());
         assert!(now < 10_000, "no progress");
     }
-    ids.iter().map(|id| out.remove(id).unwrap_or_default()).collect()
+    out
+}
+
+/// Step until every request finished; the tokens of each, in submission order.
+fn run(e: &mut Engine<RefDevice>, ids: &[ReqId]) -> Vec<Vec<u32>> {
+    let out = run_steps(e, Engine::step);
+    ids.iter().map(|id| out.get(id).into_iter().flatten().filter_map(|o| o.token).collect()).collect()
 }
 
 /// After everything finished and the cache is emptied, every unit is free again.
@@ -224,9 +233,18 @@ fn memory_pressure_preempts_and_still_matches() {
         let mut e = engine(state, 13, 3, true);
         let prompts: Vec<Vec<u32>> = (0..4).map(|i| prompt(i, 10 + i)).collect();
         let ids: Vec<ReqId> = prompts.iter().map(|p| e.submit(request(p, 20), 0).unwrap()).collect();
-        let out = run(&mut e, &ids);
-        for (p, got) in prompts.iter().zip(&out) {
-            assert_eq!(got, &expected(p, 20, state), "state: {state}");
+        let mut preempted = false;
+        let out = run_steps(&mut e, |e, now| {
+            let outputs = e.step(now)?;
+            preempted |= e.requests.values().any(|req| req.status == ReqStatus::Preempted);
+            Ok(outputs)
+        });
+        assert!(preempted, "state: {state}");
+        for (p, id) in prompts.iter().zip(&ids) {
+            let got = &out[id];
+            assert_eq!(got.iter().filter_map(|o| o.token).collect::<Vec<_>>(), expected(p, 20, state));
+            assert_eq!(got[0].cached_tokens, Some(0));
+            assert!(got[1..].iter().all(|o| o.cached_tokens.is_none()));
         }
         assert_no_leaks(&mut e);
     }
@@ -280,6 +298,132 @@ fn a_request_larger_than_the_cache_stalls() {
 }
 
 #[test]
+fn stop_hook_finishes_one_request_while_the_other_continues() {
+    let prompts = [prompt(1, 13), prompt(2, 13)];
+    for limit in [3, 10] {
+        let mut e = engine(true, 40, 8, true);
+        let a = e.submit(request(&prompts[0], limit), 0).unwrap();
+        let b = e.submit(request(&prompts[1], 7), 1).unwrap();
+        let mut seen: HashMap<ReqId, Vec<u32>> = HashMap::new();
+        let mut stop = |id, token| {
+            let tokens = seen.entry(id).or_default();
+            tokens.push(token);
+            id == a && tokens.len() == 3
+        };
+        let out = run_steps(&mut e, |e, now| e.step_with(now, &mut stop));
+        for (id, p, n, finish) in [(a, &prompts[0], 3, Finish::Stop), (b, &prompts[1], 7, Finish::Length)] {
+            let want = expected(p, n, true);
+            assert_eq!(seen[&id], want);
+            let got = &out[&id];
+            assert_eq!(got.iter().filter_map(|o| o.token).collect::<Vec<_>>(), want);
+            assert!(got[..n - 1].iter().all(|o| o.finish.is_none()));
+            assert_eq!(got[n - 1].finish, Some(finish));
+            assert_eq!(got.len(), n);
+        }
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
+fn stop_tokens_skip_the_hook() {
+    let p = prompt(3, 9);
+    let want = expected(&p, 10, true);
+    let stop_token = want[4];
+    let n = want.iter().position(|&t| t == stop_token).unwrap() + 1;
+    let setup = || {
+        let mut e = engine(true, 40, 8, true);
+        let id = e.submit(NewRequest { stop_tokens: vec![stop_token], ..request(&p, 10) }, 0).unwrap();
+        (e, id)
+    };
+    let (mut plain, id) = setup();
+    let baseline = run_steps(&mut plain, Engine::step);
+    assert_eq!(baseline[&id].len(), n);
+    assert_eq!(baseline[&id][n - 1].token, Some(stop_token));
+    assert_eq!(baseline[&id][n - 1].finish, Some(Finish::Stop));
+
+    let (mut e, _) = setup();
+    let mut seen = Vec::new();
+    let out = run_steps(&mut e, |e, now| {
+        e.step_with(now, &mut |req, token| {
+            assert_eq!(req, id);
+            seen.push(token);
+            token == stop_token
+        })
+    });
+    assert_eq!(seen, want[..n - 1]);
+    assert_eq!(out, baseline);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn first_output_reports_the_acquired_prompt_prefix() {
+    let p = prompt(3, 21);
+    for state in [false, true] {
+        let mut e = engine(state, 40, 8, true);
+        let stride = e.kv.rules().checkpoint_stride().unwrap_or(BLOCK);
+        let warm = (p.len() as u32 - 1) / stride * stride;
+        for cached in [0, warm] {
+            let id = e.submit(request(&p, 3), 0).unwrap();
+            let out = run_steps(&mut e, Engine::step);
+            assert_eq!(out[&id].iter().map(|o| o.cached_tokens).collect::<Vec<_>>(), [Some(cached), None, None]);
+        }
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
+fn cancel_reports_the_prefix_if_no_token_has_been_emitted() {
+    let p = prompt(3, 13);
+    let mut e = engine_with(false, 40, 0, true, BLOCK);
+    let prime = e.submit(request(&p[..BLOCK as usize + 1], 1), 0).unwrap();
+    run(&mut e, &[prime]); // one cached page
+    let waiting = e.submit(request(&p, 2), 101).unwrap();
+    assert_eq!(e.cancel(waiting, 102).unwrap().cached_tokens, Some(0));
+
+    let admitted = e.submit(request(&p, 2), 103).unwrap();
+    assert!(e.step(104).unwrap().is_empty()); // one chunk, still in prefill
+    let finish = e.cancel(admitted, 105).unwrap();
+    assert_eq!(
+        finish,
+        Output { req: admitted, token: None, finish: Some(Finish::Cancelled), cached_tokens: Some(BLOCK) }
+    );
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn rolled_back_admission_does_not_count_the_acquired_prefix() {
+    // Four usable pages. Prime one page, then propose a row needing five pages in all.
+    let mut e = engine(false, 5, 0, true);
+    let p = prompt(3, 5 * BLOCK);
+    let prime = e.submit(request(&p[..BLOCK as usize + 1], 1), 0).unwrap();
+    run(&mut e, &[prime]);
+    let id = e.submit(request(&p, 1), 101).unwrap();
+    let row = Row { req: id, num_tokens: (4 * BLOCK).try_into().unwrap(), checkpoint_at_end: false };
+    let decision = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![id], rows: vec![row] }) };
+    assert!(e.apply(decision, 102, &mut |_, _| false).unwrap().is_empty());
+    assert_eq!(e.requests[&id].status, ReqStatus::Waiting);
+    assert_eq!(e.cancel(id, 103).unwrap().cached_tokens, Some(0));
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn preemption_during_prefill_preserves_first_admission_usage() {
+    let mut e = engine_with(false, 40, 0, true, BLOCK);
+    let id = e.submit(request(&prompt(3, BLOCK + 1), 1), 0).unwrap();
+    assert!(e.step(1).unwrap().is_empty()); // cold admission, one full page computed
+    let preempt = Decision { preempt: vec![id], step: None };
+    e.apply(preempt, 2, &mut |_, _| false).unwrap();
+
+    // Re-admit from the page just cached. The first output still reports a cold admission.
+    let row = Row { req: id, num_tokens: 1.try_into().unwrap(), checkpoint_at_end: false };
+    let resume = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![id], rows: vec![row] }) };
+    let out = e.apply(resume, 3, &mut |_, _| false).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].cached_tokens, Some(0));
+    assert_no_leaks(&mut e);
+}
+
+#[test]
 fn stop_tokens_and_cancel() {
     let mut e = engine(true, 40, 8, true);
     let p = prompt(3, 9);
@@ -300,6 +444,7 @@ fn stop_tokens_and_cancel() {
     }
     let out = e.cancel(b, 5).unwrap();
     assert_eq!(out.finish, Some(Finish::Cancelled));
+    assert_eq!(out.cached_tokens, None);
     run(&mut e, &[a]);
     let first_stop = want.iter().position(|&t| t == stop).unwrap();
     assert!(got.len() <= first_stop + 1);

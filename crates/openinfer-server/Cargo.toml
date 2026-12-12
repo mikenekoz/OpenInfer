@@ -1,0 +1,24 @@
+[package]
+name = "openinfer-server"
+description = "OpenInfer's OpenAI-compatible HTTP server: tokenizer, chat template, output processing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+openinfer-core.workspace = true
+axum = "0.8"
+crossbeam-channel = "0.5"
+futures-util = { version = "0.3", default-features = false }
+minijinja = { version = "2", features = ["builtins", "macros", "adjacent_loop_items", "preserve_order", "json"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+thiserror.workspace = true
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

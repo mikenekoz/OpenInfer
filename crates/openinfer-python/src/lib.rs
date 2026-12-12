@@ -4,8 +4,7 @@
 //! `openinfer_api::cache`).
 
 mod engine;
-
-use std::sync::Arc;
+mod serve;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -13,9 +12,8 @@ use pyo3::prelude::*;
 use openinfer_core::api::cache::CacheSpec;
 use openinfer_core::api::graph::{Bindings, Graph};
 use openinfer_core::api::weights::WeightManifest;
-use openinfer_core::graph::resolve_ops;
+use openinfer_core::engine::build::compile_ops;
 use openinfer_core::memory::plan_activations;
-use openinfer_core::ops::{Compiler, OpDef, OpError, OpRegistry};
 use openinfer_core::weights::Checkpoint;
 
 fn parse(json: &str) -> PyResult<Graph> {
@@ -87,10 +85,6 @@ fn resolve_graph_ops(py: Python<'_>, json: &str) -> PyResult<Vec<(String, String
     Ok(defs.iter().map(|d| (d.name().to_owned(), d.library().display().to_string())).collect())
 }
 
-fn compile_ops(graph: &Graph) -> Result<Vec<Arc<OpDef>>, OpError> {
-    resolve_ops(graph, &mut OpRegistry::new(), &Compiler::detect()?)
-}
-
 /// Plan the activation region for steps with 1 <= symbol <= the given maximum (no
 /// workspaces). Returns (size, lower_bound, slots by tensor id as (offset, capacity) or
 /// None, in-place pairs as (node, output, input)).
@@ -126,5 +120,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(graph_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_graph_ops, m)?)?;
     m.add_function(wrap_pyfunction!(plan_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(serve::serve_worker, m)?)?;
     Ok(())
 }

@@ -5,6 +5,7 @@ members = [
     "crates/openinfer-cuda-sys",
     "crates/openinfer-core",
     "crates/openinfer-python",
+    "crates/openinfer-server",
 ]
 
 [workspace.package]
@@ -16,6 +17,7 @@ license = "Apache-2.0"
 openinfer-api      = { path = "crates/openinfer-api" }
 openinfer-cuda-sys = { path = "crates/openinfer-cuda-sys" }
 openinfer-core     = { path = "crates/openinfer-core" }
+openinfer-server   = { path = "crates/openinfer-server" }
 half      = "2"
 libloading = "0.8"
 serde      = { version = "1", features = ["derive"] }

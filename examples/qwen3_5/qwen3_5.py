@@ -8,8 +8,8 @@ The text model of Qwen3.5 (docs/design.md 7.1.1): 3 Gated DeltaNet layers then 1
 layer, repeated; zero-centered RMSNorms; partial rotary embedding; an output gate on attention;
 tied embeddings. The vision encoder and the MTP head come later.
 
-Run `python qwen3_5.py [checkpoint]` to trace the model, validate the graph, check the weight
-recipes against the checkpoint and compile the ops (needs nvcc and a GPU).
+Run `python qwen3_5.py CHECKPOINT [PORT]` to serve it over an OpenAI-compatible HTTP API (needs
+nvcc and a GPU).
 """
 
 import json
@@ -346,13 +346,10 @@ def trace(cfg: Config = Config(), max_blocks: int = 256, debug: bool = False) ->
 if __name__ == "__main__":
     import sys
 
-    ckpt = sys.argv[1] if len(sys.argv) > 1 else None
-    g = trace(Config.from_checkpoint(ckpt) if ckpt else Config())
-    g.validate()
-    print(g)
-    print(g.cache)
-    print(g.memory_plan(T=8192, B=256))
-    if ckpt:
-        print("unused checkpoint tensors:", g.weights.check(ckpt))
-    for name, library in g.resolve_ops():
-        print(f"  {name:24s} {library}")
+    # python qwen3_5.py CHECKPOINT [PORT]: serve the model over an OpenAI-compatible HTTP API
+    ckpt = sys.argv[1]
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else 8000
+    oi.serve(trace(Config.from_checkpoint(ckpt), max_blocks=256), ckpt, served_model_name="Qwen/Qwen3.5-4B",
+             # one Gated DeltaNet state unit is ~49 MiB: 48 of them, the rest of 13 GiB for KV pages
+             memory=13 << 30, max_seq_len=4096, max_rows=16, state_units=48, port=port,
+             sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20})
