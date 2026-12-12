@@ -1,15 +1,19 @@
 """Qwen3.5 on OpenInfer, laid out the way a user's model folder is:
 
     qwen3_5/
-      kernel/*.cu     one op per file; the framework compiles each with nvcc
-      qwen3_5.py      this file: declare ops, define the model, choose components, run
+      kernel/*.cu           one op per file; the framework compiles each with nvcc
+      qwen3_5.py            this file: declare ops, define the Qwen3.5 architecture
+      Qwen3.5-4B.py         one model each: its config, memory and cache sizes; serves it
+      Qwen3.5-35B-A3B.py
 
 The text model of Qwen3.5 (docs/design.md 7.1.1): 3 Gated DeltaNet layers then 1 full-attention
-layer, repeated; zero-centered RMSNorms; partial rotary embedding; an output gate on attention;
-tied embeddings. The vision encoder and the MTP head come later.
+layer, repeated; zero-centered RMSNorms; partial rotary embedding; an output gate on attention.
+The dense checkpoints (Qwen3.5-4B) tie the head to the embedding; the MoE ones (Qwen3.5-35B-A3B,
+7.1.2) replace every MLP with 256 routed experts (8 per token) plus a gated shared expert and
+have a separate head. The vision encoder and the MTP head come later.
 
-Run `python qwen3_5.py CHECKPOINT [PORT]` to serve it over an OpenAI-compatible HTTP API (needs
-nvcc and a GPU).
+To serve a model, run its own file, e.g. `python Qwen3.5-35B-A3B.py CHECKPOINT [PORT]` (needs nvcc
+and a GPU).
 """
 
 import json
@@ -46,6 +50,29 @@ linear = oi.register_op(
 linear_f32 = oi.register_op(
     "linear_bf16_f32", source="kernel/linear.cu", inputs=[BF16, BF16], outputs=[F32],
     link=["cublasLt"], shape=lambda x, w: [[x[0], w[0]]],
+)
+# MoE (docs/design.md 7.1.2): route -> dispatch (group rows by expert) -> grouped GEMMs ->
+# combine (each token sums its experts in a fixed order); the routing stays on the device
+moe_route = oi.register_op(
+    "moe_route", source="kernel/moe_route.cu", inputs=[BF16], outputs=[I32, F32],
+    attrs=oi.Attrs(top_k=I32), shape=lambda logits, top_k: [[logits[0], top_k], [logits[0], top_k]],
+)
+moe_dispatch = oi.register_op(
+    "moe_dispatch", source="kernel/moe_dispatch.cu", inputs=[BF16, I32], outputs=[BF16, I32, I32],
+    attrs=oi.Attrs(num_experts=I32),
+    shape=lambda x, ids, num_experts: [[ids[0] * ids[1], x[1]], [ids[0], ids[1]], [num_experts + 1]],
+)
+moe_gemm = oi.register_op(
+    "moe_gemm", source="kernel/moe_gemm.cu", inputs=[BF16, I32, BF16], outputs=[BF16],
+    shape=lambda x, offsets, w: [[x[0], w[1]]],
+)
+moe_combine = oi.register_op(
+    "moe_combine", source="kernel/moe_combine.cu", inputs=[BF16, I32, F32], outputs=[BF16],
+    shape=lambda y, inv, weights: [[inv[0], y[1]]],
+)
+shared_gate_mul = oi.register_op(
+    "shared_gate_mul", source="kernel/shared_gate_mul.cu", inputs=[BF16, BF16, BF16], outputs=[BF16],
+    shape=lambda shared, h, w: [shared],
 )
 # the sampler (docs/design.md 7.7): temperature -> top-k -> top-p -> min-p, Philox keyed by the
 # request's seed at its position; raw log-softmax logprobs of the chosen token and the top `top_n`
@@ -118,7 +145,7 @@ class Config:
     """The text config of a Qwen3.5 checkpoint (defaults: Qwen3.5-4B)."""
 
     hidden: int = 2560
-    intermediate: int = 9216
+    intermediate: int = 9216  # dense MLP; unused by MoE checkpoints
     vocab: int = 248320
     layers: int = 32
     full_attention_interval: int = 4
@@ -137,17 +164,26 @@ class Config:
     k_head_dim: int = 128
     v_head_dim: int = 128
     conv_kernel: int = 4
+    tie_embeddings: bool = True
+    # MoE (experts == 0: dense MLPs)
+    experts: int = 0
+    experts_per_token: int = 8
+    expert_intermediate: int = 512
+    shared_intermediate: int = 512
 
     @classmethod
     def from_checkpoint(cls, path, layers: int | None = None) -> "Config":
         """Read `config.json`; `layers` keeps only the first layers (for tests)."""
-        t = json.loads((Path(path) / "config.json").read_text())["text_config"]
+        c = json.loads((Path(path) / "config.json").read_text())
+        t = c["text_config"]
         rope = t["rope_parameters"]
         kinds = t["layer_types"]
         interval = kinds.index("full_attention") + 1
         assert kinds == ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(len(kinds))]
+        moe = t.get("num_experts", 0)
+        assert not t.get("mlp_only_layers"), "dense layers inside a MoE model are not supported"
         return cls(
-            hidden=t["hidden_size"], intermediate=t["intermediate_size"], vocab=t["vocab_size"],
+            hidden=t["hidden_size"], intermediate=t.get("intermediate_size", 0), vocab=t["vocab_size"],
             layers=t["num_hidden_layers"] if layers is None else layers, full_attention_interval=interval,
             eps=t["rms_norm_eps"], heads=t["num_attention_heads"], kv_heads=t["num_key_value_heads"],
             head_dim=t["head_dim"], rope_theta=float(rope["rope_theta"]),
@@ -156,6 +192,11 @@ class Config:
             k_heads=t["linear_num_key_heads"], v_heads=t["linear_num_value_heads"],
             k_head_dim=t["linear_key_head_dim"], v_head_dim=t["linear_value_head_dim"],
             conv_kernel=t["linear_conv_kernel_dim"],
+            tie_embeddings=c.get("tie_word_embeddings", True),
+            experts=moe,
+            experts_per_token=t.get("num_experts_per_tok", 8),
+            expert_intermediate=t.get("moe_intermediate_size", 512),
+            shared_intermediate=t.get("shared_expert_intermediate_size", 512),
         )
 
     def is_full_attention(self, layer: int) -> bool:
@@ -313,43 +354,132 @@ class MLP(oi.Module):
         return self.down(silu_mul(self.gate_up(x)))
 
 
+class Router(oi.Module):
+    """Scores the experts and keeps each token's top k (global expert ids)."""
+
+    def __init__(self, cfg: Config, p: str):
+        self.weight = oi.Parameter([cfg.experts, cfg.hidden], BF16, source=oi.src(f"{p}.gate.weight"))
+        self.top_k = cfg.experts_per_token
+
+    def forward(self, x):
+        return moe_route(linear(x, self.weight), top_k=self.top_k)
+
+
+class LocalDispatcher(oi.Module):
+    """Groups token rows by expert on this GPU and sums each token's expert outputs back. Expert
+    parallelism (M1) swaps in a dispatcher with the same two methods that exchanges rows between
+    GPUs."""
+
+    def __init__(self, experts: int):
+        self.experts = experts
+
+    def dispatch(self, x, ids):
+        """-> rows grouped by expert, where each (token, slot) went, the experts' row offsets."""
+        return moe_dispatch(x, ids, num_experts=self.experts)
+
+    def combine(self, y, inv, weights):
+        return moe_combine(y, inv, weights)
+
+
+class GroupedExperts(oi.Module):
+    """The routed experts, stored packed as in the checkpoint. `experts` is a range of global
+    expert ids: all of them on one GPU, a slice of axis 0 under expert parallelism."""
+
+    def __init__(self, cfg: Config, p: str, experts: range | None = None):
+        experts = experts or range(cfg.experts)
+        gate_up, down = oi.src(f"{p}.experts.gate_up_proj"), oi.src(f"{p}.experts.down_proj")
+        if len(experts) != cfg.experts:
+            gate_up = gate_up.slice(0, experts.start, experts.stop)
+            down = down.slice(0, experts.start, experts.stop)
+        n, i = len(experts), cfg.expert_intermediate
+        # rows 0..i of each expert's gate_up are the gate, i..2i the up projection
+        self.gate_up = oi.Parameter([n, 2 * i, cfg.hidden], BF16, source=gate_up)
+        self.down = oi.Parameter([n, cfg.hidden, i], BF16, source=down)
+
+    def forward(self, x, offsets):
+        return moe_gemm(silu_mul(moe_gemm(x, offsets, self.gate_up)), offsets, self.down)
+
+
+class SharedExpert(oi.Module):
+    """A dense MLP every token goes through, scaled by sigmoid(x · w_gate)."""
+
+    def __init__(self, cfg: Config, p: str):
+        n = cfg.shared_intermediate
+        self.gate_up = ColumnLinear(cfg.hidden, [
+            Part(n, oi.src(f"{p}.shared_expert.gate_proj.weight")),
+            Part(n, oi.src(f"{p}.shared_expert.up_proj.weight")),
+        ])
+        self.down = RowLinear(n, cfg.hidden, oi.src(f"{p}.shared_expert.down_proj.weight"))
+        self.gate = oi.Parameter([1, cfg.hidden], BF16, source=oi.src(f"{p}.shared_expert_gate.weight"))
+
+    def forward(self, x):
+        return shared_gate_mul(self.down(silu_mul(self.gate_up(x))), x, self.gate)
+
+
+class SparseMoE(oi.Module):
+    """The MoE block. `trace` is a dict to record the block's input, routing and output into
+    (debug outputs, for comparing one block at a time with a reference)."""
+
+    def __init__(self, cfg: Config, layer: int):
+        p = f"{HF}.layers.{layer}.mlp"
+        self.layer = layer
+        self.router = Router(cfg, p)
+        self.dispatcher = LocalDispatcher(cfg.experts)
+        self.experts = GroupedExperts(cfg, p)
+        self.shared = SharedExpert(cfg, p)
+
+    def forward(self, x, trace: dict | None = None):
+        ids, weights = self.router(x)
+        rows, inv, offsets = self.dispatcher.dispatch(x, ids)
+        routed = self.dispatcher.combine(self.experts(rows, offsets), inv, weights)
+        out = add(routed, self.shared(x))
+        if trace is not None:
+            trace.update({f"moe.in.{self.layer}": x, f"moe.ids.{self.layer}": ids,
+                          f"moe.weights.{self.layer}": weights, f"moe.out.{self.layer}": out})
+        return out
+
+
 class Layer(oi.Module):
     def __init__(self, cfg: Config, layer: int, kv: oi.CacheGroup, state: oi.CacheGroup):
         p = f"{HF}.layers.{layer}"
         self.input_norm = RMSNorm(cfg.hidden, f"{p}.input_layernorm.weight", cfg.eps)
         self.mixer = Attention(cfg, layer, kv) if cfg.is_full_attention(layer) else GatedDeltaNet(cfg, layer, state)
         self.post_norm = RMSNorm(cfg.hidden, f"{p}.post_attention_layernorm.weight", cfg.eps)
-        self.mlp = MLP(cfg, layer)
+        self.mlp = SparseMoE(cfg, layer) if cfg.experts else MLP(cfg, layer)
 
-    def forward(self, h, step: oi.Step):
+    def forward(self, h, step: oi.Step, trace: dict | None = None):
         h = add(h, self.mixer(self.input_norm(h), step))
-        return add(h, self.mlp(self.post_norm(h)))
+        x = self.post_norm(h)
+        return add(h, self.mlp(x, trace) if isinstance(self.mlp, SparseMoE) else self.mlp(x))
 
 
 class Qwen3_5(oi.Module):
     """The text model. `debug=True` also outputs every layer's hidden state (`hidden.<i>`) and
-    the logits, for comparing with a reference."""
+    the logits, and for MoE layers the block's input, routing and output (`moe.in.<i>`,
+    `moe.ids.<i>`, `moe.weights.<i>`, `moe.out.<i>`), for comparing with a reference."""
 
     def __init__(self, cfg: Config = Config(), debug: bool = False):
         self.cfg, self.debug = cfg, debug
         kv = oi.CacheGroup.paged("full_kv", block_size=BLOCK)
         state = oi.CacheGroup.state("delta_state", checkpoint_align=CHECKPOINT_ALIGN)
-        # the head uses the embedding (tied weights): one Parameter, stored once
         self.embed_tokens = oi.Parameter([cfg.vocab, cfg.hidden], BF16, name=f"{HF}.embed_tokens.weight")
+        # tied: the head is the embedding, one Parameter stored once
+        self.lm_head = self.embed_tokens if cfg.tie_embeddings else oi.Parameter(
+            [cfg.vocab, cfg.hidden], BF16, name="lm_head.weight")
         self.layers = oi.ModuleList(Layer(cfg, i, kv, state) for i in range(cfg.layers))
         self.final_norm = RMSNorm(cfg.hidden, f"{HF}.norm.weight", cfg.eps)
 
     def forward(self, step: oi.Step):
         h = embedding(step.token_ids, self.embed_tokens)
-        hidden = {}
+        hidden, moe = {}, {}
         for i, layer in enumerate(self.layers):
-            h = layer(h, step)
+            h = layer(h, step, moe if self.debug else None)
             hidden[f"hidden.{i}"] = h
         # the head only on each sequence's sampling row
-        logits = linear_f32(self.final_norm(gather_rows(h, step.sample_indices)), self.embed_tokens)
+        logits = linear_f32(self.final_norm(gather_rows(h, step.sample_indices)), self.lm_head)
         out = sample_tokens(logits, step)
         if self.debug:
-            out.update(hidden, logits=logits)
+            out.update(hidden, **moe, logits=logits)
         return out
 
 
@@ -357,14 +487,3 @@ def trace(cfg: Config = Config(), max_blocks: int = 256, debug: bool = False) ->
     """The text step graph; `max_blocks` KV blocks per sequence (BLOCK tokens each)."""
     return oi.trace(Qwen3_5(cfg, debug), inputs=oi.StepInputs(max_blocks=max_blocks))
 
-
-if __name__ == "__main__":
-    import sys
-
-    # python qwen3_5.py CHECKPOINT [PORT]: serve the model over an OpenAI-compatible HTTP API
-    ckpt = sys.argv[1]
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else 8000
-    oi.serve(trace(Config.from_checkpoint(ckpt), max_blocks=256), ckpt, served_model_name="Qwen/Qwen3.5-4B",
-             # one Gated DeltaNet state unit is ~49 MiB: 48 of them, the rest of 13 GiB for KV pages
-             memory=13 << 30, max_seq_len=4096, max_rows=16, state_units=48, port=port,
-             sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20})

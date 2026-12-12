@@ -331,12 +331,62 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
   - 验收（初值，先在固定的 prompt 集上校准再定死）：逐层隐状态相对 L2 第 0 层 ≤ 5e-3、第 31 层 ≤ 3e-2；teacher-forced logits 的 KL < 1e-3，HF 第一名领先第二名 0.3 以上的位置第一名 100% 相同；答案明确的 prompt 上 greedy 生成一致（分叉只允许发生在 HF 自己也接近的那一步）；OpenInfer 自身：同一个桶 eager 与 CUDA Graph 逐位相同，chunked prefill、前缀命中、混批与单条比在容差内一致且 token 相同。
 - **顺序**：框架小改动（`link=`、`oi_prepare`、`unflatten`、`gated_delta_rule` 支持行跨步）→ 4 个算子各自单测（`linear` 先在真机上测通捕获与重放）→ 32 层配方经 `manifest.check()` 校验，没用到的只剩 `model.visual` 与 `mtp` → 第 0 层、第 3 层单独对齐 → 32 层 + lm_head → 调度器与缓存各条路径。
 - **已实现（M0）与对齐结果**（RTX 5060 Ti，transformers 5.27.0，5 条 5–103 token 的 prompt；103 token 的那条按 64 的 checkpoint 步长分两步 prefill）：
-  - `examples/qwen3_5/`：`qwen3_5.py`（完整文本模型，`Config.from_checkpoint`，`debug=True` 导出各层隐状态与 logits）、`hf_reference.py`（HF 参照，可选递归 prefill、只取前 N 层、f32）、`compare_hf.py`（逐层、logits、teacher forcing、greedy）、`check_engine.py`（引擎各条路径与单条运行比 token）。Python 侧 `oi.Engine`（加载图、配方与 checkpoint，submit / step / generate，`last_outputs` 取调试输出）。
+  - `examples/qwen3_5/`：`qwen3_5.py`（完整文本模型的结构，`Config.from_checkpoint`，`debug=True` 导出各层隐状态与 logits）、`hf_reference.py`（HF 参照，可选递归 prefill、只取前 N 层、f32）、`compare_hf.py`（逐层、logits、teacher forcing、greedy）、`check_engine.py`（引擎各条路径与单条运行比 token）。Python 侧 `oi.Engine`（加载图、配方与 checkpoint，submit / step / generate，`last_outputs` 取调试输出）。
   - 校准：前 4 层对照 HF 的 f32 结果，我们的误差（第 0 层相对 L2 3.0–4.5e-3）与 HF 自己 bf16 的误差（2.8–4.9e-3）同量级，logits 的 KL 还略小；HF 分块与递归算法之间只差约 3e-4。所以与 HF-bf16 之间约 4e-3 的差距是 bf16 舍入位置不同，不是实现错误。
   - 32 层对照 HF-bf16：各层隐状态相对 L2 ≤ 2.8e-2（余弦 ≥ 0.99983）；最后位置 logits 的 KL ≤ 6e-4，teacher forcing 平均 KL ≤ 4.8e-4；greedy 32 步两条完全一致，另三条在第 10、24、30 步分叉：前两处 HF 自己的前两名 logits 完全相等（bf16 并列），第三处只差 0.125（该幅值下 bf16 的一个间隔）。
   - 2026-12-12 在 RTX PRO 6000（Blackwell，96 GB）上用同一组 prompt（`examples/qwen3_5/align_prompts.json`，由 `make_align_prompts.py` 生成）重测：各层隐状态相对 L2 ≤ 2.0e-2，最后位置 KL ≤ 5.8e-4，teacher forcing 平均 KL ≤ 5.3e-4；greedy 三条完全一致，两条分别在第 11、30 步分叉，分叉处 HF 自己的前两名 logits 完全相等；引擎各条路径与单条运行逐 token 相同。换卡后 cuBLAS 选的算法不同，并列时的取舍随之不同。
   - Python 侧的 `step` 只在连续两步既没跑设备、也没抢占时才判定卡住（`Engine::stalled_steps`）：只抢占的一步释放了显存，是进展。
   - 引擎自身：CUDA Graph decode、混批、混批 + CUDA Graph、分块 prefill（每步 48 token）、前缀命中与命中后加长的 prompt，与单条、eager、整段 prefill、无前缀缓存的结果逐 token 相同。
+
+#### 7.1.2 Qwen3.5-35B-A3B：MoE（M0）
+
+结构与 Qwen3.5-4B 相同（3 层 Gated DeltaNet + 1 层全注意力交替），区别在于每层的 MLP 换成稀疏 MoE，且 lm_head 不与 embedding 共用。维度：hidden 2048、40 层、16 个 q 头 / 2 个 KV 头、head_dim 256；每层 256 个专家，每个 token 选 8 个，专家中间维 512；另有一个所有 token 都经过的共享专家（中间维 512），输出乘 `sigmoid(h · w_gate)`。bf16 checkpoint 71.9 GB。
+
+**框架边界**：不新增原语，执行器不改。8 个专家互不相同且不丢 token，路由后的行数正好是 `8T`，是普通的符号形状；只有"哪几行归哪个专家"由数据决定，这部分信息（`offsets [E+1]`）留在显存里，由 kernel 读取。分组 GEMM 按上界发射固定数量的常驻 block，CUDA Graph 每次重放都读当前的分组。不设"MoE 后端"组件槽：小批 / 大批用哪种实现由算子内部按 M 选。
+
+**算子**（E 为本地专家数，一律从权重形状推出，不写死 256）：
+
+| 算子 | 输入 → 输出 | 说明 |
+|---|---|---|
+| `linear`（复用） | `h [T,H]`, `W_router [E,H]` → `logits [T,E]` bf16 | 与 HF 一样输出 bf16 |
+| `moe_route` | `logits` → `ids [T,8]` i32, `weights [T,8]` f32 | 每 token 一个 warp：f32 softmax，top-8（并列取 id 小的），重新归一化 |
+| `moe_dispatch` | `h`, `ids` → `x_sorted [8T,H]`, `inv [T,8]` i32, `offsets [E+1]` i32 | 确定性计数排序（专家内按槽位 `8t+k` 升序），同时按行搬运输入；`inv[t,k]` 是该槽位在排序后的行号 |
+| `moe_gemm` | `x [M,K]`, `offsets`, `W [E,N,K]` → `y [M,N]` | gate_up 与 down 共用；输入永远连续；不假设 `offsets[E] == M`（尾部可有不用的行） |
+| `silu_mul`（复用） | `[8T,2I]` → `[8T,I]` | 保持现有 f32 实现 |
+| `moe_combine` | `y_sorted`, `inv`, `weights` → `out [T,H]` | 每个 token 按 k = 0..7 的固定顺序在 f32 里累加，最后转 bf16；无原子操作 |
+| `shared_gate_mul` | `shared [T,H]`, `h [T,H]`, `w_gate [1,H]` → `sigmoid(h·w_gate) × shared` | 融合点积与缩放，避开 N=1 的 GEMM 与广播 |
+
+共享专家的主干用现有的 `ColumnLinear(gate, up) → silu_mul → RowLinear(down)`，最后与路由专家的输出相加。不融合成一个大的 `moe_ffn`：dispatch 与 combine 是 M1 接入专家并行通信的边界，分开也便于逐步对齐。
+
+**`moe_gemm` 自己写**，不用 cuBLAS / cuBLASLt / CUTLASS：cuBLAS 的分组接口要在主机上给出每组大小；cuBLASLt 的设备端分组布局不支持 sm_120；CUTLASS 的新版本依赖 wgmma / tcgen05，sm_120 都没有。这张卡上 MoE GEMM 从 T = 1 到 T = 2048 都受显存带宽限制（T = 2048 时每个专家平均 64 行，低于算力拐点约 140 行），要做到的是"每个命中专家的权重只读一次、读得连续"。
+- 指令：`mma.sync.m16n8k16` bf16、f32 累加，配合 `cp.async` 与 `ldmatrix`；权重直接用 checkpoint 的 `[E,N,K]` 布局（每个专家是行主序 `[N,K]`），不重排。
+- block 映射：每个 block 进来先读 `offsets`，在共享内存里算出每个专家的 tile 数前缀和，再二分查找自己负责的专家；空专家自动跳过，路由集中时负载仍均匀分到各 SM。不需要额外 kernel，也不需要 workspace。
+- 按 M 分三档：M ≤ 32 用分组 warp-GEMV（T = 1 时只命中 8 个专家，大 tile 会让多数 SM 闲置）；中等 M 用 16×64 的 tile；prefill 用 64×128。decode 也必须先分组：B = 64 时 512 个（token, 专家）组合只涉及约 222 个不同专家，不分组权重读取量多出约 2.25 倍。
+- 实施时先写通用档并通过全部正确性测试，再补另外两档、实测调优。
+
+**精度**：路由 logits 用 bf16（与 HF 一致），softmax 与路由权重用 f32；8 个专家的结果在 f32 里按槽位顺序累加，不照搬 HF 的 bf16 逐个累加。与 4B 一样，同时对照 HF-bf16 与 HF-f32 判断差距来自舍入还是实现。
+
+**对齐方法**：MoE 特有的问题是第 8、9 名专家分数接近时，微小误差就会换掉一个专家。所以先把路由和专家计算分开排查：给两边喂同样的隐状态，比较选出的专家集合并记录第 8、9 名的差距；用调试开关把 HF 的专家选择与权重注入我们的模型，逐项比较 gate_up、激活、down、合并与共享专家的输出；40 层逐层单独比对。之后再做 40 层整体对齐（每层打印专家选择的重合率）与引擎各条路径的一致性检查。
+
+**权重与模型代码**：打包的专家权重（`mlp.experts.gate_up_proj [E,2I,H]`，前 I 行是 gate、后 I 行是 up；`down_proj [E,H,I]`）直接加载，配方机制不用改；专家并行时按第 0 维切分。lm_head 单独绑定顶层的 `lm_head.weight`。`Config` 按 `model_type` 选稠密或 MoE，读 `moe_intermediate_size` 与 `shared_expert_intermediate_size`，各层维度一律从 config 读。
+
+**为 M1 的专家并行留的结构**：模块写成 `SparseMoE(router, dispatcher, experts, shared)`；`GroupedExperts` 带 `expert_range`，专家并行时只加载自己那一段；M1 把 `LocalDispatcher` 换成签名相同、内部做 all-to-all 的 `EPDispatcher`。约定：路由器输出全局专家 id；路由权重在 combine 里乘，不进 down 的 GEMM；合并在 token 所在的卡上按固定顺序做。接收端最多可能收到"所有卡的 token 数 × min(8, 本地专家数)"行，M1 要为接收缓冲区定一个全局上界。
+
+**显存**：MoE 激活在 T = 2048 时峰值约 100–200 MiB，dispatch 的 workspace 约 128 KiB。state 缓存必须显式设置：30 层 Gated DeltaNet，每个 state 单元约 61 MiB，按引擎默认的 `4 × max_rows` 在 max_rows = 64 时要 15 GB；全注意力层的 KV 每 token 20 KiB。
+
+**性能**：只算权重读取，单请求 decode 的上限约 300 tok/s。M0 第一版的底线是单请求 decode ≥ 100 tok/s；三档 kernel 做完后实测 B = 1、16、64 与 2048 token 的 prefill，作为 M1 的基线。prefill 要把 MoE 与 Gated DeltaNet 分开计时，后者目前是逐 token 串行的。
+
+**测试**：路由、分发、分组 GEMM、合并各有 CPU 参考实现，并检查 `offsets` 的不变式（首项 0、末项 8T、单调）与 `inv` 可逆；输出张量与 workspace 预先填 NaN，抓越界读和累加器未清零；路由形态覆盖空专家（开头、中间、末尾）、所有 token 选同样 8 个专家、每段行数取 tile 大小 ±1，以及每一档 kernel；同一张 CUDA Graph 依次换差别很大的路由重放（A → B → A、集中、分散），结果与 eager 逐位相同；路由并列（logits 全 0、第 8 到 10 名相等）选 id 小的；批次无关性在同一档 kernel 内逐位相同，跨档允许 1 个 ULP。
+
+**已实现与对齐结果**（2026-12-12，RTX PRO 6000，transformers 5.27.0，`examples/qwen3_5/align_prompts.json` 的 5 条 prompt）：
+- 规划器与权重加载不用改：常量形状 `[257]` 的激活和 3 维参数都能直接 trace、规划和加载。清单检查只剩 `model.visual` 与 `mtp.*` 未用。
+- 5 个新算子的 GPU 测试（`tests/moe_kernels.rs`、`tests/moe_gemm.rs`）第一次运行全部通过：与 CPU 参考一致（combine 逐位），NaN 脏缓冲、各种路由形态、批次无关（逐位）、换路由的 CUDA Graph 重放与 eager 逐位相同。
+- 逐 block 比对（`hf_moe_blocks.py`，喂同样的输入）：注入同样的路由时，我们对 HF-f32 真值的相对 L2 ≤ 5.5e-3，HF-bf16 自己 ≤ 8.9e-3，每一层都是我们更小；路由在同样输入上大多完全一致，选得不同的 token 在 HF 那里第 8、9 名的概率差都 ≤ 5.9e-4，是真并列。
+- 40 层整体对照 HF-bf16：各层隐状态相对 L2 第 0 层 ≤ 8.9e-3，最深处 ≤ 7.2e-2（第 31–33 层）；中间层专家集合完全相同的 token 占 40–90%，重合度 ≥ 0.92。原因如上：并列时换一个专家，误差逐层传下去并放大，这是 MoE 在 bf16 下固有的，稠密模型的 3e-2 阈值不适用。logits：最后位置 KL ≤ 3.7e-3，teacher forcing 平均 KL ≤ 4.8e-3；greedy 4 条完全一致，第 5 条第一个 token 就不同，但 HF 自己在那里两个候选的 logits 完全相等（17.625），它自己两次前向也选得不一样。
+- 引擎自身：CUDA Graph decode、前缀命中与命中后加长的 prompt 与单条运行逐 token 相同；混批 3/5、分块 prefill 4/5 相同，分叉处单条运行的前两名 logits 只差 0.144 与 0.058。批大小不同时 cuBLAS 选的算法不同，ULP 级差异在 MoE 里会换掉一个并列的专家，所以 MoE 不再要求这些路径逐 token 相同，只要求分叉在前两名接近处。
+- 性能（`examples/qwen3_5/bench.py`，`moe_gemm` 只有通用档，greedy，各请求 prompt 不同）：decode B = 1 为 114 tok/s（达到 ≥ 100 的底线），B = 16 为 690 tok/s，B = 64 为 1418 tok/s；2048 token 的 prefill 为 2655 tok/s。`moe_gemm` 单独计时：M = 512 时约 1.4 TB/s，接近带宽上限；M = 16384 时约 0.65 TB/s。
+
+**实施顺序**：① 核实规划器与权重加载能处理常量形状激活与 3 维参数，改 `Config` 与 lm_head，对 35B checkpoint 做清单检查；② `moe_route`、`moe_dispatch`、`moe_combine`、`shared_gate_mul` 及其测试；③ `moe_gemm` 通用档及其测试；④ 接入模型，注入路由逐 block 对齐，再用真实路由做 40 层整体对齐与引擎路径检查；⑤ 补齐 `moe_gemm` 另外两档并实测性能。
 
 ### 7.2 权重加载
 - **默认运行时切分**：直接读取 HuggingFace 原始 safetensors，每个 rank 只读自己需要的字节，在 CPU 上完成切分、转置、RoPE 重排、融合。
@@ -679,7 +729,7 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 - **已实现（前两阶段）**：
   - `openinfer-server`：`tokenizer`（`TextTokenizer`、`Detokenizer`）、`template`（`ChatTemplate`）、`output`（`StopMatcher`、`ReasoningSplitter`、`RequestOutput`）、`protocol`（请求、校验、响应与流式数据包）、`backend`（引擎线程 `EngineHandle`）、`http`（`Server` / `serve`）。HF transformers 5.27.0 生成的固定样例（`tests/fixtures/make_qwen3_5.py`）逐字节对上：10 段对话的渲染字符串与 token id（含 3 个模板报错）、9 段文本的编码、10 组解码与逐 token 增量解码。
   - 核心库：`engine::build_engine`（同步绑定与 worker 共用）、`Engine::step_with`（每个 token 的停止钩子：先查停止 token，再调钩子，最后查长度）、`Output::cached_tokens`（第一次成功接收时命中的前缀长度，只报一次）。
-  - Python：`oi.serve` 与 `openinfer._worker`；`examples/qwen3_5/qwen3_5.py CHECKPOINT [PORT]` 直接启动服务（13 GiB、`max_rows=16`、48 个 state 单元：一个 Gated DeltaNet state 单元约 49 MiB，默认的 `4 × max_rows` 放不下）。
+  - Python：`oi.serve` 与 `openinfer._worker`；一个模型一个入口文件：`examples/qwen3_5/Qwen3.5-4B.py CHECKPOINT [PORT]` 只服务 Qwen3.5-4B（13 GiB、`max_rows=16`、48 个 state 单元：一个 Gated DeltaNet state 单元约 49 MiB，默认的 `4 × max_rows` 放不下），`Qwen3.5-35B-A3B.py` 只服务 Qwen3.5-35B-A3B（88 GiB、`max_rows=32`、64 个 state 单元）。每个文件写死自己模型的 `Config`，启动时与 checkpoint 的 config 比对，不是这个模型就拒绝启动；`qwen3_5.py` 只定义两者共用的 Qwen3.5 结构。
   - 在 RTX 5060 Ti 上：权重 7.83 GiB、激活 128 MiB、5608 个 KV 页（约 9 万 token）、decode 桶 1–16；思考开 / 关、流式、停止字符串、前缀命中（同一 300 token 的 prompt 第二次 `cached_tokens` 256）、错误格式、12 个并发请求都正确。图里还没有采样器，所以现在只做 greedy，带 temperature 的请求返回 400。
 
 ### 7.10 错误处理与故障恢复
@@ -800,6 +850,10 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 可选的 `oi_prepare`，捕获每个桶之前调用 | 选 GEMM 算法这类主机端准备不能放在捕获期间；拿真实数据预热会写坏缓存 |
 | M0 只拼 MLP 的 gate+up，其余投影分开 | 输出都是连续张量，现有算子不用改；唯一的跨步拆分（conv 之后的 q / k / v）用 `unflatten` |
 | logits 用 f32 | 词表大，bf16 在常见幅值上间隔 0.125，容易并列；采样要 f32 |
+| MoE 不改框架，路由信息留在显存由算子读 | 路由后行数恒为 `8T`；只有分组由数据决定，常驻 block 读 `offsets` 即可兼容静态规划与 CUDA Graph |
+| 分组 GEMM 自己写 | 现成方案在 sm_120 上都不可用或要在主机上给分组大小；该卡上 MoE GEMM 受带宽限制，手写即可接近上限 |
+| dispatch 时就按行搬运输入 | `moe_gemm` 的输入永远连续，gate_up 与 down 共用一个算子；专家并行时收到的数据本来就是连续的 |
+| 8 个专家的结果在 f32 里按槽位顺序累加 | 更准，无原子操作，确定且与批次无关 |
 | 框架不带算子；算子由模型作者在 Python 侧声明，一个源文件一个算子，由框架编译 | 声明与模型放在一起，唯一依据清楚；用户不写构建文件和注册代码；只编译、加载模型用到的算子，改一个算子只重编这一个 |
 | 显式并行模块 + `ParallelConfig` | 算子按形状特化，切分后的形状必须显式可见；不引入切分推导器 |
 | PyO3 进程内建图，Rust 负责服务 | 开发调试顺手，请求路径上没有 GIL |

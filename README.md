@@ -37,8 +37,9 @@ cargo test -p openinfer-core --features cuda   # 需要 CUDA：含示例算子�
 scripts/test-python.sh
 OPENINFER_FEATURES=cuda scripts/test-python.sh   # GPU 机器上
 
-# 示例：建图、校验，并由框架用 nvcc 编译算子（需要 GPU 机器）
-python examples/qwen3_5/qwen3_5.py
+# 示例：一个模型一个文件，启动 OpenAI 兼容服务（需要 GPU 机器）
+python examples/qwen3_5/Qwen3.5-4B.py CHECKPOINT [PORT]
+python examples/qwen3_5/Qwen3.5-35B-A3B.py CHECKPOINT [PORT]
 
 # 在 GPU 机器上跑全部测试
 scripts/remote.sh cargo test --workspace --features openinfer-core/cuda
