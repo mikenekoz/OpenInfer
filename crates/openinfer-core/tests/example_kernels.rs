@@ -832,7 +832,8 @@ fn engine_batches_and_caches_like_single_requests() {
             namespace: NamespaceKey([3; 32]),
             checkpoints: CheckpointPolicy::default(),
         };
-        Engine::new(cfg, kv, ExecutorDevice::new(exec).unwrap()).unwrap()
+        let tracer = openinfer_api::trace::Tracer::new();
+        Engine::new(cfg, kv, ExecutorDevice::new(exec, tracer.clone()).unwrap(), tracer).unwrap()
     };
     let generate = |e: &mut Engine<ExecutorDevice>, prompts: &[Vec<u32>]| -> Vec<Vec<u32>> {
         let ids: Vec<u64> = prompts
@@ -844,6 +845,7 @@ fn engine_batches_and_caches_like_single_requests() {
                     stop_tokens: vec![],
                     priority: 0,
                     sampling: Default::default(),
+                    trace_id: None,
                 };
                 e.submit(r, 0).unwrap()
             })

@@ -251,7 +251,7 @@ fn test_engine(
         steps: 0,
         fail_after_writes: false,
     };
-    Engine::new(cfg, kv, device).unwrap()
+    Engine::new(cfg, kv, device, Tracer::new()).unwrap()
 }
 
 fn request(prompt: &[u32], n: u32) -> NewRequest {
@@ -261,6 +261,7 @@ fn request(prompt: &[u32], n: u32) -> NewRequest {
         stop_tokens: vec![],
         priority: 0,
         sampling: Sampling::default(),
+        trace_id: None,
     }
 }
 
@@ -975,4 +976,210 @@ fn recomputed_pages_switch_to_the_cached_copies() {
     let c = [&prefix[..], &prompt(32, 90)].concat();
     prefill(&mut e, &c, &[], 640, 100);
     assert_no_leaks(&mut e);
+}
+
+// ---------------------------------------------------------------------------------------------
+// tracing
+
+fn trace_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("openinfer-engine-trace-{}-{name}.json", std::process::id()))
+}
+
+fn trace_spec(name: &str, window: crate::trace::Window) -> CaptureSpec {
+    CaptureSpec { path: trace_path(name), window, gpu: GpuDetail::None, categories: None, max_bytes: 1 << 20 }
+}
+
+fn trace_events(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    std::mem::take(file["traceEvents"].as_array_mut().unwrap())
+}
+
+fn named<'a>(events: &'a [serde_json::Value], name: &str) -> Vec<&'a serde_json::Value> {
+    events.iter().filter(|e| e["name"] == name).collect()
+}
+
+#[test]
+fn a_steps_capture_covers_exactly_its_device_steps() {
+    use crate::trace::Window;
+    let mut e = engine(false, 64, 0, false);
+    // one request of 4 output tokens: a prefill and three decode steps
+    let id = e.submit(request(&prompt(1, 6), 4), 0).unwrap();
+    assert_eq!(e.step(1).unwrap().len(), 1);
+    let spec = trace_spec("steps", Window::Steps { skip: 1, count: 2 });
+    let capture = e.arm(&spec).unwrap();
+    assert_eq!(e.trace_status().unwrap().state, CaptureState::Armed);
+    assert!(matches!(e.arm(&spec), Err(EngineError::Trace(TraceError::Unavailable(_)))), "one capture at a time");
+    let mut finish = None;
+    for now in 2..10 {
+        for o in e.step(now).unwrap() {
+            finish = finish.or(o.finish);
+        }
+    }
+    assert_eq!(finish, Some(Finish::Length));
+    let status = e.trace_status().unwrap();
+    assert_eq!((status.id, status.state), (capture, CaptureState::Closed));
+    let result = status.result.unwrap().unwrap();
+    assert_eq!((result.dropped, result.truncated), (0, 0));
+
+    let events = trace_events(&spec.path);
+    // step 2 is skipped; steps 3 and 4 are recorded, with every phase of their rounds
+    for name in ["engine.step", "sched.decide", "engine.admit", "engine.lower", "engine.device", "engine.commit"] {
+        assert_eq!(named(&events, name).len(), 2, "{name}");
+    }
+    let rounds: Vec<_> = named(&events, "engine.step").iter().map(|e| e["args"]["now"].as_u64().unwrap()).collect();
+    assert_eq!(rounds, [3, 4]);
+    let device = named(&events, "engine.device");
+    assert_eq!((device[0]["args"]["t"].as_u64(), device[0]["args"]["b"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(named(&events, "kv.units kv").len(), 2);
+    let requests = named(&events, "requests");
+    assert_eq!((requests[0]["args"]["running"].as_u64(), requests[0]["args"]["waiting"].as_u64()), (Some(1), Some(0)));
+    // the request began before the window and ended in its last step
+    let lifetime: Vec<_> = named(&events, "request").iter().map(|e| e["ph"].as_str().unwrap()).collect();
+    assert_eq!(lifetime, ["e"]);
+    assert_eq!(events.iter().filter(|e| e["ph"] == "X").count(), 12);
+    assert_eq!(id, 0);
+}
+
+#[test]
+fn request_lifetimes_and_milestones() {
+    use crate::trace::Window;
+    let mut e = engine(false, 64, 0, false);
+    let spec = trace_spec("requests", Window::Steps { skip: 0, count: 100 });
+    e.arm(&spec).unwrap();
+    let a = e.submit(request(&prompt(1, 6), 2), 0).unwrap();
+    let b = e.submit(NewRequest { trace_id: Some(77), ..request(&prompt(2, 6), 5) }, 0).unwrap();
+    e.step(1).unwrap();
+    e.cancel(b, 2).unwrap();
+    run_steps(&mut e, Engine::step);
+    drop(e); // dropping the engine closes the capture
+    let events = trace_events(&spec.path);
+    let on = |id: &str| -> Vec<(String, String)> {
+        events
+            .iter()
+            .filter(|e| e["id"] == id)
+            .map(|e| (e["ph"].as_str().unwrap().to_owned(), e["name"].as_str().unwrap().to_owned()))
+            .collect()
+    };
+    let pairs = |v: &[(&str, &str)]| v.iter().map(|&(p, n)| (p.to_owned(), n.to_owned())).collect::<Vec<_>>();
+    assert_eq!(
+        on(&format!("0x{a:x}")),
+        pairs(&[("b", "request"), ("n", "request.admitted"), ("n", "request.first_token"), ("e", "request")])
+    );
+    // a request's trace id is the caller's when given
+    assert_eq!(
+        on("0x4d"),
+        pairs(&[("b", "request"), ("n", "request.admitted"), ("n", "request.first_token"), ("e", "request")])
+    );
+    let ends = named(&events, "request");
+    let end_of = |id: &str| ends.iter().find(|e| e["id"] == id && e["ph"] == "e").unwrap()["args"].clone();
+    assert_eq!(end_of("0x0"), json!({"tokens": 2, "finish": "length"}));
+    assert_eq!(end_of("0x4d"), json!({"tokens": 1, "finish": "cancelled"}));
+    assert_eq!(named(&events, "request.first_token")[0]["cat"], "request");
+}
+
+/// Wait (up to 5 s) until the capture's writer thread has moved it to `state`.
+fn wait_for_capture<D: Device>(e: &Engine<D>, state: CaptureState) {
+    let give_up = Instant::now() + std::time::Duration::from_secs(5);
+    while e.trace_status().unwrap().state != state {
+        assert!(Instant::now() < give_up, "capture still {:?}", e.trace_status().unwrap().state);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_seconds_capture_opens_and_closes_by_itself() {
+    use crate::trace::Window;
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let mut e = engine(false, 64, 0, false);
+    let spec = trace_spec("seconds", Window::Seconds { delay: ms(100), duration: ms(200) });
+    e.arm(&spec).unwrap();
+    e.submit(request(&prompt(1, 6), 3), 0).unwrap();
+    e.step(1).unwrap(); // before the window
+    wait_for_capture(&e, CaptureState::Open);
+    e.step(2).unwrap();
+    wait_for_capture(&e, CaptureState::Closed); // nobody steps: the window closes on time anyway
+    e.step(3).unwrap();
+    let rounds: Vec<_> =
+        named(&trace_events(&spec.path), "engine.step").iter().map(|e| e["args"]["now"].as_u64().unwrap()).collect();
+    assert_eq!(rounds, [2]);
+}
+#[test]
+fn captures_are_checked_against_the_engine() {
+    use crate::trace::Window;
+    let mut e = engine(false, 64, 0, false);
+    let mut spec = trace_spec("checks", Window::Steps { skip: 0, count: 1 });
+    spec.gpu = GpuDetail::Step;
+    let err = e.arm(&spec).unwrap_err().to_string();
+    assert!(err.contains("not prepared at startup"), "{err}");
+    spec.gpu = GpuDetail::None;
+    let first = e.arm(&spec).unwrap();
+    assert!(e.disarm(first + 1).is_err());
+    e.disarm(first).unwrap();
+    e.disarm(first).unwrap(); // closed already: nothing to do
+    let second = e.arm(&spec).unwrap();
+    assert_eq!(second, first + 1);
+    e.disarm(second).unwrap();
+    std::fs::remove_file(&spec.path).unwrap();
+    spec.path = std::env::temp_dir().join("openinfer-no-such-dir").join("t.json");
+    assert!(matches!(e.arm(&spec), Err(EngineError::Trace(TraceError::Io { .. }))));
+}
+
+#[test]
+fn seconds_windows_need_no_engine_activity() {
+    use crate::trace::Window;
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    // the window opens while the engine idles: the next request and round are recorded
+    let mut e = engine(false, 64, 0, false);
+    let spec = trace_spec("idle-open", Window::Seconds { delay: ms(1), duration: Duration::from_secs(3600) });
+    let capture = e.arm(&spec).unwrap();
+    wait_for_capture(&e, CaptureState::Open);
+    let id = e.submit(request(&prompt(1, 6), 1), 0).unwrap();
+    e.step(1).unwrap();
+    e.disarm(capture).unwrap();
+    let events = trace_events(&spec.path);
+    let begins = events.iter().filter(|e| e["name"] == "request" && e["ph"] == "b").count();
+    assert_eq!((begins, named(&events, "engine.step").len()), (1, 1));
+    assert_eq!(named(&events, "request")[0]["id"], format!("0x{id:x}"));
+
+    // the window closes while the engine idles: the file is complete without another call, and
+    // the next request, cancellation and round are not recorded
+    let mut e = engine(false, 64, 0, false);
+    let spec = trace_spec("idle-close", Window::Seconds { delay: Duration::ZERO, duration: ms(1) });
+    e.arm(&spec).unwrap();
+    wait_for_capture(&e, CaptureState::Closed);
+    let status = e.trace_status().unwrap().result.unwrap().unwrap();
+    assert_eq!(status.bytes, std::fs::metadata(&spec.path).unwrap().len());
+    let a = e.submit(request(&prompt(1, 6), 1), 0).unwrap();
+    e.cancel(a, 1).unwrap();
+    e.submit(request(&prompt(2, 6), 1), 2).unwrap();
+    e.step(3).unwrap();
+    let events = trace_events(&spec.path);
+    assert!(events.iter().all(|e| e["ph"] == "M" || e["name"] == "trace.status"), "{events:?}");
+}
+
+#[test]
+fn first_tokens_are_marked_before_the_commit_work() {
+    use crate::trace::Window;
+    // two requests sampled in one step: both first tokens precede the stop hook of the first row
+    let mut e = engine(false, 64, 0, false);
+    let spec = trace_spec("first-token", Window::Steps { skip: 0, count: 1 });
+    e.arm(&spec).unwrap();
+    e.submit(request(&prompt(1, 6), 3), 0).unwrap();
+    e.submit(request(&prompt(2, 6), 3), 0).unwrap();
+    let tracer = e.tracer().clone();
+    let mut hook_at = None;
+    let out = e.step_with(1, &mut |_, _| {
+        hook_at.get_or_insert(tracer.now());
+        false
+    });
+    assert_eq!(out.unwrap().len(), 2);
+    let events = trace_events(&spec.path);
+    let firsts: Vec<_> = named(&events, "request.first_token").iter().map(|e| e["ts"].as_f64().unwrap()).collect();
+    assert_eq!(firsts.len(), 2);
+    let hook_us = hook_at.unwrap() as f64 / 1000.0;
+    assert!(firsts.iter().all(|&t| t <= hook_us), "first tokens {firsts:?}, first hook call {hook_us}");
 }

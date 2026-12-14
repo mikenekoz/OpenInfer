@@ -15,6 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use openinfer_core::api::trace::{self, Tracer, Track};
+use openinfer_core::api::{trace_instant, trace_span};
 use openinfer_core::engine::{Device, Engine, Sampling};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -204,8 +206,35 @@ fn check_model(app: &App, model: Option<&str>) -> Result<(), ApiError> {
     }
 }
 
+/// The request's number and its track on the timeline: `http.received` when the handler starts,
+/// `http.done` when the response finishes or is dropped.
+///
+/// Both are instants, not an interval: the request track also holds the engine's `request`
+/// interval, and a client that goes away ends the HTTP side before the engine notices the
+/// cancellation. Two intervals on one async track must nest, and these two would not.
+struct RequestTrace {
+    tracer: Tracer,
+    id: u64,
+}
+
+impl RequestTrace {
+    fn begin(app: &App, chat: bool) -> Self {
+        let id = app.next_id.fetch_add(1, Ordering::Relaxed);
+        let tracer = app.engine.tracer().clone();
+        trace_instant!(tracer, trace::SERVER, "http.received" on Track::Request(id), chat = chat);
+        Self { tracer, id }
+    }
+}
+
+impl Drop for RequestTrace {
+    fn drop(&mut self) {
+        trace_instant!(self.tracer, trace::SERVER, "http.done" on Track::Request(self.id));
+    }
+}
+
 async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let run = async {
+        let trace = RequestTrace::begin(&app, false);
         let req: CompletionRequest = parse(&body)?;
         check_model(&app, req.model.as_deref())?;
         let (prompt, params) = validate_completion(req, &app.cfg.defaults)?;
@@ -219,28 +248,37 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Response {
             }
             PromptInput::Text(text) => {
                 let tok = app.tokenizer.clone();
-                blocking(move || tok.encode(&text, true).map_err(|e| ApiError::invalid("prompt", e.to_string())))
-                    .await?
+                let tracer = app.engine.tracer().clone();
+                blocking(move || {
+                    let _s = trace_span!(tracer, trace::SERVER, "http.tokenize");
+                    tok.encode(&text, true).map_err(|e| ApiError::invalid("prompt", e.to_string()))
+                })
+                .await?
             }
         };
-        generate(app.clone(), permit, prompt, Vec::new(), params, None, false).await
+        generate(app.clone(), trace, permit, prompt, Vec::new(), params, None, false).await
     };
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let run = async {
+        let trace = RequestTrace::begin(&app, true);
         let req: ChatRequest = parse(&body)?;
         check_model(&app, req.model.as_deref())?;
         let (input, params) = validate_chat(req, &app.cfg.defaults)?;
         let permit = admit(&app)?;
         let a = app.clone();
+        let tracer = app.engine.tracer().clone();
         let (prompt, hints) = blocking(move || {
             let invalid = |e: String| ApiError::invalid("messages", e);
-            let text = a
-                .template
-                .render(&input.messages, input.tools.as_ref(), true, &input.template_kwargs)
-                .map_err(|e| invalid(e.to_string()))?;
+            let text = {
+                let _s = trace_span!(tracer, trace::SERVER, "http.template");
+                a.template
+                    .render(&input.messages, input.tools.as_ref(), true, &input.template_kwargs)
+                    .map_err(|e| invalid(e.to_string()))?
+            };
+            let _s = trace_span!(tracer, trace::SERVER, "http.tokenize");
             let prompt = a.tokenizer.encode(&text, false).map_err(|e| invalid(e.to_string()))?;
             // a branch point in tokens: the tokens of the shared text that the whole prompt's
             // tokenization also has (a token spanning the boundary belongs to neither side)
@@ -254,7 +292,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
         })
         .await?;
         let splitter = app.think.map(|(open, close)| ReasoningSplitter::new(open, close, &prompt));
-        generate(app.clone(), permit, prompt, hints, params, splitter, true).await
+        generate(app.clone(), trace, permit, prompt, hints, params, splitter, true).await
     };
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
@@ -283,8 +321,10 @@ impl Drop for Guard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn generate(
     app: Arc<App>,
+    trace: RequestTrace,
     permit: OwnedSemaphorePermit,
     prompt: Vec<u32>,
     checkpoint_hints: Vec<u32>,
@@ -341,6 +381,13 @@ async fn generate(
     let cancel = Arc::new(AtomicBool::new(false));
     let (events, rx) = unbounded_channel();
     let prompt_tokens = prompt.len() as u32;
+    // before handing it over: the engine thread may record the request before submit returns
+    trace_instant!(
+        trace.tracer,
+        trace::SERVER,
+        "http.submitted" on Track::Request(trace.id),
+        prompt_tokens = prompt_tokens
+    );
     let submitted = app.engine.submit(Submission {
         prompt,
         max_new_tokens: max_new,
@@ -351,19 +398,25 @@ async fn generate(
         deadline,
         cancel: cancel.clone(),
         events,
+        trace_id: trace.id,
     });
     if !submitted {
         return Err(ApiError::unavailable("the engine is not running"));
     }
     let guard = Guard { cancel, _permit: permit };
-    let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let header = ResponseHeader {
-        id: format!("{}-{n}", if chat { "chatcmpl" } else { "cmpl" }),
+        id: format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, trace.id),
         created: unix_time(),
         model: app.cfg.model.clone(),
     };
-    let reply =
-        Reply { header, chat, prompt_tokens, include_usage: params.include_usage, logprobs: params.logprobs.is_some() };
+    let reply = Reply {
+        header,
+        chat,
+        prompt_tokens,
+        include_usage: params.include_usage,
+        logprobs: params.logprobs.is_some(),
+        trace,
+    };
     if params.stream {
         Ok(Sse::new(reply.stream(rx, guard)).keep_alive(KeepAlive::default()).into_response())
     } else {
@@ -378,6 +431,7 @@ struct Reply {
     include_usage: bool,
     /// The request asked for logprobs.
     logprobs: bool,
+    trace: RequestTrace,
 }
 
 impl Reply {
@@ -418,52 +472,64 @@ impl Reply {
         guard: Guard,
     ) -> impl Stream<Item = Result<SseEvent, std::convert::Infallible>> {
         let json = |v: Value| SseEvent::default().data(v.to_string());
-        // (receiver, guard, first chunk not sent yet, events queued to send)
-        let state = (rx, Some(guard), true, std::collections::VecDeque::<SseEvent>::new());
-        stream::unfold((self, state), move |(reply, (mut rx, mut guard, mut first, mut queue))| async move {
-            loop {
-                if let Some(ev) = queue.pop_front() {
-                    return Some((Ok(ev), (reply, (rx, guard, first, queue))));
-                }
-                guard.as_ref()?; // finished
-                match rx.recv().await {
-                    Some(Event::Delta(d)) => {
-                        let t = &d.text;
-                        let lps = (reply.logprobs && !d.logprobs.is_empty()).then_some(d.logprobs.as_slice());
-                        if t.content.is_empty() && t.reasoning.is_empty() && lps.is_none() && !(reply.chat && first) {
-                            continue;
+        // (receiver, guard, first chunk not sent yet, first content not sent yet, events queued to send)
+        let state = (rx, Some(guard), true, true, std::collections::VecDeque::<SseEvent>::new());
+        stream::unfold(
+            (self, state),
+            move |(reply, (mut rx, mut guard, mut first, mut first_content, mut queue))| async move {
+                loop {
+                    if let Some(ev) = queue.pop_front() {
+                        return Some((Ok(ev), (reply, (rx, guard, first, first_content, queue))));
+                    }
+                    guard.as_ref()?; // finished
+                    match rx.recv().await {
+                        Some(Event::Delta(d)) => {
+                            let t = &d.text;
+                            let lps = (reply.logprobs && !d.logprobs.is_empty()).then_some(d.logprobs.as_slice());
+                            if t.content.is_empty() && t.reasoning.is_empty() && lps.is_none() && !(reply.chat && first)
+                            {
+                                continue;
+                            }
+                            if first_content && !t.content.is_empty() {
+                                trace_instant!(
+                                    reply.trace.tracer,
+                                    trace::SERVER,
+                                    "http.first_content" on Track::Request(reply.trace.id)
+                                );
+                                first_content = false;
+                            }
+                            queue.push_back(json(if reply.chat {
+                                chat_chunk(&reply.header, first, &t.content, &t.reasoning, None, lps)
+                            } else {
+                                completion_chunk(&reply.header, &t.content, None, lps)
+                            }));
+                            first = false;
                         }
-                        queue.push_back(json(if reply.chat {
-                            chat_chunk(&reply.header, first, &t.content, &t.reasoning, None, lps)
-                        } else {
-                            completion_chunk(&reply.header, &t.content, None, lps)
-                        }));
-                        first = false;
-                    }
-                    Some(Event::Done { stopped, completion_tokens, cached_tokens }) => {
-                        let finish = Some(if stopped { FinishReason::Stop } else { FinishReason::Length });
-                        queue.push_back(json(if reply.chat {
-                            chat_chunk(&reply.header, first, "", "", finish, None)
-                        } else {
-                            completion_chunk(&reply.header, "", finish, None)
-                        }));
-                        if reply.include_usage {
-                            let usage = reply.usage(completion_tokens, cached_tokens);
-                            queue.push_back(json(usage_chunk(&reply.header, reply.chat, &usage)));
+                        Some(Event::Done { stopped, completion_tokens, cached_tokens }) => {
+                            let finish = Some(if stopped { FinishReason::Stop } else { FinishReason::Length });
+                            queue.push_back(json(if reply.chat {
+                                chat_chunk(&reply.header, first, "", "", finish, None)
+                            } else {
+                                completion_chunk(&reply.header, "", finish, None)
+                            }));
+                            if reply.include_usage {
+                                let usage = reply.usage(completion_tokens, cached_tokens);
+                                queue.push_back(json(usage_chunk(&reply.header, reply.chat, &usage)));
+                            }
+                            queue.push_back(SseEvent::default().data("[DONE]"));
+                            guard = None;
                         }
-                        queue.push_back(SseEvent::default().data("[DONE]"));
-                        guard = None;
-                    }
-                    Some(Event::Error(e)) => {
-                        queue.push_back(json(ApiError::internal(e).body()));
-                        guard = None;
-                    }
-                    None => {
-                        queue.push_back(json(ApiError::internal("the engine dropped the request").body()));
-                        guard = None;
+                        Some(Event::Error(e)) => {
+                            queue.push_back(json(ApiError::internal(e).body()));
+                            guard = None;
+                        }
+                        None => {
+                            queue.push_back(json(ApiError::internal("the engine dropped the request").body()));
+                            guard = None;
+                        }
                     }
                 }
-            }
-        })
+            },
+        )
     }
 }

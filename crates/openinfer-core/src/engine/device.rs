@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use openinfer_api::dtype::DType;
 use openinfer_api::graph::{Bindings, Expr, Graph, Sym, TensorId};
+use openinfer_api::trace::{self, Tracer};
+use openinfer_api::trace_span;
 
 use super::core::{Device, DeviceCapabilities, EngineError, StepResult, TopLogprobs};
 use super::lower::{cache_input, HostInput, Lowered, MIN_P, NEXT_IDS, SEED, TEMPERATURE, TOP_K, TOP_LOGPROBS, TOP_P};
@@ -21,6 +23,7 @@ pub struct ExecutorDevice {
     input_names: Vec<String>,
     debug_outputs: Vec<(String, DType)>,
     last_outputs: BTreeMap<String, HostOutput>,
+    tracer: Tracer,
 }
 
 /// A named output of the last device step, including any bucket padding.
@@ -31,8 +34,9 @@ pub struct HostOutput {
 }
 
 impl ExecutorDevice {
-    /// `exec`'s graph must output `oi.next_ids` and take only framework-defined inputs.
-    pub fn new(exec: Executor) -> Result<Self, EngineError> {
+    /// `exec`'s graph must output `oi.next_ids` and take only framework-defined inputs. `tracer`
+    /// is the engine's.
+    pub fn new(exec: Executor, tracer: Tracer) -> Result<Self, EngineError> {
         let graph = exec.graph();
         let capabilities = sampler_capabilities(graph)?;
         for (name, id) in graph.inputs() {
@@ -50,7 +54,7 @@ impl ExecutorDevice {
             .filter(|(name, _)| !matches!(name.as_str(), NEXT_IDS | LOGPROBS | TOP_IDS | TOP_VALUES))
             .map(|(name, &id)| (name.clone(), graph.tensors()[id].dtype))
             .collect();
-        Ok(Self { exec, capabilities, input_names, debug_outputs, last_outputs: BTreeMap::new() })
+        Ok(Self { exec, capabilities, input_names, debug_outputs, last_outputs: BTreeMap::new(), tracer })
     }
 
     pub fn executor(&self) -> &Executor {
@@ -153,6 +157,7 @@ impl Device for ExecutorDevice {
             Err(sync) => EngineError::Device(format!("{e} (synchronizing the failed step: {sync})")),
         };
         let mut requested = -1;
+        let stage = trace_span!(self.tracer, trace::EXEC, "exec.stage");
         let mut inputs = self.exec.begin(step.bindings).map_err(err)?;
         for name in &self.input_names {
             let (_, values) =
@@ -171,8 +176,15 @@ impl Device for ExecutorDevice {
             }
             .map_err(err)?;
         }
-        let ticket = inputs.submit().map_err(launch_err)?;
+        drop(stage);
+        let ticket = {
+            let _s = trace_span!(self.tracer, trace::EXEC, "exec.submit");
+            inputs.submit().map_err(launch_err)?
+        };
+        let wait = trace_span!(self.tracer, trace::EXEC, "exec.wait");
         let out = self.exec.finish(ticket).map_err(launch_err)?;
+        drop(wait);
+        let _s = trace_span!(self.tracer, trace::EXEC, "exec.read");
         for (name, dtype) in &self.debug_outputs {
             let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostOutput {
                 shape: Vec::new(),

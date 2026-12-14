@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use openinfer_core::engine::build::{build_engine, BuildConfig};
 use openinfer_core::engine::CheckpointPolicy;
+use openinfer_core::trace::CaptureSpec;
 use openinfer_server::http::{serve, ServeConfig};
 use openinfer_server::protocol::SamplingDefaults;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -24,6 +25,8 @@ struct WorkerConfig {
     checkpoint: PathBuf,
     engine: EngineConfig,
     serve: Serve,
+    /// Armed right after the build, before the server reports ready, so building is not traced.
+    trace: Option<CaptureSpec>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +79,7 @@ pub fn serve_worker(py: Python<'_>, config: &str) -> PyResult<()> {
         },
         device: e.device,
     };
+    let trace = cfg.trace;
     let s = cfg.serve;
     let serve_cfg = ServeConfig {
         host: s.host,
@@ -91,18 +95,19 @@ pub fn serve_worker(py: Python<'_>, config: &str) -> PyResult<()> {
     };
     py.detach(move || {
         serve(serve_cfg, move || {
-            build_engine(build)
-                .map(|(engine, report)| {
-                    eprintln!(
-                        "openinfer: weights {:.2} GiB, activations {:.0} MiB, caches {:?}, decode buckets {:?}",
-                        report.weight_bytes as f64 / (1u64 << 30) as f64,
-                        report.activation_bytes as f64 / (1u64 << 20) as f64,
-                        report.cache_groups.iter().map(|(name, _, units)| (name.as_str(), *units)).collect::<Vec<_>>(),
-                        report.decode_buckets,
-                    );
-                    engine
-                })
-                .map_err(|e| e.to_string())
+            let (mut engine, report) = build_engine(build).map_err(|e| e.to_string())?;
+            eprintln!(
+                "openinfer: weights {:.2} GiB, activations {:.0} MiB, caches {:?}, decode buckets {:?}",
+                report.weight_bytes as f64 / (1u64 << 30) as f64,
+                report.activation_bytes as f64 / (1u64 << 20) as f64,
+                report.cache_groups.iter().map(|(name, _, units)| (name.as_str(), *units)).collect::<Vec<_>>(),
+                report.decode_buckets,
+            );
+            if let Some(spec) = &trace {
+                engine.arm(spec).map_err(|e| e.to_string())?;
+                eprintln!("openinfer: tracing to {}", spec.path.display());
+            }
+            Ok(engine)
         })
     })
     .map_err(|e| PyRuntimeError::new_err(e.to_string()))

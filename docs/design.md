@@ -51,7 +51,7 @@ my-model/
 | **传输** | 在存储层级之间异步搬运一组块；返回完成事件 | 传输完成之前，源块和目标块都被钉住 |
 | **通信组** | 按组名（如 `"tp"`）为一组 rank 创建通信器、IPC 缓冲区 | 通信器由框架创建和销毁，算子只能使用 |
 | **算子调用** | 按 Python 侧的算子声明编译、加载算子（一个源文件一个算子）；构造 `oi_context_t` 并调用算子 | 算子库导出 `oi_run`、ABI 版本一致；建图时检查张量个数与 dtype 符合声明 |
-| **追踪** | 区间、瞬时事件、计数器；CPU 和 GPU 时间戳 | 某个类别关闭时，它的打点零开销 |
+| **追踪** | 区间、瞬时事件、计数器；CPU 和 GPU 时间戳（7.8） | 关闭的打点只做一次原子读与分支，参数不求值；关闭时 GPU 图不变 |
 
 调度器、KV 管理器、执行器、显存规划器、采样器等都是**组件**，可以被整体替换。每个原语的具体函数签名在 M0 实现时确定。
 
@@ -738,13 +738,112 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 - **结构化输出**：`Sampler` 之前的 `LogitsProcessor` 链中的一种处理器，由语法引擎在 CPU 上计算掩码，与 GPU 前向重叠。
 - **推测解码**：跨调度、KV、执行三部分，以后作为这几个组件的组合实现；M0 / M1 不做，块存储预留回滚能力。
 
-### 7.8 统一时间线追踪（M0）
-回答“延迟藏住了吗”这类问题，必须能看到时间线，所以追踪是原语之一。
-- **打点位置**：每层 / 每个算子的 kernel 起止（GPU 侧用 CUDA event，兼容 CUDA Graph）、每次传输的提交与完成、调度决策、队列长度、KV 块的分配与驱逐。
-- **输出**：Perfetto 时间线 + 汇总统计（如每层等待传输的时间、每步 CPU 调度耗时）。
-- **开销**：按类别开关，关闭时零开销。
+### 7.8 统一时间线追踪（M0，2026-12-13 实测并与 GPT、Gemini 讨论三轮后定）
+回答“延迟藏住了吗”“一步的时间花在哪”这类问题，必须能看到时间线，所以追踪是原语之一。CPU 线程、GPU stream、每个请求各占一条轨道，用同一个时钟。
+
+**用法**
+
+```python
+trace = oi.Trace(
+    "out/trace.json",
+    steps=(16, 8),          # 跳过 16 步、录 8 步；或 seconds=(delay, duration)，二选一且必选
+    gpu="step",             # none | step | layer | op
+    categories=None,        # 默认全部：内置的 server engine sched kv exec request，及组件自己的（名字带点）
+    max_bytes=256 << 20,
+)
+engine = oi.Engine(graph, checkpoint, ..., trace=trace)
+oi.serve(graph, checkpoint, ..., trace=trace)
+```
+
+- 窗口永远有界，没有“一直录”。`oi.Engine` 与 `oi.serve` 用同一份规格（Rust 侧 `CaptureSpec`，经 worker 的 JSON 配置传入）。
+- GPU 粒度（RTX PRO 6000、Qwen3.5-4B 实测，每步 533 个节点）：
+
+| `gpu=` | 看到什么 | 开销 |
+|---|---|---|
+| `none` | 只有 CPU 时间线 | 0 |
+| `step` | 每步的 H2D、图、D2H 三段 | 图不变，图外多 4 个时间戳，可忽略 |
+| `layer` | 图内每层（`stage`） | 噪声内（−0.5% ～ +0.3%） |
+| `op` | 图内每个节点 | decode B=1 +3.4%，B=16 +1.9%，B=64 +2.4%；2048 token prefill +0.3% |
+
+- 输出：Chrome trace JSON（ui.perfetto.dev 打开），另有离线汇总（见下文“输出与汇总”）。
+- 保证：关闭的打点只做一次原子读与一次分支，参数不求值；trace 里没有 prompt、没有 token id；超过 `max_bytes` 时截断收尾，文件仍合法；缓冲满了丢弃并计数，不阻塞引擎。
+
+**打点接口（`openinfer_api::trace`）**
+- **每个引擎一个 `Tracer`**：开关位、标签表、每线程缓冲都归它。`build_engine` 创建，传给 `ExecutorDevice::new` 与 `Engine::new`（KV 计数器与驱逐区间由引擎打，调度器与 `KvManager` 暂不持有；以后需要时在构造时传入）；第三方组件在构造时从上下文拿到。引擎就绪时随能力信息一起交给服务端，tokio 任务带着它跨 `.await`。不用进程级全局开关：`cargo test` 并行跑多个引擎、一个进程里开多个 `oi.Engine` 时，全局开关会把各自的时间线混在一起。
+- **打点位置在调用处静态声明**，组件只需持有 `Tracer`，不用为每个组件另写一份打点清单：
+
+```rust
+use openinfer_api::trace::{self, Category, Track};
+use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
+
+let _s = trace_span!(self.tracer, trace::ENGINE, "engine.commit", rows = rows.len());   // 到 _s 释放为止
+trace_instant!(self.tracer, trace::REQUEST, "request.first_token" on Track::Request(req.trace_id));
+trace_begin!(self.tracer, trace::REQUEST, "request" on Track::Request(trace_id), prompt_tokens = len);  // 跨步的区间
+trace_end!(self.tracer, trace::REQUEST, "request" on Track::Request(req.trace_id), tokens = req.generated);
+trace_instant!(tracer, trace::SERVER, "http.done" on Track::Request(id));   // HTTP 侧只用瞬时打点
+// 每个参数都是一条序列；命名轨道（Tracer::tag 登记的名字）区分各缓存组
+trace_counter!(self.tracer, trace::KV, "kv.units" on Track::Named(group), free = b.free, evictable = b.evictable);
+
+static STORAGE: Category = Category::external("acme.storage");   // 外部组件的类别，名字带点
+trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
+```
+
+- 语法：`trace_span!(tracer, 类别, "名字", 参数 = 值, ...)`；其余宏在名字后可加 `on 轨道`（默认当前线程），`trace_begin!` / `trace_end!` 必须给轨道。轨道：`Track::Thread`、`Track::Request(id)`（一个请求一条，HTTP 侧与引擎侧共用）、`Track::Named(tag)`。每个打点最多 3 个参数（编译期检查）。
+- 同一条轨道上的区间必须嵌套（查看器按轨道维护栈）。请求轨道上唯一的区间是引擎的 `request`（提交到结束）；HTTP 侧用瞬时打点 `http.received`、`http.submitted`、`http.first_content`、`http.done`：客户端断开时 HTTP 侧先结束、引擎稍后才取消，两段区间会交叉。
+- 展开后：一次 relaxed 读这个引擎的开关字并测试类别位；关着就跳过，参数与轨道都不求值。开着时先做一次 acquire fence（与开窗时 `set_mask` 的 release 写配对，保证写出线程已看到窗口起点），再在调用处的 `static Site`（类别、名字、参数名、种类）上记事件；记录里只放描述符指针，热路径不分配、不加锁、不驻留字符串。
+- 内置类别（server、engine、sched、kv、exec、request）的位固定；外部类别在进程内各占一位，最多 56 个，第一次使用或被采集规格点名时分配。
+- 参数只能是标量或预先登记的标签，类型上排除文本进入 trace。
+- 区间用 guard，drop 时写一条完整区间；guard 不跨 `.await`。请求生命周期用请求轨道上的异步 begin / end 与瞬时事件。
+- **记录与缓冲**：定长 64 字节（开始时间、时长、描述符指针、轨道、3 个标量参数及其类型）；每个线程一个单生产者单消费者的环，满了丢弃并按线程计数，后台线程排空并写出；排空时不持有注册新环的锁，线程第一次打点不会等写盘。
+- **关闭开销**：每个关闭的打点 ≤ 3 ns，由 `crates/openinfer-api/tests/trace_overhead.rs`（release 下运行）守住，Apple M 系列上实测约 0.35 ns；每步约 20 处，合计约 20 ns，相对 9 ms 一步可以忽略。另用临时补丁把打点换成空桩，实测一次 decode 对比并记在这里。不提供编译期去除追踪的 cargo feature：只发一个 wheel，没人跑的构建会腐烂。
+
+**GPU 计时**
+- **不用 CUDA event**：图里每个 event 节点 +3.0 μs（533 节点一步 +27%），区间也被放大约 3 μs（1.2 μs 的小节点测出 4.1 μs）。**不用 CUPTI**：Colab 上没有 CUDA 13 的 CUPTI；要深挖时用 nsys + NVTX。
+- **时间戳 kernel**：1 个线程读 `%globaltimer`，写进设备上的时间戳缓冲。PTX 文本嵌在 C++ shim 里，用运行时的库加载接口（`cudaLibraryLoadData`）加载，不需要 nvcc、不链接 libcuda（待在 GPU 上确认）；在任何捕获之前加载并预热。
+- **`step`**：图外 4 个时间戳——H2D 前、H2D 后、图（或逐个发射）后、输出 D2H 后——随后把时间戳缓冲也拷进这个 slot 的锁页区。图本身不动。
+- **`layer` / `op`**：N 组节点用 N+1 个时间戳；`layer` 在相邻节点的 `stage` 变化处插入。启动时规格要求这两档，才为每个桶多录一张带时间戳的图；逐个发射的步按同样的分组插入。每一步用哪张图在 `submit` 时按窗口状态选定，记在 `InFlight` 上（窗口 id、粒度、时间戳布局），只在窗口边界切换。
+- **显存**：时间戳缓冲在计算 KV 池大小之前切出（只有一条 stream，设备上一份就够）；主机侧每个 slot 的输出区相应加大。
+- **发布原始区间**：图里两个相邻时间戳之间什么都不夹时约 0.67–0.70 μs（逐个发射时 2.1 μs），不减去这个常数——B=16 时 535 × 0.67 μs 已超过实际观测到的变慢幅度，减了反而失真。这些区间是 stream 上的区间，包含发射间隙与打点本身；拷贝与图在同一条 stream 上串行。
+- `finish` 等到这一步完成后，把这个 slot 的时间戳拷进录制器，之后 slot 才能复用。当前引擎 `submit` 之后紧接着 `finish`，等待时间与 GPU 时间不能相加。
+
+**时钟**
+- CPU 一律用 `CLOCK_MONOTONIC`（ns）。
+- GPU `%globaltimer`：刻度 32 ns，相对 CPU 时钟漂移约 6.7 ppm，起点约为 REALTIME + 5 ms，不可信。
+- 窗口开始与结束时各做 16 次夹逼采样（读 CPU 时间 → 发一个时间戳 kernel 并同步 → 再读 CPU 时间），各取前后最接近的一次，中点作锚点、半宽作误差；两点线性映射。窗口内的 GPU 原始时间戳先缓存（计入 `max_bytes`），窗口结束后统一换算写出。锚点与误差写进 trace 元数据。
+
+**采集控制**
+- 启动时决定 GPU 能力（时间戳缓冲、带时间戳的图），之后不变；采集窗口另行控制。
+- 引擎提供 `arm(spec) -> CaptureId`、`disarm(id)`、`trace_status()`；`arm` 在已有窗口或粒度超过启动能力时拒绝，`disarm` 在文件没能写完整时报错。`oi.Engine(..., trace=)` 建好后直接 `arm`，Python 侧另有 `trace_status()` 与 `stop_trace()`（写不完整时抛 `OSError`）；服务的 worker 在报告就绪之前才 `arm`，录图时间不算进窗口。
+- 窗口由采集的写出线程掌管：只有它开关类别、写文件。采集关闭时在 stderr 打一行结果（路径、事件数、丢弃数、截断数，或写不完整的原因）。
+- `steps`：数的是真正提交到设备的步（含逐个发射的步）。最后一个被跳过的步返回后打开（跳过 0 步时在 `arm` 时打开），最后一个选中的步返回后关闭。`disarm` 后不再选中新的步，已在飞的步按提交时的布局完成，排空后收尾。
+- `seconds`：写出线程睡到下一个截止时刻（或 10 ms 的排空节拍）自己开关窗口，与引擎是否在跑长的一步、是否空闲、同步引擎是否还有人调 `step` 都无关；两个时刻都从 `arm` 起算。延迟为 0 时 `arm` 返回前窗口已打开。
+- 请求 id 在 HTTP 收到请求、tokenize 之前分配，经 `Submission` / `NewRequest` / `Reply` 一路带下去；直接用 `oi.Engine` 时取 `ReqId`。“第一个采样 token”标在引擎校验 `next_ids` 处（含 EOS）；“第一个内容 SSE”标在流第一次产出内容非空的 chunk 时（现有的 `first` 标志在只有思考内容的 chunk 之后也会清掉，不能直接用）。
+- KV 计数器取调度器每轮已有的 `EngineView::budgets()`，不为打点去遍历前缀树。
+- 以后要在运行中触发时，加一个仅属主可访问（0600）的 Unix socket，在现有命令通道里加一种命令，调用 `arm` / `disarm` / `trace_status`；不做 HTTP 管理端点。
+
+**输出与汇总**
+- Chrome trace JSON：完整区间（`X`）、瞬时事件、计数器、异步事件与轨道命名；时间是相对单调时钟起点的微秒。后台线程分块流式写出；`max_bytes` 按整条记录计，预留最后一条状态事件（丢弃计数、是否截断）与收尾的位置，太小的上限在启动时拒绝。写出部分收在一个私有模块里，只有这一种实现。
+- 以后若采集经常顶到 `max_bytes`，或 Perfetto UI 加载变慢，再换 Perfetto protobuf。验收时用约 55 万事件、约 65 MB 的文件在 Perfetto UI 里实测一次加载。
+- 离线汇总：Rust 实现、Python 暴露，自己读 JSON，不依赖 trace_processor（它要在运行时下载一个约 20 MB 的二进制，在 CI、Colab 上不稳；用户仍可自行用它查询）。内容：步耗时 p50 / p99，CPU 各阶段，GPU stream 覆盖率（区间并集；不叫“利用率”），每层 / 每类算子的 GPU 时间，两种口径的 TTFT，TPOT，丢弃计数，校准误差；跨窗口边界的请求标为不完整。
+
+**图格式 v2**
+- 每个节点加 `scope`（从整个模型的根算起的模块路径，如 `layers.3.linear_attn.in_proj`）与 `stage`（层分组，如 `embed`、`layers.3`、`lm_head`），由 Python 的 tracer 填写；不经过 `Module.__call__` 的函数式调用（如 `dispatcher.dispatch`）与根参数（`lm_head`）显式标注；层与层之间的根级节点自成一组。
+- Rust 只在 `stage` 变化处插时间戳，不解析名字；执行报错时给出 `scope`。
+- `GRAPH_VERSION` 升到 2；读取时先只读版本号，旧图提示“请用当前版本重新 trace”（现在是先反序列化、后查版本，旧图会先因缺字段报错）。
+
+**验收与实施顺序**
+- 验收：解释一个预热后的 B=1 decode 轮（普通 CUDA Graph），只用它自己的 CPU 各阶段与 `step` 级 GPU 时间戳；发射到第一个时间戳、最后一个时间戳到线程醒来这两段单独标出；没解释到的时间低于 1%。
+- ① 录制器、采集规格、JSON 写出（Mac：关闭时参数不求值且不分配、溢出计数、截断后仍合法、微基准）；② CPU 与请求时间线，`oi.Trace` 接入 `oi.Engine` / `oi.serve`，请求 id 提前分配，空闲等待加截止时刻（Mac：mock 设备跑 `steps=(2, 5)`，axum 测两个 TTFT 打点，输出不含文本）；③ 时间戳 kernel、`step` 级时间戳与时钟校准，在 Colab 上通过验收；④ 图 v2 的 `scope` / `stage`，`layer` / `op` 带时间戳的图（Colab：与普通图输出逐位一致）；⑤ 离线汇总（Mac：固定的 trace 文件做数值回归）。
+
+**M0 不做**
+- 运行中触发采集；`/metrics`（指标名、标签、直方图分桶一旦暴露就成了契约，现在也没有引擎到 HTTP 的快照通道；以后作为另一个读取方，与追踪共用 `EngineView::budgets()` 等现有数据）。
+- 只追踪某个请求（离线按请求 id 过滤）；出错时自动转存的常驻环形缓冲；多 rank 合并与 round id；每个请求一条的 flow 箭头（每步只连一条主线）。
 - **事件录制**（M1 之后）：作为追踪的一个类别，录下策略组件收到的事件流，用于本地回放复现问题，默认关闭。
-- **扩展**：`openinfer-api` 暴露打点接口，自定义组件可以往同一条时间线上打点。
+
+**原型实测**（2026-12-13，脚本原型：每个节点之后插一个时间戳 kernel，框架未改；正式实现完成后复测）：
+- decode B=1：linear（GEMV）占 GPU 时间 82%，带宽 1.2–1.4 TB/s，lm_head（248320×2560）单个 0.88 ms；主要受权重带宽限制，不是每个 kernel 的延迟。
+- decode B=64：`gated_delta_rule` 每层 222 μs、占 36%，随 B 近似线性增长（B=1 / 16 / 64：18 / 58 / 222 μs）；`linear` 32×2560 在 B=16 时 15.8 μs，而 B=1 / 64 时为 3.7 / 5.0 μs，cuBLASLt 的选择可疑。
+- 2048 token prefill：653 ms，`gated_delta_rule` 占 52%（每层 14.1 ms），`paged_attention` 占 36%（每层 29.6 ms，朴素的每（行，头）一个 block）；linear 只占约 6%。
 
 **示例：SSD 做 KV pool**。实现一个 NVMe 的 `StorageTier`（或使用 NIXL 的 GPUDirect Storage 后端），配置 `tiers=[HBM(小暂存区), NVMe(...)]`，跑负载，看时间线中每层是否在等传输。粗估（Llama-3-8B，每 token KV ≈ 128 KB）：
 - decode 时每步从 SSD 读全量 KV 需要 TB/s 级带宽，远超 NVMe，藏不住。可行条件是：每步需要从 SSD 读取的字节数 ÷ SSD 带宽 ≤ 这一步的计算时间（逐层流水时每层都要满足）。也就是说，HBM 要放得下每步的工作集，或者配合稀疏 attention 大幅减少读取量。
@@ -810,7 +909,7 @@ engine = oi.Engine(
                              tiers=[oi.HBM()], transport=oi.CudaCopy()),
     executor  = oi.Serial(graph_buckets=[1, 2, 4, 8, 16, 32, 64, 128, 256]),
     sampler   = oi.TopP(),
-    trace     = oi.Trace(categories=["kernel", "transfer"]),
+    trace     = oi.Trace("trace.json", steps=(16, 8), gpu="layer"),
 )
 engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 ```
@@ -928,6 +1027,10 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 双 micro-batch 的阶段切分由执行器决定，默认在通信算子处 | 模型代码无需改动；切法可替换 |
 | 策略为事件驱动，时间作为输入 | 支持回放，为将来的 SPMD 留余地 |
 | 统一时间线追踪进入 M0 | 很多结论只能从时间线上读出来 |
+| GPU 计时用单线程 `%globaltimer` 时间戳 kernel，不用 CUDA event、不用 CUPTI | 图里每个 event 节点 +3 μs 且区间被放大 3 μs；时间戳 kernel 每个 +0.6 μs，逐层打点在噪声内；Colab 没有 CUDA 13 的 CUPTI |
+| 追踪全程运行时开关，不做编译期去除 | 只发一个 wheel；关闭的打点 ≤ 2–3 ns，由基准守住 |
+| 每个引擎一个 `Tracer`，打点位置在调用处静态声明 | 并行测试、一个进程多个引擎时时间线互不混；组件不必另写打点清单 |
+| M0 输出 Chrome JSON，汇总自己读，采集只在启动时配置，不做 `/metrics` | 窗口有界，JSON 够用、测试里可直接读；不依赖 trace_processor 二进制；服务默认监听 0.0.0.0，运行中触发与指标都要先想清楚暴露面与契约 |
 | 第一版 = M0 + M1 | 先把原语、组合机制和 ABI 定对，再扩展功能 |
 
 **已被推翻的早期方案**：策略做成预编译 .so 并用 pip 分发；策略接口设计成跨 .so 的 C 形态；传输和存储自定 C ABI；预先定好一份完整的维度清单；radix tree 与 paged table 二选一；第一版同时做 PD、跨实例共享、TP/PP/EP 和双 micro-batch。

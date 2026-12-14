@@ -1,11 +1,13 @@
 """Run a traced text model on the calling thread."""
 
+import json
 import os
 from collections.abc import Sequence
 
 from . import _core
 from .cache import CacheSpec
 from .graph import Graph
+from .timeline import Trace
 
 
 class Engine:
@@ -20,13 +22,17 @@ class Engine:
     at most `checkpoints_per_request` (2) of them, at least `checkpoint_spacing` (256) tokens
     apart, counting the one it resumed from. One checkpoint is a whole state unit, so these trade
     State-pool space for how deep later requests resume.
+
+    `trace`: an `oi.Trace` armed once the engine is built; see `trace_status()` and `stop_trace()`.
     """
 
-    def __init__(self, graph: Graph, checkpoint, *, memory: int, max_seq_len: int, **kw):
+    def __init__(self, graph: Graph, checkpoint, *, memory: int, max_seq_len: int,
+                 trace: Trace | None = None, **kw):
         cache = graph.cache if graph.cache is not None else CacheSpec.build([])
         self._engine = _core.Engine(
             graph.to_json(), cache.to_json(), graph.weights.to_json(), os.fspath(checkpoint),
-            memory=memory, max_seq_len=max_seq_len, **kw,
+            memory=memory, max_seq_len=max_seq_len,
+            trace=None if trace is None else json.dumps(trace.to_dict()), **kw,
         )
         self._deferred = []
 
@@ -68,6 +74,16 @@ class Engine:
 
     def pending(self) -> int:
         return self._engine.pending()
+
+    def trace_status(self) -> dict | None:
+        """The capture's state ("armed", "open", "closed") and path; once closed, the counts of
+        events written, dropped (a thread's buffer was full) and truncated (over max_bytes), and
+        the file size, or the write error."""
+        return self._engine.trace_status()
+
+    def stop_trace(self) -> None:
+        """Close the capture now; the file is complete when this returns."""
+        self._engine.stop_trace()
 
     def info(self) -> dict:
         """Memory usage, cache units, captured buckets, load report, step counts and checkpoint statistics."""

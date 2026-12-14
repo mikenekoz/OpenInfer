@@ -8,12 +8,19 @@
 //! commit: seal and publish whole pages and checkpoints, append sampled tokens, finish requests.
 //!
 //! M0 is synchronous: one step at a time, run to completion on the calling thread.
+//!
+//! Tracing (docs/design.md 7.8): the engine owns its [`Tracer`] and at most one [`Capture`]. The
+//! capture's writer thread opens and closes seconds windows on time by itself; a steps window
+//! counts device steps, which only the engine sees.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Instant;
 
 use openinfer_api::cache::GroupId;
 use openinfer_api::graph::Bindings;
 use openinfer_api::prefix::{NamespaceKey, Pos, RequestPath};
+use openinfer_api::trace::{self, Tag, Tracer, Track};
+use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
 
 use super::lower::{cache_input, lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, StateLayout};
 use super::sched::{
@@ -24,6 +31,7 @@ use super::ReqId;
 use crate::cache::manager::{CacheError, CheckpointOutcome, KvManager, PublishOutcome, Published, Tick};
 use crate::cache::resume::{GroupResume, GroupRule, Recipe, ReplayBase, StateRestore};
 use crate::cache::{Lease, UnitId, UnitState};
+use crate::trace::{Capture, CaptureId, CaptureSpec, CaptureState, CaptureStatus, GpuDetail, TraceError};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceCapabilities {
@@ -96,6 +104,10 @@ pub trait Device {
     fn decode_bucket(&self, rows: u32) -> Option<Bindings>;
     /// Return after the device has finished using the step's units, including on failure.
     fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError>;
+    /// The GPU timing detail prepared at startup; captures cannot ask for more.
+    fn gpu_timing(&self) -> GpuDetail {
+        GpuDetail::None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +126,8 @@ pub enum EngineError {
     NoRequest(ReqId),
     #[error("request: {0}")]
     Request(String),
+    #[error(transparent)]
+    Trace(#[from] TraceError),
 }
 
 impl From<crate::cache::BlockError> for EngineError {
@@ -190,6 +204,9 @@ pub struct NewRequest {
     pub stop_tokens: Vec<u32>,
     pub priority: i32,
     pub sampling: Sampling,
+    /// The request's track on the timeline (`Track::Request(id)`): the HTTP request number when
+    /// served; `None`: its [`ReqId`].
+    pub trace_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +240,7 @@ pub struct Output {
 
 #[derive(Debug)]
 struct Request {
+    trace_id: u64,
     path: RequestPath,
     max_new_tokens: u32,
     stop: Vec<u32>,
@@ -313,10 +331,28 @@ pub struct Engine<D: Device> {
     /// Steps sent to the device.
     device_steps: u64,
     stats: EngineStats,
+    tracer: Tracer,
+    /// Per cache group in spec order: its name, for counters.
+    group_tags: Vec<Tag>,
+    /// Indexed by [`finish_index`].
+    finish_tags: [Tag; 4],
+    /// The last capture armed (it stays after closing, for its status).
+    capture: Option<Capture>,
+    captures: CaptureId,
+}
+
+fn finish_index(f: Finish) -> usize {
+    match f {
+        Finish::Stop => 0,
+        Finish::Length => 1,
+        Finish::Cancelled => 2,
+        Finish::Error => 3,
+    }
 }
 
 impl<D: Device> Engine<D> {
-    pub fn new(cfg: EngineConfig, kv: KvManager, device: D) -> Result<Self, EngineError> {
+    /// `tracer` is shared with the engine's components (the device's, the server's).
+    pub fn new(cfg: EngineConfig, kv: KvManager, device: D, tracer: Tracer) -> Result<Self, EngineError> {
         let rules = kv.rules();
         if rules.restore() == StateRestore::Replay {
             return Err(EngineError::Config("Replay restore is not supported yet".into()));
@@ -357,6 +393,8 @@ impl<D: Device> Engine<D> {
             }
         }
         let sched = SplitScheduler::new(cfg.decode_streak);
+        let group_tags = spec.groups().iter().map(|g| tracer.tag(&g.name)).collect();
+        let finish_tags = ["stop", "length", "cancelled", "error"].map(|f| tracer.tag(f));
         Ok(Self {
             cfg,
             kv,
@@ -370,7 +408,54 @@ impl<D: Device> Engine<D> {
             stalled: 0,
             device_steps: 0,
             stats: EngineStats::default(),
+            tracer,
+            group_tags,
+            finish_tags,
+            capture: None,
+            captures: 0,
         })
+    }
+
+    pub fn tracer(&self) -> &Tracer {
+        &self.tracer
+    }
+
+    /// Arm a capture. Fails while the last one is armed or open, or if `spec` asks for more GPU
+    /// detail than the device prepared at startup.
+    pub fn arm(&mut self, spec: &CaptureSpec) -> Result<CaptureId, EngineError> {
+        if let Some(c) = self.capture.as_ref().filter(|c| c.state() != CaptureState::Closed) {
+            return Err(TraceError::Unavailable(format!("capture {} is {:?}", c.id(), c.state())).into());
+        }
+        let prepared = self.device.gpu_timing();
+        if spec.gpu > prepared {
+            return Err(TraceError::Unavailable(format!(
+                "GPU detail {:?} was not prepared at startup (this engine has {prepared:?})",
+                spec.gpu
+            ))
+            .into());
+        }
+        self.captures += 1;
+        self.capture = Some(Capture::start(self.captures, &self.tracer, spec, Instant::now())?);
+        Ok(self.captures)
+    }
+
+    /// Close capture `id` now (nothing to do if it is closed already). Fails if its file could not
+    /// be written completely.
+    pub fn disarm(&mut self, id: CaptureId) -> Result<(), EngineError> {
+        let Some(c) = self.capture.as_mut().filter(|c| c.id() == id) else {
+            return Err(TraceError::Unavailable(format!("no capture {id}")).into());
+        };
+        c.close();
+        let status = c.status();
+        match status.result {
+            Some(Err(message)) => Err(TraceError::Io { path: status.path.display().to_string(), message }.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The last capture armed.
+    pub fn trace_status(&self) -> Option<CaptureStatus> {
+        self.capture.as_ref().map(Capture::status)
     }
 
     pub fn kv(&self) -> &KvManager {
@@ -426,10 +511,13 @@ impl<D: Device> Engine<D> {
         path.extend(&req.prompt, &[]).map_err(|e| EngineError::Request(e.to_string()))?;
         let id = self.next_req;
         self.next_req += 1;
+        let trace_id = req.trace_id.unwrap_or(id);
+        trace_begin!(self.tracer, trace::REQUEST, "request" on Track::Request(trace_id), prompt_tokens = len);
         let (np, ns) = (self.layout.paged.len(), self.layout.state.len());
         self.requests.insert(
             id,
             Request {
+                trace_id,
                 path,
                 max_new_tokens: req.max_new_tokens,
                 checkpoint_hints,
@@ -458,6 +546,7 @@ impl<D: Device> Engine<D> {
         let mut req = self.requests.remove(&id).ok_or(EngineError::NoRequest(id))?;
         self.release_all(&mut req)?;
         self.event(now, Event::Cancelled(id));
+        self.trace_finish(&req, Finish::Cancelled);
         Ok(Output {
             req: id,
             token: None,
@@ -480,10 +569,27 @@ impl<D: Device> Engine<D> {
         now: Tick,
         stop: &mut dyn FnMut(ReqId, u32) -> bool,
     ) -> Result<Vec<Output>, EngineError> {
+        let steps = self.device_steps;
+        let outputs = {
+            let _s = trace_span!(self.tracer, trace::ENGINE, "engine.step", now = now);
+            self.round(now, stop)
+        };
+        // after the round's span is recorded: closing a steps window writes the file
+        if let Some(c) = self.capture.as_mut().filter(|_| self.device_steps != steps) {
+            c.after_device_step();
+        }
+        outputs
+    }
+
+    fn round(&mut self, now: Tick, stop: &mut dyn FnMut(ReqId, u32) -> bool) -> Result<Vec<Output>, EngineError> {
         let events = std::mem::take(&mut self.events);
         let view = EngineView::new(&self.cfg, &self.kv, &self.layout, &self.requests);
-        self.sched.on_events(now, &events, &view);
-        let decision = self.sched.schedule(now, &view);
+        self.trace_counters(&view);
+        let decision = {
+            let _s = trace_span!(self.tracer, trace::SCHED, "sched.decide", requests = view.requests.len());
+            self.sched.on_events(now, &events, &view);
+            self.sched.schedule(now, &view)
+        };
         let preempted = !decision.preempt.is_empty();
         let steps = self.device_steps;
         let outputs = self.apply(decision, now, stop)?;
@@ -491,6 +597,31 @@ impl<D: Device> Engine<D> {
         let progressed = self.requests.is_empty() || preempted || self.device_steps != steps;
         self.stalled = if progressed { 0 } else { self.stalled.saturating_add(1) };
         Ok(outputs)
+    }
+
+    fn trace_counters(&self, view: &EngineView<'_>) {
+        if self.tracer.enabled(&trace::KV) {
+            for (b, &tag) in view.budgets.iter().zip(&self.group_tags) {
+                trace_counter!(self.tracer, trace::KV, "kv.units" on Track::Named(tag), free = b.free, evictable = b.evictable);
+            }
+        }
+        trace_counter!(
+            self.tracer,
+            trace::ENGINE,
+            "requests",
+            waiting = view.requests.iter().filter(|r| r.status != ReqStatus::Running).count(),
+            running = view.requests.iter().filter(|r| r.status == ReqStatus::Running).count(),
+        );
+    }
+
+    fn trace_finish(&self, req: &Request, finish: Finish) {
+        trace_end!(
+            self.tracer,
+            trace::REQUEST,
+            "request" on Track::Request(req.trace_id),
+            tokens = req.generated,
+            finish = self.finish_tags[finish_index(finish)],
+        );
     }
 
     /// Steps in a row that neither ran the device nor preempted a request. One is normal: a
@@ -515,10 +646,13 @@ impl<D: Device> Engine<D> {
             self.release_all(&mut req)?;
             req.status = ReqStatus::Preempted;
             req.committed = 0;
+            trace_instant!(self.tracer, trace::REQUEST, "request.preempted" on Track::Request(req.trace_id));
             self.requests.insert(id, req);
         }
         let Some(plan) = d.step else { return Ok(Vec::new()) };
         self.check_plan(&plan)?;
+        let admit =
+            trace_span!(self.tracer, trace::ENGINE, "engine.admit", admit = plan.admit.len(), rows = plan.rows.len());
 
         // admit: hold the cached prefixes first, so the evictions below cannot take them
         let mut admitted = Vec::new();
@@ -548,6 +682,7 @@ impl<D: Device> Engine<D> {
         for (g, &n) in need.iter().enumerate() {
             let free = self.kv.store(g).free_count();
             if n > free {
+                let _s = trace_span!(self.tracer, trace::KV, "kv.evict", group = self.group_tags[g], units = n - free);
                 self.kv.evict(g, n - free)?;
             }
         }
@@ -561,11 +696,13 @@ impl<D: Device> Engine<D> {
         }
         self.allocate(&rows)?;
         for (id, was) in admitted {
+            let req = self.requests.get_mut(&id).expect("admitted");
             if was == ReqStatus::Waiting {
-                let req = self.requests.get_mut(&id).expect("admitted");
                 req.cached_tokens = Some(req.committed);
             }
+            trace_instant!(self.tracer, trace::REQUEST, "request.admitted" on Track::Request(req.trace_id), cached = req.committed);
         }
+        drop(admit);
 
         self.stats.checkpoint_tokens_lost += tokens_lost;
         let result = self.reserve_checkpoints(&mut rows).and_then(|()| self.run_rows(&rows, now, stop));
@@ -589,15 +726,23 @@ impl<D: Device> Engine<D> {
         now: Tick,
         stop: &mut dyn FnMut(ReqId, u32) -> bool,
     ) -> Result<Vec<Output>, EngineError> {
-        let lowered = self.lower(rows)?;
-        let leases = self.lease(rows)?;
+        let (lowered, leases) = {
+            let _s = trace_span!(self.tracer, trace::ENGINE, "engine.lower", rows = rows.len());
+            (self.lower(rows)?, self.lease(rows)?)
+        };
         self.device_steps += 1;
-        let result = self.device.run(&lowered);
+        let result = {
+            let b = &lowered.bindings;
+            let _s =
+                trace_span!(self.tracer, trace::ENGINE, "engine.device", t = b.t.unwrap_or(0), b = b.b.unwrap_or(0));
+            self.device.run(&lowered)
+        };
         for (g, lease) in leases {
             self.kv.store_mut(g).end_lease(lease)?;
         }
         let result = result?;
         result.check_shape(lowered.bindings.b.expect("lowered batch") as usize)?;
+        let _s = trace_span!(self.tracer, trace::ENGINE, "engine.commit", rows = rows.len());
         self.commit(rows, &result, now, stop)
     }
 
@@ -885,6 +1030,10 @@ impl<D: Device> Engine<D> {
                 out.cached_tokens = req.cached_tokens;
                 match u32::try_from(result.next_ids[b]) {
                     Ok(id) if id < self.cfg.vocab_size => {
+                        // the sampled token is known here: later work of this commit is not TTFT
+                        if req.generated == 0 {
+                            trace_instant!(self.tracer, trace::REQUEST, "request.first_token" on Track::Request(req.trace_id));
+                        }
                         out.token = Some(id);
                         if let Some(k) = req.sampling.top_logprobs {
                             out.logprobs = Some(result.token_logprobs(b, k as usize)?);
@@ -941,9 +1090,10 @@ impl<D: Device> Engine<D> {
                     out.finish = Some(Finish::Length);
                 }
             }
-            if out.finish.is_some() {
+            if let Some(finish) = out.finish {
                 self.release_all(&mut req)?;
                 self.event(now, Event::Finished(r.req));
+                self.trace_finish(&req, finish);
             } else {
                 self.requests.insert(r.req, req);
             }

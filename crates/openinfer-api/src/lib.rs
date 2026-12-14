@@ -40,8 +40,8 @@ pub mod ops;
 /// Graphs traced from Python: tensors with symbolic shapes and a linear node sequence.
 pub mod graph;
 
-/// Unified timeline tracing.
-pub mod trace {}
+/// Unified timeline tracing: categories, sites, the per-engine tracer and its macros.
+pub mod trace;
 
 /// Composition: registry and config-tree-to-object-tree construction.
 pub mod registry {}

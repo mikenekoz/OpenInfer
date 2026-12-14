@@ -15,6 +15,7 @@ import tempfile
 
 from .cache import CacheSpec
 from .graph import Graph
+from .timeline import Trace
 
 
 def serve(
@@ -37,6 +38,7 @@ def serve(
     device: int = 0,
     max_pending: int = 256,
     timeout: float = 600.0,
+    trace: Trace | None = None,
 ) -> int:
     """Serve `graph` with the weights of `checkpoint` until Ctrl-C / SIGTERM; returns the worker's
     exit code.
@@ -49,6 +51,9 @@ def serve(
       give them; over the checkpoint's `generation_config.json`, over OpenAI's defaults. A graph
       without a sampler serves greedy decoding only.
     - `max_pending`: requests in flight at once (more get HTTP 503); `timeout`: seconds per request.
+    - `trace`: an `oi.Trace`, armed when the engine is ready (building and capturing graphs are
+      not traced). A seconds window closes on time even when the server is idle; any open window
+      closes when the server stops.
     """
     checkpoint = os.path.abspath(os.fspath(checkpoint))
     cache = graph.cache if graph.cache is not None else CacheSpec.build([])
@@ -68,6 +73,7 @@ def serve(
             "host": host, "port": port, "model": served_model_name or os.path.basename(checkpoint),
             "sampling_defaults": sampling_defaults or {}, "max_pending": max_pending, "timeout": timeout,
         },
+        "trace": None if trace is None else trace.to_dict(),
     }
     with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="openinfer-serve-", delete=False) as f:
         json.dump(config, f)

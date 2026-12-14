@@ -7,6 +7,7 @@ from .weights import WeightExpr, WeightManifest, concat, src, weight_manifest
 from .graph import Graph, Input, MemoryPlan, Module, ModuleList, Op, Parameter, Step, StepInputs, Tensor, register_op, trace
 from .engine import Engine
 from .serve import serve
+from .timeline import Trace
 from .types import (
     Attrs,
     array,
@@ -29,7 +30,7 @@ from .types import (
 )
 
 __all__ = [
-    "__version__", "Engine", "serve",
+    "__version__", "Engine", "serve", "Trace",
     "T", "B", "P", "Dim",
     "WeightExpr", "WeightManifest", "concat", "src", "weight_manifest",
     "CacheGroup", "CachePart", "CacheEntry", "CacheSpec",

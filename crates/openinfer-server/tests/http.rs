@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{header, request, Request, StatusCode};
@@ -10,11 +10,12 @@ use axum::response::Response;
 use axum::Router;
 use crossbeam_channel::Receiver;
 use http_body_util::BodyExt;
-use openinfer_core::api::{cache::CacheSpec, graph::Bindings, prefix::NamespaceKey};
+use openinfer_core::api::{cache::CacheSpec, graph::Bindings, prefix::NamespaceKey, trace::Tracer};
 use openinfer_core::cache::{index::NoneIndex, manager::KvManager, resume::StateRestore, CachePools};
 use openinfer_core::device::DeviceArena;
 use openinfer_core::engine::lower::{HostInput, Lowered, CU_SEQLENS_Q, TOKEN_IDS};
 use openinfer_core::engine::{sched::Limits, CheckpointPolicy, Device, Engine, EngineConfig, EngineError, StepResult};
+use openinfer_core::trace::{CaptureSpec, GpuDetail, Window};
 use openinfer_server::http::{ServeConfig, Server};
 use openinfer_server::protocol::SamplingDefaults;
 use serde_json::{json, Value};
@@ -68,7 +69,7 @@ impl Device for FakeDevice {
     }
 }
 
-fn server(max_pending: usize, steps: Option<Receiver<()>>) -> Option<(Router, usize)> {
+fn server(max_pending: usize, steps: Option<Receiver<()>>, capture: Option<CaptureSpec>) -> Option<(Router, usize)> {
     let checkpoint = std::env::var_os("OPENINFER_QWEN3_5_4B")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::home_dir().unwrap().join("models/Qwen3.5-4B"));
@@ -111,7 +112,11 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>) -> Option<(Router, us
             namespace: NamespaceKey([0; 32]),
             checkpoints: CheckpointPolicy::default(),
         };
-        Engine::new(cfg, kv, device).map_err(|e| e.to_string())
+        let mut engine = Engine::new(cfg, kv, device, Tracer::new()).map_err(|e| e.to_string())?;
+        if let Some(spec) = capture {
+            engine.arm(&spec).map_err(|e| e.to_string())?;
+        }
+        Ok(engine)
     })
     .unwrap();
     Some((server.router(), n))
@@ -134,7 +139,7 @@ async fn json_body(response: Response, status: StatusCode) -> Value {
 
 #[tokio::test]
 async fn chat_and_streaming_usage() {
-    let Some((app, n)) = server(1, None) else { return };
+    let Some((app, n)) = server(1, None, None) else { return };
     let fixture: Value = serde_json::from_str(include_str!("fixtures/qwen3_5_chat.json")).unwrap();
     let chat = fixture["chats"].as_array().unwrap().iter().find(|c| c["name"] == "thinking_off").unwrap();
     let mut body = json!({"model": MODEL, "messages": chat["messages"], "chat_template_kwargs": chat["kwargs"]});
@@ -181,7 +186,7 @@ async fn chat_and_streaming_usage() {
 
 #[tokio::test]
 async fn completion_stop_string_and_length() {
-    let Some((app, _)) = server(1, None) else { return };
+    let Some((app, _)) = server(1, None, None) else { return };
     for (body, text, finish, tokens) in [
         (json!({"prompt": "Hi", "stop": ", wor"}), "Hello", "stop", 3),
         (json!({"prompt": "Hi", "max_tokens": 2}), "Hello,", "length", 2),
@@ -195,7 +200,7 @@ async fn completion_stop_string_and_length() {
 
 #[tokio::test]
 async fn discovery_and_request_errors() {
-    let Some((app, _)) = server(1, None) else { return };
+    let Some((app, _)) = server(1, None, None) else { return };
     assert_eq!(send(&app, Request::get("/health"), Body::empty()).await.status(), StatusCode::OK);
     let models = json_body(send(&app, Request::get("/v1/models"), Body::empty()).await, StatusCode::OK).await;
     assert_eq!(models["data"][0]["id"], MODEL);
@@ -215,16 +220,37 @@ async fn discovery_and_request_errors() {
 
 #[tokio::test]
 async fn zero_pending_returns_retry_after() {
-    let Some((app, _)) = server(0, None) else { return };
+    let Some((app, _)) = server(0, None, None) else { return };
     let r = post(&app, COMPLETIONS, json!({"prompt": "Hi"})).await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.headers()[header::RETRY_AFTER], "1");
 }
 
+fn capture_spec() -> CaptureSpec {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = std::env::temp_dir().join(format!("openinfer-trace-{}-{unique}.json", std::process::id()));
+    CaptureSpec {
+        path,
+        window: Window::Steps { skip: 0, count: 1000 },
+        gpu: GpuDetail::None,
+        categories: None,
+        max_bytes: 1 << 20,
+    }
+}
+
+/// The events of a closed capture's file (which is removed).
+fn captured(path: &std::path::Path) -> Vec<Value> {
+    let raw = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut trace: Value = serde_json::from_str(&raw).unwrap();
+    std::mem::take(trace["traceEvents"].as_array_mut().unwrap())
+}
+
 #[tokio::test]
 async fn dropping_the_stream_cancels_generation() {
     let (advance, steps) = crossbeam_channel::unbounded();
-    let Some((app, n)) = server(1, Some(steps)) else { return };
+    let spec = capture_spec();
+    let Some((app, n)) = server(1, Some(steps), Some(spec.clone())) else { return };
     advance.send(()).unwrap();
     let stream = post(&app, COMPLETIONS, json!({"prompt": "Hi", "stream": true})).await;
     assert_eq!(stream.status(), StatusCode::OK);
@@ -245,4 +271,80 @@ async fn dropping_the_stream_cancels_generation() {
     let r = json_body(post(&app, COMPLETIONS, followup).await, StatusCode::OK).await;
     assert_eq!(r["choices"][0]["text"], REPLY);
     assert_eq!(r["choices"][0]["finish_reason"], "stop");
+    drop(app);
+
+    // the client left before the engine cancelled: on the abandoned request's track the HTTP side
+    // ends first, and the only interval is still the engine's, opened and closed once
+    let events = captured(&spec.path);
+    let track: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|e| e["id"] == "0x0")
+        .map(|e| (e["ph"].as_str().unwrap(), e["name"].as_str().unwrap()))
+        .collect();
+    let at = |item: (&str, &str)| track.iter().position(|&t| t == item).unwrap();
+    assert!(at(("n", "http.done")) < at(("e", "request")), "{track:?}");
+    let intervals: Vec<_> = track.iter().filter(|(ph, _)| *ph == "b" || *ph == "e").collect();
+    assert_eq!(intervals, [&("b", "request"), &("e", "request")]);
+    let end = events.iter().find(|e| e["id"] == "0x0" && e["ph"] == "e").unwrap();
+    assert_eq!(end["args"]["finish"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_request_on_the_timeline() {
+    let spec = capture_spec();
+    let path = spec.path.clone();
+    let Some((app, _)) = server(1, None, Some(spec)) else { return };
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/qwen3_5_chat.json")).unwrap();
+    let chat = fixture["chats"].as_array().unwrap().iter().find(|c| c["name"] == "thinking_off").unwrap();
+    let user_text = "secret-user-prompt-never-traced";
+    let body = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": user_text}],
+        "chat_template_kwargs": chat["kwargs"],
+        "stream": true,
+    });
+    let stream = post(&app, CHAT, body).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let bytes = stream.into_body().collect().await.unwrap().to_bytes();
+    assert!(std::str::from_utf8(&bytes).unwrap().contains("[DONE]"));
+    drop(app);
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!raw.contains(user_text), "user message text leaked into trace");
+
+    let trace: Value = serde_json::from_str(&raw).unwrap();
+    let events = trace["traceEvents"].as_array().unwrap();
+
+    let req: Vec<&Value> = events.iter().filter(|e| e["id"] == "0x0").collect();
+    let ts_of = |name: &str, ph: &str| -> f64 {
+        let matches: Vec<_> = req.iter().filter(|e| e["name"] == name && e["ph"] == ph).collect();
+        assert_eq!(matches.len(), 1, "expected one ({name}, {ph}) on 0x0, got {matches:?}");
+        matches[0]["ts"].as_f64().unwrap()
+    };
+    let received = ts_of("http.received", "n");
+    let submitted = ts_of("http.submitted", "n");
+    let req_b = ts_of("request", "b");
+    let first_tok = ts_of("request.first_token", "n");
+    let first_content = ts_of("http.first_content", "n");
+    let req_e = ts_of("request", "e");
+    let done = ts_of("http.done", "n");
+    assert!(received <= submitted, "http.received ({received}) > http.submitted ({submitted})");
+    assert!(submitted <= req_b, "http.submitted ({submitted}) > request b ({req_b})");
+    assert!(req_b <= first_tok, "request b ({req_b}) > request.first_token ({first_tok})");
+    assert!(first_tok <= first_content, "request.first_token ({first_tok}) > http.first_content ({first_content})");
+    assert!(first_content <= done, "http.first_content ({first_content}) > http.done ({done})");
+    assert!(req_b <= req_e, "request b ({req_b}) > request e ({req_e})");
+    // the engine's lifetime is the only interval on a request track
+    assert!(req.iter().filter(|e| e["ph"] == "b" || e["ph"] == "e").all(|e| e["name"] == "request"));
+
+    assert!(events.iter().any(|e| e["ph"] == "X" && e["name"] == "http.template"));
+    assert!(events.iter().any(|e| e["ph"] == "X" && e["name"] == "http.tokenize"));
+    assert!(
+        events.iter().any(|e| e["ph"] == "M" && e["name"] == "thread_name" && e["args"]["name"] == "oi-engine"),
+        "missing oi-engine thread_name metadata event",
+    );
+    let status = events.iter().find(|e| e["name"] == "trace.status").expect("missing trace.status event");
+    assert_eq!(status["args"]["dropped"], json!(0));
+    assert_eq!(status["args"]["truncated"], json!(0));
 }

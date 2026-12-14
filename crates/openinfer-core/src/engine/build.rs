@@ -10,6 +10,7 @@ use openinfer_api::dtype::DType;
 use openinfer_api::graph::{Bindings, Graph, TensorKind};
 use openinfer_api::memory::{DeviceRegion, MemTag, DEFAULT_ALIGN};
 use openinfer_api::prefix::{NamespaceKey, PrefixIndex};
+use openinfer_api::trace::Tracer;
 use openinfer_api::weights::WeightManifest;
 
 use super::device::ExecutorDevice;
@@ -157,7 +158,9 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         namespace: NamespaceKey([0; 32]),
         checkpoints: checkpoint_policy,
     };
-    let engine = Engine::new(config, kv, ExecutorDevice::new(exec).map_err(config_err)?).map_err(config_err)?;
+    let tracer = Tracer::new();
+    let device = ExecutorDevice::new(exec, tracer.clone()).map_err(config_err)?;
+    let engine = Engine::new(config, kv, device, tracer).map_err(config_err)?;
     let exec = engine.device().executor();
     let cache_groups = pools
         .spec()

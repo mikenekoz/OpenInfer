@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -94,6 +95,59 @@ def test_sampler_events(empty_checkpoint):
     invalid = engine.submit([2], 1, top_k=64)
     req = submit()
     assert engine.step_detailed() == [(invalid, None, "error", None), (req, 3, "length", (0.75, [(1, 0.25)]))]
+
+
+@pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
+def test_trace_capture(empty_checkpoint, tmp_path):
+    class Lengths(oi.Module):
+        def forward(self, step):
+            return {"oi.next_ids": step.seq_lens}
+
+    graph = oi.trace(Lengths(), inputs=oi.StepInputs(max_blocks=0))
+    cfg = dict(memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2, decode_buckets=[])
+    path = tmp_path / "trace.json"
+    engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(1, 2)))
+    assert engine.trace_status() == {"path": str(path), "state": "armed"}
+    req = engine.submit([5, 6, 7], 4)
+    events = [engine.step() for _ in range(4)]
+    assert events[-1] == [(req, 6, "length")]
+    status = engine.trace_status()
+    assert status["state"] == "closed"
+    assert status["dropped"] == status["truncated"] == 0
+    assert status["bytes"] == path.stat().st_size
+
+    trace = json.loads(path.read_text())["traceEvents"]
+    steps = [e for e in trace if e["name"] == "engine.step"]
+    assert [e["args"]["now"] for e in steps] == [3, 4]  # the first step is skipped, then two
+    assert status["events"] == sum(e["ph"] != "M" and e["name"] != "trace.status" for e in trace)
+    engine.stop_trace()  # closed already: nothing to do
+
+    # a seconds window stays open until stopped; stopping completes the file
+    engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, seconds=(0, 3600), categories=["request"]))
+    req = engine.submit([5, 6, 7], 1)
+    assert engine.step() == [(req, 3, "length")]
+    assert engine.trace_status()["state"] == "open"
+    engine.stop_trace()
+    names = [(e["ph"], e["name"]) for e in json.loads(path.read_text())["traceEvents"] if e["ph"] != "M"]
+    assert names == [("b", "request"), ("n", "request.admitted"), ("n", "request.first_token"), ("e", "request"),
+                     ("i", "trace.status")]
+
+    for bad, match in [(dict(), "steps|seconds"), (dict(steps=(0, 1), seconds=(0, 1)), "steps|seconds"),
+                       (dict(steps=(0, 0)), "count"), (dict(steps=(0, 1), categories=["kvv"]), "kvv"),
+                       (dict(steps=(0, 1), gpu="step"), "not prepared")]:
+        with pytest.raises(ValueError, match=match):
+            oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, **bad))
+    with pytest.raises(OSError):
+        oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(tmp_path / "missing" / "t.json", steps=(0, 1)))
+
+    # a file that cannot be written completely is an error when the capture is stopped
+    if os.path.exists("/dev/full"):
+        engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace("/dev/full", steps=(0, 100)))
+        engine.submit([5, 6, 7], 1)
+        engine.step()
+        with pytest.raises(OSError, match="No space left"):
+            engine.stop_trace()
+        assert "No space left" in engine.trace_status()["error"]
 
 
 @pytest.mark.skipif(not _core.CUDA or not has_gpu(), reason="needs the CUDA extension and a GPU")

@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use openinfer_core::api::trace::Tracer;
 use openinfer_core::engine::{Device, DeviceCapabilities, Engine, Finish, NewRequest, ReqId, Sampling};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -34,6 +35,7 @@ pub struct Submission {
     /// Set by the HTTP side when the client went away; checked before every step.
     pub cancel: Arc<AtomicBool>,
     pub events: UnboundedSender<Event>,
+    pub trace_id: u64,
 }
 
 /// What a request's HTTP handler receives, in order: text, then exactly one `Done` or `Error`.
@@ -73,6 +75,7 @@ pub struct EngineHandle {
     commands: Sender<Command>,
     healthy: Arc<AtomicBool>,
     capabilities: DeviceCapabilities,
+    tracer: Tracer,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -92,7 +95,7 @@ impl EngineHandle {
             .name("oi-engine".into())
             .spawn(move || match build() {
                 Ok(engine) => {
-                    built_tx.send(Ok(engine.capabilities())).ok();
+                    built_tx.send(Ok((engine.capabilities(), engine.tracer().clone()))).ok();
                     run(engine, inbox, &flag);
                 }
                 Err(e) => {
@@ -100,8 +103,9 @@ impl EngineHandle {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let capabilities = built_rx.recv().map_err(|_| "the engine thread panicked while building".to_string())??;
-        Ok(Self { commands, healthy, capabilities, thread: Some(thread) })
+        let (capabilities, tracer) =
+            built_rx.recv().map_err(|_| "the engine thread panicked while building".to_string())??;
+        Ok(Self { commands, healthy, capabilities, tracer, thread: Some(thread) })
     }
 
     /// Hand a request to the engine thread. `false`: the engine is gone.
@@ -112,6 +116,11 @@ impl EngineHandle {
     /// What the engine's graph can do (sampling, logprobs).
     pub fn capabilities(&self) -> DeviceCapabilities {
         self.capabilities
+    }
+
+    /// The engine's tracer.
+    pub fn tracer(&self) -> &Tracer {
+        &self.tracer
     }
 
     /// False after the engine failed: every request since ends with an error.
@@ -174,6 +183,7 @@ fn run<D: Device>(mut engine: Engine<D>, inbox: Receiver<Command>, healthy: &Ato
                         stop_tokens: s.stop_tokens,
                         priority: 0,
                         sampling: s.sampling,
+                        trace_id: Some(s.trace_id),
                     };
                     match engine.submit_with_checkpoint_hints(req, s.checkpoint_hints, now) {
                         Ok(id) => {

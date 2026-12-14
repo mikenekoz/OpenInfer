@@ -249,7 +249,7 @@ fn executor_device(g: Value) -> Result<ExecutorDevice, EngineError> {
     let arena = DeviceArena::with_capacity(0, 16384).unwrap();
     let host = HostArena::reserve(16384).unwrap();
     let cfg = ExecConfig { max: Bindings { t: Some(4), b: Some(4), p: None }, input_slots: 1, graph_buckets: vec![] };
-    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap())
+    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), openinfer_api::trace::Tracer::new())
 }
 
 /// Echo the inputs to exercise the sampler ABI without a sampling kernel.
