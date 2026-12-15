@@ -171,6 +171,7 @@ backends/cuda/        CUDA 后端
   include/openinfer/kernel_abi.h   算子 C ABI
   include/openinfer/runtime.h      运行时 shim（设备、显存、stream、event 等非计算调用）
   runtime/            运行时 shim 实现，Rust 编译期链接
+examples/qwen3/       Qwen3-0.6B：推荐写法的最小例子，一层两个算子
 examples/qwen3_5/     Qwen3.5：按用户文件夹的样子组织（kernel/*.cu + qwen3_5.py）
 examples/third_party_component/  第三方 Rust 组件与发行版（第 4 节）
 docs/                 设计文档
@@ -259,6 +260,17 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> { openinfer_python::init_modul
 ## 5. 算子 C ABI
 
 完整定义见 `backends/cuda/include/openinfer/kernel_abi.h`。
+
+**推荐的粒度：一个算子就是一次层级运算**。整个 full attention 层是一个 `.cu`，整个 MLP 是一个 `.cu`，而不是把投影、归一化、RoPE、点积各写成一个算子再在 Python 里拼。
+
+- Python 只把东西递给算子：输入、权重、KV 缓存、这一步的框架输入。怎么算 q / k / v、怎么缩放点积、怎么投影，是算子内部的事。
+- 权重和缓存仍要在 Python 里声明：算子是纯计算，不读文件、不分配显存；从 checkpoint 加载哪些张量、缓存每块存什么，框架要先知道。
+- 中间结果放在 `oi_workspace` 申请的空间里，所有节点共用一块。
+- 算子之间复用代码用 `.cuh` 头文件（`examples/qwen3_5/kernel/paged_attention.cuh` 同时给独立算子和整层算子用），不靠把算子拆小。
+- 框架的时间线只到算子这一级；算子内部的性能用 ncu 分析，编译时已带 `-lineinfo`。
+- 多卡时通信仍是单独的算子（7.1），所以层内需要通信的地方要断开。
+
+例子是 `examples/qwen3/Qwen3-0.6B.py`。`examples/qwen3_5/` 早于这条约定，仍是小算子拼成的。
 
 **一个源文件就是一个算子**。框架用 nvcc 单独编译这个文件，得到一个 `.so`，加载后得到这一个算子。没有算子包、没有条目表，也不需要构建文件或注册代码。
 
@@ -1116,6 +1128,7 @@ engine.save("run.json", port=8000)                 # 或者：存档，以后 py
 | State checkpoint 由 kernel 在 chunk 中途写出，调度器不再为此切步 | 写一份约 34 μs；切步在 MoE 上要多读一遍大部分专家权重（约 20–40 ms），且共享前缀够不到唯一的 checkpoint |
 | checkpoint 放在消息边界、分叉点和 prompt 末尾，每请求最多新存 2 个 | 一个 checkpoint 约等于 3000 个 token 的 KV，放在最可能被复用的位置 |
 | 框架不带算子；算子由模型作者在 Python 侧声明，一个源文件一个算子，由框架编译 | 声明与模型放在一起，唯一依据清楚；用户不写构建文件和注册代码；只编译、加载模型用到的算子，改一个算子只重编这一个 |
+| 推荐一个算子覆盖一次层级运算（整个 attention 层、整个 MLP） | 写模型的人只关心一层的输入和输出；算子作者可以合并 kernel、减少发射；算子内部的性能分析归 ncu |
 | 显式并行模块 + `ParallelConfig` | 算子按形状特化，切分后的形状必须显式可见；不引入切分推导器 |
 | PyO3 进程内建图，Rust 负责服务 | 开发调试顺手，请求路径上没有 GIL |
 | 激活按区间上界静态规划，所有步共用一份布局 | 地址固定，兼容 CUDA Graph；区间运算保证 `T - B` 这类形状也不会越界 |

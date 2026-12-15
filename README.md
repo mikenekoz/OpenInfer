@@ -17,6 +17,7 @@ backends/cuda/        CUDA 后端（框架不带算子）
   include/openinfer/kernel_abi.h   算子 C ABI
   include/openinfer/runtime.h      运行时 shim C 接口（设备、显存、stream、event）
   runtime/            运行时 shim 实现，由 Rust 编译期链接
+examples/qwen3/       最小的模型示例：Qwen3-0.6B，一个文件，一层两个算子（推荐写法）
 examples/qwen3_5/     Qwen3.5 示例，按用户文件夹的样子组织：kernel/*.cu（一个文件一个算子）+ qwen3_5.py
 examples/third_party_component/  第三方 Rust 组件示例：一个前缀索引，以及带上它的发行版 wheel
 scripts/remote.sh     同步到 GPU 机器并执行命令
