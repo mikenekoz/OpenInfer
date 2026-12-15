@@ -15,6 +15,7 @@ use std::num::NonZeroU32;
 use openinfer_api::prefix::Pos;
 
 use super::ReqId;
+pub use crate::cache::manager::CheckpointPolicy;
 use crate::cache::manager::{CheckpointTier, Tick};
 
 /// What happened since the last call, in order.
@@ -130,24 +131,6 @@ pub struct Checkpoint {
     pub tier: CheckpointTier,
 }
 
-/// How many state checkpoints a request may add and how far apart (docs/design.md 7.4.6; the
-/// trade-offs and what to tune are in docs/state-checkpoints.md). One checkpoint is a whole
-/// state unit (tens of MiB for a hybrid model), so these trade State-pool space for how deep a
-/// later request can resume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckpointPolicy {
-    /// New checkpoints per request over its lifetime (0: none).
-    pub max_per_request: u32,
-    /// Tokens between any two of a request's checkpoints, including the one it resumed from.
-    pub min_spacing: u32,
-}
-
-impl Default for CheckpointPolicy {
-    fn default() -> Self {
-        Self { max_per_request: 2, min_spacing: 256 }
-    }
-}
-
 pub(super) fn place_checkpoints(
     policy: &CheckpointPolicy,
     stride: u32,
@@ -173,14 +156,14 @@ pub(super) fn place_checkpoints(
             // the checkpoint this request resumes from counts for the spacing too: a new one
             // just past it would cost a whole state unit to save a few tokens
             let too_close =
-                positions.iter().chain((resume > 0).then_some(&resume)).any(|p| p.abs_diff(pos) < policy.min_spacing);
-            if positions.len() >= policy.max_per_request as usize || too_close {
+                positions.iter().chain((resume > 0).then_some(&resume)).any(|p| p.abs_diff(pos) < policy.spacing);
+            if positions.len() >= policy.per_request as usize || too_close {
                 continue;
             }
             positions.push(pos);
         }
         selected.push(Checkpoint { pos, tier });
-        if selected.len() >= policy.max_per_request as usize {
+        if selected.len() >= policy.per_request as usize {
             break;
         }
     }

@@ -1,7 +1,8 @@
 //! openinfer._core: the Rust-side Python extension module.
 //!
-//! Graphs and cache specs cross the boundary as JSON strings (see `openinfer_api::graph` and
-//! `openinfer_api::cache`).
+//! Everything crosses the boundary as JSON strings: graphs, cache specs (`openinfer_api::graph`,
+//! `openinfer_api::cache`) and the archive that holds them with the engine's config tree
+//! (`openinfer_core::config`).
 
 mod engine;
 mod serve;
@@ -12,6 +13,7 @@ use pyo3::prelude::*;
 
 use openinfer_core::api::cache::CacheSpec;
 use openinfer_core::api::graph::{Bindings, Graph};
+use openinfer_core::api::registry::Registry;
 use openinfer_core::api::weights::WeightManifest;
 use openinfer_core::engine::build::compile_ops;
 use openinfer_core::memory::plan_activations;
@@ -23,6 +25,23 @@ fn parse(json: &str) -> PyResult<Graph> {
 
 fn parse_cache(json: &str) -> PyResult<CacheSpec> {
     CacheSpec::from_json(json).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Parse an archive (the JSON `oi.Engine` describes; openinfer_core::config), fill in every
+/// default and check all that needs neither the GPU nor the checkpoint files. Returns the resolved
+/// archive as compact JSON. Raises ValueError "<path>: <message>".
+#[pyfunction]
+fn resolve_config(archive_json: &str) -> PyResult<String> {
+    serve::resolve_archive(archive_json).map_err(engine::value_err)
+}
+
+/// Every component registered in this build: a list of dicts (slot, extensible, name, doc, crate,
+/// defaults), sorted by slot, then name.
+#[pyfunction]
+fn list_components(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    let components = Registry::global().map_err(engine::value_err)?.components();
+    let json = serde_json::to_string(&components).expect("plain data");
+    py.import("json")?.call_method1("loads", (json,))
 }
 
 /// Parse and validate a graph, and with a cache spec, check every cache tensor against it.
@@ -106,11 +125,21 @@ fn plan_memory(
     Ok((plan.size, plan.lower_bound, slots, pairs))
 }
 
+#[cfg(feature = "pymodule")]
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    init_module(m)
+}
+
+/// Fill in `openinfer._core`. A distribution that links its own components calls this from its
+/// own `#[pymodule] fn _core` (with this crate's `pymodule` feature off).
+pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("CUDA", cfg!(feature = "cuda"))?;
-    m.add_class::<engine::Engine>()?;
+    m.add_class::<engine::LocalEngine>()?;
+    m.add("ARCHIVE_VERSION", openinfer_core::config::ARCHIVE_VERSION)?;
+    m.add_function(wrap_pyfunction!(resolve_config, m)?)?;
+    m.add_function(wrap_pyfunction!(list_components, m)?)?;
     m.add("GRAPH_VERSION", openinfer_core::api::graph::GRAPH_VERSION)?;
     m.add("CACHE_SPEC_VERSION", openinfer_core::api::cache::CACHE_SPEC_VERSION)?;
     m.add_function(wrap_pyfunction!(validate_graph, m)?)?;

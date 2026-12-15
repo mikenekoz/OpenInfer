@@ -3,6 +3,7 @@
 pub use openinfer_api as api;
 
 pub mod cache;
+pub mod config;
 pub mod device;
 pub mod engine;
 pub mod exec;

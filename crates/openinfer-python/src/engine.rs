@@ -2,19 +2,18 @@
 
 use std::fmt::Display;
 
+use openinfer_core::config::resolve;
 use openinfer_core::engine::device::ExecutorDevice;
 use openinfer_core::engine::{
-    build_engine, BuildConfig, BuildError, BuildReport, CheckpointPolicy, Engine as CoreEngine, EngineError, Finish,
-    NewRequest, Output, ReqId, Sampling,
+    build_engine, BuildError, BuildReport, Engine as CoreEngine, EngineError, Finish, NewRequest, Output, ReqId,
+    Sampling,
 };
-use openinfer_core::trace::{CaptureSpec, CaptureState, GpuDetail, TraceError};
+use openinfer_core::trace::{CaptureState, TraceError};
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use super::{parse, parse_cache, parse_manifest};
-
-fn value_err(e: impl Display) -> PyErr {
+pub(crate) fn value_err(e: impl Display) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
@@ -38,24 +37,34 @@ fn engine_err(e: EngineError) -> PyErr {
     }
 }
 
+fn closed() -> PyErr {
+    runtime_err("engine is closed")
+}
+
 type StepOutput = (ReqId, Option<u32>, Option<&'static str>);
 type DetailedStepOutput = (ReqId, Option<u32>, Option<&'static str>, Option<(f32, Vec<(u32, f32)>)>);
 
 #[pyclass(unsendable, module = "openinfer._core")]
-pub struct Engine {
-    engine: CoreEngine<ExecutorDevice>,
+pub struct LocalEngine {
+    /// `None` once closed.
+    engine: Option<CoreEngine<ExecutorDevice>>,
     now: u64,
     cancelled: Vec<Output>,
     report: BuildReport,
 }
 
-impl Engine {
+impl LocalEngine {
+    fn engine(&self) -> PyResult<&CoreEngine<ExecutorDevice>> {
+        self.engine.as_ref().ok_or_else(closed)
+    }
+
     fn advance(&mut self) -> PyResult<impl Iterator<Item = DetailedStepOutput> + '_> {
+        let engine = self.engine.as_mut().ok_or_else(closed)?;
         self.now += 1;
-        let outputs = self.engine.step(self.now).map_err(engine_err)?;
+        let outputs = engine.step(self.now).map_err(engine_err)?;
         // A round containing only preemption is progress. Two stalled rounds mean that no
         // pending request can advance.
-        if self.engine.pending() > 0 && self.engine.stalled_steps() >= 2 {
+        if engine.pending() > 0 && engine.stalled_steps() >= 2 {
             return Err(runtime_err("no pending request can advance within the cache budget"));
         }
         Ok(self.cancelled.drain(..).chain(outputs).map(|o| {
@@ -71,60 +80,27 @@ impl Engine {
 }
 
 #[pymethods]
-impl Engine {
+impl LocalEngine {
+    /// Resolve an archive and build its engine on the calling thread. A wrong archive fails before
+    /// the slow build.
     #[new]
-    #[pyo3(signature = (graph_json, cache_json, manifest_json, checkpoint, *, memory, max_seq_len,
-        max_tokens=2048, max_rows=64, decode_buckets=None, state_units=None, prefix_cache=true,
-        checkpoints_per_request=2, checkpoint_spacing=256, device=0, trace=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        graph_json: &str,
-        cache_json: &str,
-        manifest_json: &str,
-        checkpoint: &str,
-        memory: u64,
-        max_seq_len: u32,
-        max_tokens: u32,
-        max_rows: u32,
-        decode_buckets: Option<Vec<i64>>,
-        state_units: Option<u32>,
-        prefix_cache: bool,
-        checkpoints_per_request: u32,
-        checkpoint_spacing: u32,
-        device: u32,
-        trace: Option<&str>,
-    ) -> PyResult<Py<Self>> {
-        // a bad spec fails before the slow build
-        let trace = trace.map(CaptureSpec::from_json).transpose().map_err(value_err)?;
-        let cfg = BuildConfig {
-            graph: parse(graph_json)?,
-            cache: parse_cache(cache_json)?,
-            manifest: parse_manifest(manifest_json)?,
-            checkpoint: checkpoint.into(),
-            memory,
-            max_seq_len,
-            max_tokens,
-            max_rows,
-            decode_buckets,
-            state_units,
-            prefix_cache,
-            checkpoint_policy: CheckpointPolicy {
-                max_per_request: checkpoints_per_request,
-                min_spacing: checkpoint_spacing,
-            },
-            device,
-            // the startup capture's detail is prepared; step always is
-            gpu_timing: trace.as_ref().map_or(GpuDetail::Step, |t| t.gpu.max(GpuDetail::Step)),
-        };
+    #[pyo3(signature = (archive_json, *, device=0))]
+    fn new(py: Python<'_>, archive_json: &str, device: u32) -> PyResult<Py<Self>> {
+        let resolved = resolve(archive_json).map_err(value_err)?;
         // detach runs on this same thread; only the Python handle leaves the closure.
         py.detach(move || {
-            let (mut engine, report) = build_engine(cfg).map_err(build_err)?;
+            let trace = resolved.trace.clone();
+            let (mut engine, report) = build_engine(resolved, device).map_err(build_err)?;
             if let Some(spec) = &trace {
                 engine.arm(spec).map_err(engine_err)?;
             }
-            Python::attach(|py| Py::new(py, Self { engine, now: 0, cancelled: Vec::new(), report }))
+            Python::attach(|py| Py::new(py, Self { engine: Some(engine), now: 0, cancelled: Vec::new(), report }))
         })
+    }
+
+    /// Free the engine now (its device memory included); later calls fail. Closing twice is fine.
+    fn close(&mut self) {
+        self.engine = None;
     }
 
     #[pyo3(signature = (prompt, max_new_tokens, stop=Vec::new(), priority=0, *,
@@ -144,10 +120,11 @@ impl Engine {
         top_logprobs: Option<u32>,
         checkpoint_hints: Vec<u32>,
     ) -> PyResult<ReqId> {
+        let engine = self.engine.as_mut().ok_or_else(closed)?;
         self.now += 1;
         let sampling = Sampling { temperature, top_p, top_k, min_p, seed, top_logprobs };
         let req = NewRequest { prompt, max_new_tokens, stop_tokens: stop, priority, sampling, trace_id: None };
-        self.engine.submit_with_checkpoint_hints(req, checkpoint_hints, self.now).map_err(engine_err)
+        engine.submit_with_checkpoint_hints(req, checkpoint_hints, self.now).map_err(engine_err)
     }
 
     fn step(&mut self) -> PyResult<Vec<StepOutput>> {
@@ -159,18 +136,19 @@ impl Engine {
     }
 
     fn cancel(&mut self, req: ReqId) -> PyResult<()> {
+        let engine = self.engine.as_mut().ok_or_else(closed)?;
         self.now += 1;
-        self.cancelled.push(self.engine.cancel(req, self.now).map_err(engine_err)?);
+        self.cancelled.push(engine.cancel(req, self.now).map_err(engine_err)?);
         Ok(())
     }
 
-    fn pending(&self) -> usize {
-        self.engine.pending()
+    fn pending(&self) -> PyResult<usize> {
+        Ok(self.engine()?.pending())
     }
 
     /// The capture armed at construction: None without one.
     fn trace_status<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let Some(status) = self.engine.trace_status() else { return Ok(None) };
+        let Some(status) = self.engine()?.trace_status() else { return Ok(None) };
         let d = PyDict::new(py);
         d.set_item("path", status.path.to_string_lossy())?;
         let state = match status.state {
@@ -194,19 +172,21 @@ impl Engine {
 
     /// Close the capture now; the file is complete when this returns.
     fn stop_trace(&mut self) -> PyResult<()> {
-        let status = self.engine.trace_status().ok_or_else(|| value_err("this engine has no capture"))?;
-        self.engine.disarm(status.id).map_err(engine_err)
+        let engine = self.engine.as_mut().ok_or_else(closed)?;
+        let status = engine.trace_status().ok_or_else(|| value_err("this engine has no capture"))?;
+        engine.disarm(status.id).map_err(engine_err)
     }
 
     fn last_outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let outputs = PyDict::new(py);
-        for (name, out) in self.engine.device().last_outputs() {
+        for (name, out) in self.engine()?.device().last_outputs() {
             outputs.set_item(name, (&out.shape, out.dtype.name(), PyBytes::new(py, &out.bytes)))?;
         }
         Ok(outputs)
     }
 
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let engine = self.engine()?;
         let info = PyDict::new(py);
         info.set_item("weight_bytes", self.report.weight_bytes)?;
         info.set_item("activation_bytes", self.report.activation_bytes)?;
@@ -224,10 +204,10 @@ impl Engine {
         report.set_item("bytes", self.report.load.bytes)?;
         report.set_item("unused", &self.report.load.unused)?;
         info.set_item("load_report", report)?;
-        let stats = self.engine.device().executor().stats();
+        let stats = engine.device().executor().stats();
         info.set_item("graph_steps", stats.graph_steps)?;
         info.set_item("eager_steps", stats.eager_steps)?;
-        let stats = self.engine.stats();
+        let stats = engine.stats();
         info.set_item("checkpoints_requested", stats.checkpoints_requested)?;
         info.set_item("checkpoints_reserved", stats.checkpoints_reserved)?;
         info.set_item("checkpoints_dropped", stats.checkpoints_dropped)?;

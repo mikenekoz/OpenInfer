@@ -506,12 +506,12 @@ fn checkpoint_policy_limits_are_configurable() {
         at(place_checkpoints(&policy, 64, resume, 0, prompt, hints, &[]))
     };
     // closer spacing: a sibling resuming at 448 keeps its tail at 512
-    let close = CheckpointPolicy { max_per_request: 2, min_spacing: 64 };
+    let close = CheckpointPolicy { per_request: 2, spacing: 64 };
     assert_eq!(place(close, 448, 528, &[508]), vec![512]);
     // more per request: a long prompt keeps every hint
-    let many = CheckpointPolicy { max_per_request: 4, min_spacing: 256 };
+    let many = CheckpointPolicy { per_request: 4, spacing: 256 };
     assert_eq!(place(many, 0, 2000, &[300, 700, 1100]), vec![256, 640, 1088, 1984]);
     // none: nothing is placed
-    let none = CheckpointPolicy { max_per_request: 0, min_spacing: 256 };
+    let none = CheckpointPolicy { per_request: 0, spacing: 256 };
     assert_eq!(place(none, 0, 2000, &[300]), Vec::<u32>::new());
 }

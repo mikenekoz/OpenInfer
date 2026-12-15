@@ -819,7 +819,7 @@ fn engine_batches_and_caches_like_single_requests() {
     use openinfer_core::cache::resume::StateRestore;
     use openinfer_core::cache::CachePools;
     use openinfer_core::engine::device::ExecutorDevice;
-    use openinfer_core::engine::sched::Limits;
+    use openinfer_core::engine::sched::{Limits, SplitScheduler};
     use openinfer_core::engine::{CheckpointPolicy, Engine, EngineConfig, NewRequest};
     use openinfer_core::exec::{ExecConfig, Executor};
     use openinfer_core::graph::resolve_ops;
@@ -886,19 +886,19 @@ fn engine_batches_and_caches_like_single_requests() {
         let w = exec.weight("embed").unwrap();
         unsafe { backend::memcpy(w.ptr(), embed.as_ptr() as u64, (H * H * 4) as u64).unwrap() };
         let index: Box<dyn PrefixIndex> = if cache { Box::new(HashIndex::new()) } else { Box::new(NoneIndex) };
-        let kv = KvManager::new(&pools, StateRestore::FromCheckpoint { every: 16 }, index).unwrap();
+        let restore = StateRestore::FromCheckpoint { every: 16 };
+        let kv = KvManager::new(&pools, restore, index, CheckpointPolicy::default()).unwrap();
         let cfg = EngineConfig {
             limits: Limits { max_tokens: 256, max_rows: 8 },
             vocab_size: H as u32,
             max_seq_len: (M * BS) as u32,
-            decode_streak: 3,
             namespace: NamespaceKey([3; 32]),
-            checkpoints: CheckpointPolicy::default(),
         };
         let tracer = openinfer_api::trace::Tracer::new();
         Engine::new(
             cfg,
             kv,
+            SplitScheduler::new(3),
             ExecutorDevice::new(exec, tracer.clone(), openinfer_core::trace::GpuDetail::Step).unwrap(),
             tracer,
         )

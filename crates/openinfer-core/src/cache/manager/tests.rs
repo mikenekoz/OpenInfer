@@ -25,7 +25,7 @@ fn pools(state: bool, kv_units: u64) -> CachePools {
 
 fn manager(state: bool, index: Box<dyn PrefixIndex>) -> KvManager {
     let restore = StateRestore::FromCheckpoint { every: 32 };
-    KvManager::new(&pools(state, 12), restore, index).unwrap()
+    KvManager::new(&pools(state, 12), restore, index, CheckpointPolicy::default()).unwrap()
 }
 
 /// A request whose first `n` tokens are 0, 1, 2, ... (plus `tail` after them).
@@ -221,7 +221,7 @@ fn manager_with(groups: Vec<serde_json::Value>, restore: StateRestore) -> KvMana
     let spec = CacheSpec::from_json(&spec.to_string()).unwrap();
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let pools = CachePools::carve(&arena, spec, &units).unwrap();
-    KvManager::new(&pools, restore, Box::new(HashIndex::new())).unwrap()
+    KvManager::new(&pools, restore, Box::new(HashIndex::new()), CheckpointPolicy::default()).unwrap()
 }
 
 fn paged(name: &str, block_size: u32) -> serde_json::Value {

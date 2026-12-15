@@ -27,6 +27,35 @@ use super::resume::{
 };
 use super::{BlockError, BlockStore, CachePools, UnitId, UnitState};
 
+/// How many state checkpoints a request may add and how far apart (docs/design.md 7.4.6; the
+/// trade-offs and what to tune are in docs/state-checkpoints.md). One checkpoint is a whole
+/// state unit (tens of MiB for a hybrid model), so these trade State-pool space for how deep a
+/// later request can resume. The `checkpoints` parameter of the `kv_manager` component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointPolicy {
+    /// New checkpoints per request over its lifetime (0: none).
+    #[serde(default = "default_per_request")]
+    pub per_request: u32,
+    /// Tokens between any two of a request's checkpoints, including the one it resumed from.
+    #[serde(default = "default_spacing")]
+    pub spacing: u32,
+}
+
+fn default_per_request() -> u32 {
+    2
+}
+
+fn default_spacing() -> u32 {
+    256
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self { per_request: default_per_request(), spacing: default_spacing() }
+    }
+}
+
 /// Logical time, from the caller's event stream.
 pub type Tick = u64;
 
@@ -128,6 +157,7 @@ pub struct KvManager {
     rules: RestoreRules,
     stores: Vec<BlockStore>,
     index: Box<dyn PrefixIndex>,
+    checkpoints: CheckpointPolicy,
     slots: Vec<Slot>,
     free_slots: Vec<u32>,
     /// Every unit attached to a boundary.
@@ -137,8 +167,14 @@ pub struct KvManager {
 }
 
 impl KvManager {
-    /// Bookkeeping for `pools`' units under `restore`, matched by `index`.
-    pub fn new(pools: &CachePools, restore: StateRestore, index: Box<dyn PrefixIndex>) -> Result<Self, CacheError> {
+    /// Bookkeeping for `pools`' units under `restore`, matched by `index`; requests add state
+    /// checkpoints as `checkpoints` allows.
+    pub fn new(
+        pools: &CachePools,
+        restore: StateRestore,
+        index: Box<dyn PrefixIndex>,
+        checkpoints: CheckpointPolicy,
+    ) -> Result<Self, CacheError> {
         let spec = pools.spec().clone();
         let rules = RestoreRules::new(&spec, restore)?;
         let stores = pools.pools().iter().map(|p| p.store()).collect();
@@ -147,6 +183,7 @@ impl KvManager {
             rules,
             stores,
             index,
+            checkpoints,
             slots: Vec::new(),
             free_slots: Vec::new(),
             cached: HashSet::new(),
@@ -161,6 +198,10 @@ impl KvManager {
 
     pub fn rules(&self) -> &RestoreRules {
         &self.rules
+    }
+
+    pub fn checkpoint_policy(&self) -> &CheckpointPolicy {
+        &self.checkpoints
     }
 
     /// Whether request paths must compute block keys for the index.

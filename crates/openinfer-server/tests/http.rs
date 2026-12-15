@@ -14,7 +14,8 @@ use openinfer_core::api::{cache::CacheSpec, graph::Bindings, prefix::NamespaceKe
 use openinfer_core::cache::{index::NoneIndex, manager::KvManager, resume::StateRestore, CachePools};
 use openinfer_core::device::DeviceArena;
 use openinfer_core::engine::lower::{HostInput, Lowered, CU_SEQLENS_Q, TOKEN_IDS};
-use openinfer_core::engine::{sched::Limits, CheckpointPolicy, Device, Engine, EngineConfig, EngineError, StepResult};
+use openinfer_core::engine::sched::{Limits, SplitScheduler};
+use openinfer_core::engine::{CheckpointPolicy, Device, Engine, EngineConfig, EngineError, StepResult};
 use openinfer_core::trace::{CaptureSpec, GpuDetail, Window};
 use openinfer_server::http::{ServeConfig, Server};
 use openinfer_server::protocol::SamplingDefaults;
@@ -103,16 +104,16 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>, capture: Option<Captu
         let spec = CacheSpec::from_json(&spec.to_string()).unwrap();
         let arena = DeviceArena::with_capacity(0, 1 << 16).unwrap();
         let pools = CachePools::carve(&arena, spec, &[u64::from(MAX_SEQ_LEN / BLOCK + 1)]).unwrap();
-        let kv = KvManager::new(&pools, StateRestore::FromCheckpoint { every: BLOCK }, Box::new(NoneIndex)).unwrap();
+        let restore = StateRestore::FromCheckpoint { every: BLOCK };
+        let kv = KvManager::new(&pools, restore, Box::new(NoneIndex), CheckpointPolicy::default()).unwrap();
         let cfg = EngineConfig {
             limits: Limits { max_tokens: MAX_SEQ_LEN, max_rows: 1 },
             vocab_size,
             max_seq_len: MAX_SEQ_LEN,
-            decode_streak: 4,
             namespace: NamespaceKey([0; 32]),
-            checkpoints: CheckpointPolicy::default(),
         };
-        let mut engine = Engine::new(cfg, kv, device, Tracer::new()).map_err(|e| e.to_string())?;
+        let sched = SplitScheduler::new(4);
+        let mut engine = Engine::new(cfg, kv, sched, device, Tracer::new()).map_err(|e| e.to_string())?;
         if let Some(spec) = capture {
             engine.arm(&spec).map_err(|e| e.to_string())?;
         }

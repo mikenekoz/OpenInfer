@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
-use openinfer_api::cache::GroupId;
+use openinfer_api::cache::{CacheSpec, GroupId};
 use openinfer_api::graph::Bindings;
 use openinfer_api::prefix::{NamespaceKey, Pos, RequestPath};
 use openinfer_api::trace::{self, intern_site, IntoArg, Site, SiteKind, Tag, Tracer, Track};
@@ -24,12 +24,12 @@ use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_
 
 use super::lower::{cache_input, lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, StateLayout};
 use super::sched::{
-    place_checkpoints, Checkpoint, CheckpointPolicy, Decision, Event, GroupBudget, Limits, ReqStatus, ReqView, Row,
-    SplitScheduler, StepPlan, TimedEvent, View,
+    place_checkpoints, Checkpoint, Decision, Event, GroupBudget, Limits, ReqStatus, ReqView, Row, SplitScheduler,
+    StepPlan, TimedEvent, View,
 };
 use super::ReqId;
 use crate::cache::manager::{CacheError, CheckpointOutcome, KvManager, PublishOutcome, Published, Tick};
-use crate::cache::resume::{GroupResume, GroupRule, Recipe, ReplayBase, StateRestore};
+use crate::cache::resume::{GroupResume, GroupRule, Recipe, ReplayBase, RestoreRules, StateRestore};
 use crate::cache::{Lease, UnitId, UnitState};
 use crate::trace::{Capture, CaptureId, CaptureSpec, CaptureState, CaptureStatus, GpuDetail, TraceError};
 
@@ -148,12 +148,8 @@ pub struct EngineConfig {
     pub max_seq_len: u32,
     /// Sampled token ids must be below this bound.
     pub vocab_size: u32,
-    /// Decode steps in a row before waiting requests get a chance.
-    pub decode_streak: u32,
     /// The namespace of every request's prefix keys.
     pub namespace: NamespaceKey,
-    /// Where requests add state checkpoints.
-    pub checkpoints: CheckpointPolicy,
 }
 
 /// Per-request sampler inputs. The default uses greedy decoding.
@@ -275,11 +271,11 @@ struct Request {
 }
 
 impl Request {
-    fn placement(&self, policy: &CheckpointPolicy, kv: &KvManager, recipe: &Recipe) -> Vec<Checkpoint> {
+    fn placement(&self, kv: &KvManager, recipe: &Recipe) -> Vec<Checkpoint> {
         if let Some(stride) = kv.rules().checkpoint_stride().filter(|_| kv.prefix_cache_enabled()) {
             let prompt_len = self.path.len() - self.generated;
             place_checkpoints(
-                policy,
+                kv.checkpoint_policy(),
                 stride,
                 recipe.len,
                 recipe.kv_match,
@@ -381,49 +377,68 @@ fn finish_index(f: Finish) -> usize {
     }
 }
 
+/// The cache groups a step carries, checked against what the graph has: each paged group needs a
+/// block table wide enough for `max_seq_len` tokens, each state group that keeps checkpoints a
+/// `ckpt_slots` input. Shared by [`Engine::new`] and the `kv_manager` component's validation (which
+/// runs before anything is built).
+pub(crate) fn cache_layout(
+    spec: &CacheSpec,
+    rules: &RestoreRules,
+    max_seq_len: u32,
+    has_input: impl Fn(&str) -> bool,
+    block_table_width: impl Fn(&str) -> Option<u32>,
+) -> Result<(Vec<PagedLayout>, Vec<StateLayout>), EngineError> {
+    if rules.restore() == StateRestore::Replay {
+        return Err(EngineError::Config("Replay restore is not supported yet".into()));
+    }
+    let (mut paged, mut state) = (Vec::new(), Vec::new());
+    for (g, rule) in rules.groups().iter().enumerate() {
+        let name = spec.groups()[g].name.clone();
+        match *rule {
+            GroupRule::Pages { block_size, .. } => {
+                let max_blocks = block_table_width(&name)
+                    .ok_or_else(|| EngineError::Config(format!("the graph has no block table for group {name:?}")))?;
+                if u64::from(max_blocks) * u64::from(block_size) < u64::from(max_seq_len) {
+                    return Err(EngineError::Config(format!(
+                        "group {name:?}: {max_blocks} blocks of {block_size} tokens cannot hold {max_seq_len} tokens"
+                    )));
+                }
+                paged.push(PagedLayout { group: g, name, block_size, max_blocks });
+            }
+            GroupRule::Checkpoint => {
+                if !has_input(&cache_input(&name, "ckpt_slots")) {
+                    return Err(EngineError::Config(format!("the graph has no ckpt_slots for group {name:?}")));
+                }
+                state.push(StateLayout { group: g, name });
+            }
+            _ => {}
+        }
+    }
+    Ok((paged, state))
+}
+
 impl<D: Device> Engine<D> {
     /// `tracer` is shared with the engine's components (the device's, the server's).
-    pub fn new(cfg: EngineConfig, kv: KvManager, device: D, tracer: Tracer) -> Result<Self, EngineError> {
-        let rules = kv.rules();
-        if rules.restore() == StateRestore::Replay {
-            return Err(EngineError::Config("Replay restore is not supported yet".into()));
-        }
-        let spec = kv.spec();
+    pub fn new(
+        cfg: EngineConfig,
+        kv: KvManager,
+        sched: SplitScheduler,
+        device: D,
+        tracer: Tracer,
+    ) -> Result<Self, EngineError> {
         if cfg.vocab_size == 0 {
             return Err(EngineError::Config("vocab_size must be positive".into()));
         }
+        let spec = kv.spec();
+        let (paged, state) = cache_layout(
+            spec,
+            kv.rules(),
+            cfg.max_seq_len,
+            |name| device.has_input(name),
+            |group| device.block_table_width(group),
+        )?;
         let caps = device.capabilities();
-        let mut layout = Layout {
-            paged: Vec::new(),
-            state: Vec::new(),
-            sampling: caps.sampling,
-            logprobs: caps.max_top_logprobs.is_some(),
-        };
-        for (g, rule) in rules.groups().iter().enumerate() {
-            let name = spec.groups()[g].name.clone();
-            match *rule {
-                GroupRule::Pages { block_size, .. } => {
-                    let max_blocks = device.block_table_width(&name).ok_or_else(|| {
-                        EngineError::Config(format!("the graph has no block table for group {name:?}"))
-                    })?;
-                    if max_blocks * block_size < cfg.max_seq_len {
-                        return Err(EngineError::Config(format!(
-                            "group {name:?}: {max_blocks} blocks of {block_size} tokens cannot hold {} tokens",
-                            cfg.max_seq_len
-                        )));
-                    }
-                    layout.paged.push(PagedLayout { group: g, name, block_size, max_blocks });
-                }
-                GroupRule::Checkpoint => {
-                    if !device.has_input(&cache_input(&name, "ckpt_slots")) {
-                        return Err(EngineError::Config(format!("the graph has no ckpt_slots for group {name:?}")));
-                    }
-                    layout.state.push(StateLayout { group: g, name });
-                }
-                _ => {}
-            }
-        }
-        let sched = SplitScheduler::new(cfg.decode_streak);
+        let layout = Layout { paged, state, sampling: caps.sampling, logprobs: caps.max_top_logprobs.is_some() };
         let group_tags = spec.groups().iter().map(|g| tracer.tag(&g.name)).collect();
         let finish_tags = ["stop", "length", "cancelled", "error"].map(|f| tracer.tag(f));
         Ok(Self {
@@ -916,7 +931,7 @@ impl<D: Device> Engine<D> {
                 GroupResume::Replay { .. } => unreachable!("Replay is rejected at construction"),
             }
         }
-        req.checkpoints = req.placement(&self.cfg.checkpoints, &self.kv, &plan.recipe);
+        req.checkpoints = req.placement(&self.kv, &plan.recipe);
         req.committed = plan.recipe.len;
         req.status = ReqStatus::Running;
         let lost = self
@@ -1288,7 +1303,7 @@ impl View for EngineView<'_> {
             return (req.committed, req.checkpoints.clone());
         }
         let recipe = self.kv.probe(&req.path.path(), req.path.len() - 1, ReplayBase::Initial);
-        (recipe.len, req.placement(&self.cfg.checkpoints, self.kv, &recipe))
+        (recipe.len, req.placement(self.kv, &recipe))
     }
 
     /// New units, plus, for admissions, the cached prefix units only the cache holds now:

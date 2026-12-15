@@ -13,6 +13,7 @@ use serde_json::json;
 
 use super::*;
 use crate::cache::index::{HashIndex, NoneIndex};
+use crate::cache::manager::CheckpointPolicy;
 use crate::cache::CachePools;
 use crate::device::DeviceArena;
 use crate::engine::lower::{
@@ -237,15 +238,13 @@ fn test_engine(
     let pools = CachePools::carve(&arena, spec, units).unwrap();
     let index: Box<dyn openinfer_api::prefix::PrefixIndex> =
         if cache { Box::new(HashIndex::new()) } else { Box::new(NoneIndex) };
-    let kv =
-        KvManager::new(&pools, StateRestore::FromCheckpoint { every: layout.checkpoint_align * 2 }, index).unwrap();
+    let restore = StateRestore::FromCheckpoint { every: layout.checkpoint_align * 2 };
+    let kv = KvManager::new(&pools, restore, index, CheckpointPolicy::default()).unwrap();
     let cfg = EngineConfig {
         vocab_size: VOCAB as u32,
         limits: Limits { max_tokens, max_rows: 8 },
         max_seq_len: layout.max_seq_len,
-        decode_streak: 4,
         namespace: NamespaceKey([1; 32]),
-        checkpoints: CheckpointPolicy::default(),
     };
     let device = RefDevice {
         caps,
@@ -257,7 +256,7 @@ fn test_engine(
         fail_after_writes: false,
         gpu: GpuDetail::None,
     };
-    Engine::new(cfg, kv, device, Tracer::new()).unwrap()
+    Engine::new(cfg, kv, SplitScheduler::new(4), device, Tracer::new()).unwrap()
 }
 
 fn request(prompt: &[u32], n: u32) -> NewRequest {

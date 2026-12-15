@@ -281,15 +281,7 @@ impl ExecutorDevice {
             )));
         }
         let detail = (gpu_timing >= GpuDetail::Layer).then(|| DetailPlan::new(graph, gpu_timing, &tracer));
-        let capabilities = sampler_capabilities(graph)?;
-        for (name, id) in graph.inputs() {
-            if name.starts_with("oi.cache.") && name.ends_with(".ckpt_slots") {
-                let input = &graph.tensors()[id];
-                if input.dtype != DType::I32 || input.shape != [Expr::Sym(Sym::T)] {
-                    return Err(EngineError::Config(format!("{name:?} must be i32 with symbolic shape [T]")));
-                }
-            }
-        }
+        let capabilities = check_graph(graph)?;
         let input_names = graph.inputs().map(|(name, _)| name.to_owned()).collect();
         let debug_outputs = graph
             .outputs()
@@ -322,6 +314,28 @@ impl ExecutorDevice {
     pub fn last_outputs(&self) -> &BTreeMap<String, HostOutput> {
         &self.last_outputs
     }
+}
+
+/// Check what an executor-backed engine needs from a graph, without building anything: it
+/// outputs `oi.next_ids`, takes only framework-defined inputs (a `ckpt_slots` input is i32 of
+/// shape `[T]`), and its sampler and logprob packs are complete. Returns what it can sample.
+pub fn check_graph(graph: &Graph) -> Result<DeviceCapabilities, EngineError> {
+    for (name, id) in graph.inputs() {
+        if name.starts_with("oi.cache.") && name.ends_with(".ckpt_slots") {
+            let input = &graph.tensors()[id];
+            if input.dtype != DType::I32 || input.shape != [Expr::Sym(Sym::T)] {
+                return Err(EngineError::Config(format!("{name:?} must be i32 with symbolic shape [T]")));
+            }
+        }
+    }
+    sampler_capabilities(graph)
+}
+
+/// The width (`M`) of the block table input of paged group `group`, if the graph has one.
+pub fn graph_block_table_width(graph: &Graph, group: &str) -> Option<u32> {
+    let name = cache_input(group, "block_table");
+    let (_, id) = graph.inputs().find(|(n, _)| *n == name)?;
+    graph.tensors()[id].shape.get(1)?.eval(&Bindings::default()).ok().and_then(|w| u32::try_from(w).ok())
 }
 
 /// Validate each pack as a unit. Compare the batch expression itself so that [T] cannot
@@ -393,10 +407,7 @@ impl Device for ExecutorDevice {
     }
 
     fn block_table_width(&self, group: &str) -> Option<u32> {
-        let name = cache_input(group, "block_table");
-        let (_, id) = self.exec.graph().inputs().find(|(n, _)| *n == name)?;
-        let shape = &self.exec.graph().tensors()[id].shape;
-        shape.get(1)?.eval(&Bindings::default()).ok().map(|w| w as u32)
+        graph_block_table_width(self.exec.graph(), group)
     }
 
     fn decode_bucket(&self, rows: u32) -> Option<Bindings> {

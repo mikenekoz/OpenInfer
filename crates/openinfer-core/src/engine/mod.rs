@@ -5,9 +5,11 @@
 //! - [`lower`]: from resolved rows to the framework-defined graph inputs, with bucket padding.
 //! - [`Engine`]: requests, validation, admission, allocation, commit; [`device`]: running lowered
 //!   steps on an [`crate::exec::Executor`].
-//! - [`build_engine`]: construct an executor-backed engine on its device thread.
+//! - [`build_engine`]: construct an executor-backed engine on its device thread (the factory of
+//!   the config tree's root); [`components`]: the built-in components and their slots.
 
 pub mod build;
+pub mod components;
 mod core;
 pub mod device;
 pub mod lower;
@@ -17,7 +19,7 @@ pub use self::core::{
     Device, DeviceCapabilities, Engine, EngineConfig, EngineError, EngineStats, Finish, NewRequest, Output, Sampling,
     StepResult, TokenLogprobs, TopLogprobs,
 };
-pub use build::{build_engine, BuildConfig, BuildError, BuildReport};
+pub use build::{build_engine, BuildError, BuildReport};
 pub use sched::CheckpointPolicy;
 
 /// A request, numbered by the engine in arrival order.
