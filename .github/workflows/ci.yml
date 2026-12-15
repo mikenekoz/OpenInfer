@@ -1,0 +1,147 @@
+# OpenInfer CI: checks Rust formatting, clippy (-D warnings), CPU workspace tests (with the
+# Qwen3.5-4B tokenizer), the Python extension build and pytest suite, and compilation/clippy
+# of the `cuda` feature against CUDA 13.0 headers and libcudart.
+#
+# Does NOT run GPU tests or model-weight tests: GitHub-hosted runners have no GPU, so GPU
+# tests run on the GPU machine by hand, and weight-dependent tests skip without checkpoints.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # tokenizer, template and HTTP tests read these files (no weights); pinned to one revision
+  OPENINFER_QWEN3_5_4B: /home/runner/.cache/openinfer/Qwen3.5-4B
+  QWEN3_5_4B_REVISION: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cache Qwen3.5-4B tokenizer
+        id: tokenizer-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.OPENINFER_QWEN3_5_4B }}
+          key: qwen3.5-4b-tokenizer-${{ env.QWEN3_5_4B_REVISION }}
+
+      - name: Fetch Qwen3.5-4B tokenizer
+        if: steps.tokenizer-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$OPENINFER_QWEN3_5_4B"
+          for file in tokenizer.json tokenizer_config.json chat_template.jinja config.json; do
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/$QWEN3_5_4B_REVISION/$file" \
+              -o "$OPENINFER_QWEN3_5_4B/$file"
+          done
+
+      - name: Run tests
+        run: cargo test --workspace
+
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Cache Qwen3.5-4B tokenizer
+        id: tokenizer-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.OPENINFER_QWEN3_5_4B }}
+          key: qwen3.5-4b-tokenizer-${{ env.QWEN3_5_4B_REVISION }}
+
+      - name: Fetch Qwen3.5-4B tokenizer
+        if: steps.tokenizer-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$OPENINFER_QWEN3_5_4B"
+          for file in tokenizer.json tokenizer_config.json chat_template.jinja config.json; do
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/$QWEN3_5_4B_REVISION/$file" \
+              -o "$OPENINFER_QWEN3_5_4B/$file"
+          done
+
+      - name: Build extension and run Python tests
+        run: ./scripts/test-python.sh
+
+  cuda-build:
+    name: CUDA build
+    # the NVIDIA apt repository below is the Ubuntu 24.04 one
+    runs-on: ubuntu-24.04
+    env:
+      CUDA_HOME: /usr/local/cuda-13.0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install CUDA 13.0 runtime headers and libcudart
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb \
+            -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-cudart-dev-13-0 \
+            cuda-crt-13-0 \
+            cuda-cccl-13-0
+
+      - name: Run clippy (cuda)
+        run: cargo clippy --workspace --all-targets --features openinfer-core/cuda -- -D warnings
+
+      - name: Compile and link (cuda)
+        run: cargo build --workspace --all-targets --features openinfer-core/cuda
