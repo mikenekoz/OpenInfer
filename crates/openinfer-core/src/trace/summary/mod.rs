@@ -85,7 +85,7 @@ pub struct Summary {
     pub detail: Option<Detail>,
     /// `None` without engine request events (the `request` category off).
     pub requests: Option<Requests>,
-    /// `None` without server events (`oi.Engine` rather than `oi.serve`, or `server` off).
+    /// `None` without server events (an in-process engine, or `server` off).
     pub server: Option<Server>,
     pub counters: Counters,
 }
@@ -342,7 +342,7 @@ pub struct Incomplete {
     pub middle_only: u64,
 }
 
-/// Requests seen by the HTTP server (`http.*`, only under `oi.serve`). Same rule: a metric uses the
+/// Requests seen by the HTTP server (`http.*`, only when serving). Same rule: a metric uses the
 /// requests whose own two events are in the window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Server {

@@ -1,6 +1,7 @@
 //! The serving worker (`python -m openinfer._worker`, started by `oi.Engine.serve`): resolves the
 //! archive the main process wrote, builds the engine and serves HTTP until SIGINT / SIGTERM.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,10 +30,10 @@ struct ServeSpec {
     model: Option<String>,
     /// Over the checkpoint's `generation_config.json`, under the request.
     #[serde(default)]
-    sampling_defaults: Map<String, Value>,
+    sampling_defaults: Sampling,
     /// Requests in flight at once; more get HTTP 503.
     #[serde(default = "default_max_pending")]
-    max_pending: usize,
+    max_pending: NonZeroUsize,
     /// Seconds per request.
     #[serde(default = "default_timeout")]
     timeout: f64,
@@ -46,12 +47,37 @@ fn default_port() -> u16 {
     8000
 }
 
-fn default_max_pending() -> usize {
-    256
+fn default_max_pending() -> NonZeroUsize {
+    NonZeroUsize::new(256).expect("not zero")
 }
 
 fn default_timeout() -> f64 {
     600.0
+}
+
+/// Sampling parameters someone chose; the others are left to the next source.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sampling {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
+}
+
+impl Sampling {
+    fn over(&self, d: SamplingDefaults) -> SamplingDefaults {
+        SamplingDefaults {
+            temperature: self.temperature.map_or(d.temperature, |v| v as f32),
+            top_p: self.top_p.map_or(d.top_p, |v| v as f32),
+            top_k: self.top_k.unwrap_or(d.top_k),
+            min_p: self.min_p.map_or(d.min_p, |v| v as f32),
+        }
+    }
 }
 
 impl ServeSpec {
@@ -63,15 +89,8 @@ impl ServeSpec {
             let path = if e.path.is_empty() { "serve".to_owned() } else { format!("serve.{}", e.path) };
             at(&path, e.message)
         })?;
-        for (key, v) in &spec.sampling_defaults {
-            let path = format!("serve.sampling_defaults.{key}");
-            if !["temperature", "top_p", "top_k", "min_p"].contains(&key.as_str()) {
-                return Err(at(&path, "unknown key (temperature, top_p, top_k, min_p)".into()));
-            }
-            if !v.is_number() {
-                return Err(at(&path, format!("must be a number, got {v}")));
-            }
-        }
+        let sampling = spec.sampling_defaults.over(SamplingDefaults::default());
+        sampling.validate().map_err(|(field, message)| at(&format!("serve.sampling_defaults.{field}"), message))?;
         spec.timeout().ok_or_else(|| {
             at("serve.timeout", format!("must be a positive number of seconds, got {}", spec.timeout))
         })?;
@@ -115,7 +134,7 @@ pub fn serve_worker(py: Python<'_>, archive_json: &str, parent_pid: Option<u32>,
         port: s.port,
         checkpoint,
         max_seq_len: resolved.archive.engine.max_seq_len,
-        max_pending: s.max_pending,
+        max_pending: s.max_pending.get(),
     };
     py.detach(move || {
         serve(serve_cfg, move || {
@@ -141,35 +160,24 @@ pub fn serve_worker(py: Python<'_>, archive_json: &str, parent_pid: Option<u32>,
 
 /// OpenAI's defaults, under the checkpoint's `generation_config.json`, under the archive's
 /// (checked by [`ServeSpec::parse`]).
-fn sampling_defaults(checkpoint: &Path, given: &Map<String, Value>) -> PyResult<SamplingDefaults> {
-    let mut d = SamplingDefaults::default();
+fn sampling_defaults(checkpoint: &Path, given: &Sampling) -> PyResult<SamplingDefaults> {
     let path = checkpoint.join("generation_config.json");
-    let generation: Map<String, Value> = match std::fs::read(&path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|e| PyValueError::new_err(format!("{}: {e}", path.display())))?
-        }
-        Err(_) => Map::new(),
-    };
-    for source in [&generation, given] {
-        let f = |key: &str| source.get(key).and_then(Value::as_f64);
-        if let Some(v) = f("temperature") {
-            d.temperature = v as f32;
-        }
-        if let Some(v) = f("top_p") {
-            d.top_p = v as f32;
-        }
-        if let Some(v) = f("top_k") {
-            d.top_k = v as i32;
-        }
-        if let Some(v) = f("min_p") {
-            d.min_p = v as f32;
-        }
-        if source.get("do_sample") == Some(&Value::Bool(false)) {
-            d.temperature = 0.0;
+    let file_err = |e: String| PyValueError::new_err(format!("{}: {e}", path.display()));
+    let mut defaults = SamplingDefaults::default();
+    if let Ok(bytes) = std::fs::read(&path) {
+        let mut file: Map<String, Value> = serde_json::from_slice(&bytes).map_err(|e| file_err(e.to_string()))?;
+        let greedy = file.get("do_sample") == Some(&Value::Bool(false));
+        file.retain(|key, _| ["temperature", "top_p", "top_k", "min_p"].contains(&key.as_str()));
+        let file: Sampling = serde_json::from_value(Value::Object(file)).map_err(|e| file_err(e.to_string()))?;
+        defaults = file.over(defaults);
+        if greedy {
+            defaults.temperature = 0.0;
         }
     }
-    d.validate().map_err(PyValueError::new_err)?;
-    Ok(d)
+    // what was given is checked already, so a value out of range here is the file's
+    let merged = given.over(defaults);
+    merged.validate().map_err(|(field, message)| file_err(format!("{field} {message}")))?;
+    Ok(merged)
 }
 
 /// The worker dies with the process that started it (Linux), even if that one was killed.

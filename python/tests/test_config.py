@@ -95,10 +95,22 @@ def test_save_and_load(describe, tmp_path):
     loaded.save(path, port=9200)
     assert oi.Engine.load(path).to_dict()["serve"] == {**saved, "port": 9200}
 
-    for bad, message in [({"prot": 1}, "serve.prot: unknown field"), ({"timeout": 0}, "serve.timeout: must be a positive"),
-                         ({"sampling_defaults": {"topp": 1}}, "serve.sampling_defaults.topp: unknown key")]:
-        with pytest.raises(ValueError, match=message):
+    for bad, message in [
+        ({"prot": 1}, "serve.prot: unknown field `prot`"),
+        ({"timeout": 0}, "serve.timeout: must be a positive number of seconds, got 0"),
+        ({"max_pending": 0}, "serve.max_pending: invalid value: integer `0`, expected a nonzero usize"),
+        ({"sampling_defaults": {"topp": 1}}, "serve.sampling_defaults.topp: unknown field `topp`"),
+        ({"sampling_defaults": {"temperature": -1.0}}, "serve.sampling_defaults.temperature: must be in [0, 2], got -1"),
+        ({"sampling_defaults": {"top_p": 0.0}}, "serve.sampling_defaults.top_p: must be in (0, 1], got 0"),
+        ({"sampling_defaults": {"min_p": 1.5}}, "serve.sampling_defaults.min_p: must be in [0, 1], got 1.5"),
+        ({"sampling_defaults": {"top_k": -2}}, "serve.sampling_defaults.top_k: must be at least -1, got -2"),
+        # not rounded or clamped to an i32
+        ({"sampling_defaults": {"top_k": 1.5}}, "serve.sampling_defaults.top_k: invalid type: floating point `1.5`"),
+        ({"sampling_defaults": {"top_k": 10**10}}, "serve.sampling_defaults.top_k: invalid value: integer `10000000000`"),
+    ]:
+        with pytest.raises(ValueError) as e:
             engine.save(path, **bad)
+        assert str(e.value).startswith(message)
 
     archive = engine.to_dict()
     path.write_text(json.dumps({**archive, "openinfer_version": "0.0.1"}))
@@ -119,6 +131,8 @@ def test_a_description_does_not_run(describe):
 @pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
 def test_closing_ends_a_local_engine(describe):
     engine = describe(executor=oi.Serial(decode_buckets=[]))
+    with pytest.raises(ValueError, match="device must be a GPU index"):
+        engine.start(device=-1)
     for _ in range(2):  # a description starts as often as needed
         with engine.start() as e:
             assert e.generate([[5, 6, 7]], 2) == [[3, 4]]
@@ -156,6 +170,9 @@ def test_serve_command(describe, tmp_path, monkeypatch, capsys):
     path.write_text(json.dumps(archive))
     assert cli.main(["serve", str(path)]) == 2
     assert capsys.readouterr().err.startswith("error: engine.kv.index: unknown component")
+    describe().save(path)
+    assert cli.main(["serve", str(path), "--device", "-1"]) == 2
+    assert capsys.readouterr().err == "error: device must be a GPU index, got -1\n"
     assert len(started) == 1
 
 

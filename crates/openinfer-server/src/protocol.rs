@@ -151,18 +151,23 @@ impl Default for SamplingDefaults {
 }
 
 impl SamplingDefaults {
-    /// The same ranges a request's own values must be in.
-    pub fn validate(&self) -> Result<(), String> {
-        let ok = (0.0..=2.0).contains(&self.temperature)
-            && self.top_p > 0.0
-            && self.top_p <= 1.0
-            && self.top_k >= -1
-            && (0.0..=1.0).contains(&self.min_p);
-        if ok {
-            Ok(())
-        } else {
-            Err(format!("sampling defaults out of range: {self:?}"))
+    /// The same ranges a request's own values must be in. The error is the first field out of
+    /// range and what is wrong with it.
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        let err = |field, range: &str, got: &dyn std::fmt::Display| Err((field, format!("must be {range}, got {got}")));
+        if !(0.0..=2.0).contains(&self.temperature) {
+            return err("temperature", "in [0, 2]", &self.temperature);
         }
+        if !(self.top_p > 0.0 && self.top_p <= 1.0) {
+            return err("top_p", "in (0, 1]", &self.top_p);
+        }
+        if self.top_k < -1 {
+            return err("top_k", "at least -1", &self.top_k);
+        }
+        if !(0.0..=1.0).contains(&self.min_p) {
+            return err("min_p", "in [0, 1]", &self.min_p);
+        }
+        Ok(())
     }
 }
 

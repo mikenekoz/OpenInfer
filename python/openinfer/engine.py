@@ -80,7 +80,7 @@ class Engine:
 
     def start(self, *, device: int = 0) -> "LocalEngine":
         """Build the engine in this process, on this thread and GPU `device`."""
-        return LocalEngine(json.dumps(self._archive), device=device)
+        return LocalEngine(json.dumps(self._archive), device=_gpu_index(device))
 
     def serve(self, *, host: str = _UNSET, port: int = _UNSET, served_model_name: str | None = _UNSET,
               sampling_defaults: dict = _UNSET, max_pending: int = _UNSET, timeout: float = _UNSET,
@@ -102,7 +102,7 @@ class Engine:
         """
         given = dict(host=host, port=port, served_model_name=served_model_name, sampling_defaults=sampling_defaults,
                      max_pending=max_pending, timeout=timeout)
-        return run_worker(json.dumps(self._with_serve(given)._archive), device)
+        return run_worker(json.dumps(self._with_serve(given)._archive), _gpu_index(device))
 
     def _with_serve(self, settings: dict) -> "Engine":
         given = {"model" if k == "served_model_name" else k: _to_json(k, v)
@@ -120,6 +120,13 @@ class Engine:
 
     submit = step = step_detailed = generate = cancel = pending = _not_running
     info = last_outputs = trace_status = stop_trace = _not_running
+
+
+def _gpu_index(device: int) -> int:
+    # not part of the archive, so nothing has checked it before the engine is built
+    if device < 0:
+        raise ValueError(f"device must be a GPU index, got {device}")
+    return device
 
 
 def _resolve(archive: dict) -> dict:

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 class Trace:
     """Record the engine's timeline into `path` as Chrome trace JSON (open it in ui.perfetto.dev).
 
-    Pass it as `trace=` to `oi.Engine` or `oi.serve`. Give exactly one window:
+    Pass it as `trace=` to `oi.Engine`. Give exactly one window:
 
     - `steps=(skip, count)`: skip `skip` device steps, then record `count`. The window opens when
       the last skipped step returns and closes when the last recorded one returns.
