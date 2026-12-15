@@ -18,9 +18,28 @@ backends/cuda/        CUDA 后端（框架不带算子）
   include/openinfer/runtime.h      运行时 shim C 接口（设备、显存、stream、event）
   runtime/            运行时 shim 实现，由 Rust 编译期链接
 examples/qwen3_5/     Qwen3.5 示例，按用户文件夹的样子组织：kernel/*.cu（一个文件一个算子）+ qwen3_5.py
+examples/third_party_component/  第三方 Rust 组件示例：一个前缀索引，以及带上它的发行版 wheel
 scripts/remote.sh     同步到 GPU 机器并执行命令
 docs/                 设计文档
 ```
+
+## 用法
+
+```python
+import openinfer as oi
+
+engine = oi.Engine(                                  # 只是描述：不碰 GPU，写错当场报错
+    graph, "/models/Qwen3.5-4B", memory=13 << 30, max_seq_len=4096, max_rows=16,
+    kv=oi.KVManager(state_units=48, index=oi.HashIndex()),
+    executor=oi.Serial(decode_buckets=[1, 2, 4, 8, 16]),
+)
+engine.serve(port=8000)                              # 起 OpenAI 兼容服务
+with engine.start() as e:                            # 或在当前进程里同步运行
+    e.generate(prompts, 16)
+engine.save("run.json")                              # 或存档：python -m openinfer serve run.json
+```
+
+没写的部分用默认组件；`python -m openinfer components` 列出全部组件和参数。自己写的 Rust 组件用 `oi.Component("名字", 参数=...)` 选用，见 [docs/design.md](docs/design.md) 第 2.3、4 节。
 
 ## 构建
 

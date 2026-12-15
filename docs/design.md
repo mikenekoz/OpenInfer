@@ -65,12 +65,54 @@ my-model/
 
 ### 2.3 组合机制
 
-- **Python 只生成配置树**：`oi.HBM()`、`oi.KVManager(...)` 等是轻量的描述对象，最终得到一棵纯数据的树，每个节点是“注册名 + 参数 + 子节点”。
+- **Python 只生成配置树**：`oi.KVManager(...)`、`oi.HashIndex()` 等是轻量的描述对象，最终得到一棵纯数据的树，每个节点是“注册名 + 参数 + 子节点”。
 - **Rust 统一构造**：注册表保存“注册名 → 工厂函数”，从根节点递归构造对象树。
-- **注册**：组件用注册宏登记（底层使用 `inventory` 这类 crate），编译进同一个二进制即自动生效，不需要修改框架代码。
+- **注册**：组件用注册宏登记（底层是 `inventory`），编译进同一个二进制即自动生效，不需要修改框架代码。
 - **第三方组件无需 Python 绑定**：可以直接用通用写法 `oi.Component("my_nvme_tier", queue_depth=64)`；想要更好用的接口，再补一个薄的 Python 包装类。
-- **校验**：参数用 serde 做类型检查；每个组件声明“需要什么、提供什么”（例如 `需要: rdma`、`提供: 逐层同步点`），组装器在构造前统一检查。
+- **校验**：参数用 serde 做类型检查；每个组件可以对照模型和上限做自己的检查（`validate`），并声明“需要什么、提供什么”；组装器在构造前统一检查。
 - **配置可存档**：配置树是纯数据，可以保存成文件，用于复现实验或线上配置。
+
+#### 2.3.1 槽位、组件、节点（`openinfer_api::registry`）
+
+| 概念 | 是什么 |
+|---|---|
+| **槽位** `SlotKind` | 配置树上的一个位置，如 `engine.kv.index`。由接口的所有者声明一次：名字、构造出什么（`Output`）、父组件给什么（`Ctx`）。只有一种实现时 `Output` 是具体类型，`EXTENSIBLE` 为假；出现第二种实现时换成 trait 对象，**配置格式不变** |
+| **组件** `Component` | 槽位的一个实现：槽位内唯一的名字、一行说明、带类型的 `Config`、`validate`、`needs` / `provides`、`children`、`build` |
+| **节点** `Slot<S>` | 一个 JSON 对象，保留键 `"component"` 是注册名，其余键是参数；值是节点的参数就是子节点。列表、可选子节点、放在普通结构体里的子节点都可以 |
+
+三个阶段：
+
+1. **解析**（纯计算，不碰设备）：按 `"component"` 查注册表，其余键反序列化成该组件的 `Config`，不认识的键报错，没写的取 serde 默认值。报错带完整路径：`engine.kv.index: unknown component "radx" for slot prefix_index; registered: hash, none`。
+2. **检查**：遍历每个节点（包括由默认值补上的），先跑 `validate`，再核对能力。
+3. **构造**（设备线程）：父组件的工厂在准备好时调用子节点的 `build`，把该槽位的上下文传进去。子组件只拿得到上下文里有的东西，比如前缀索引拿不到 arena。
+
+约定：
+
+- **根节点不是组件**。`engine` 是普通结构体 `EngineSpec`：引擎是内核的协调者，不是可替换的策略。它的工厂是 `build_engine`，顺序固定为：编译算子 → `executor` 规划 → 切出权重、激活、输入 → `kv` 用剩余显存切池 → 加载权重 → 绑定执行器并录图 → `scheduler`。执行器要先规划才知道占多少显存，又要等池建好才能绑定，所以 `executor` 槽位构造出的是计划（`ExecPlan`），由根来绑定。
+- **`validate` 与 `needs` / `provides` 分工**：对照模型和上限的检查（块表宽度、`ckpt_slots`、桶的范围）写在 `validate` 里，字符串表达不了；`needs` / `provides` 只用于组件之间互不知道对方类型的依赖。能力名是 `<领域>.<能力>`，全小写，如 `feature.cuda`、`exec.layer_sync`；用到时才定义，不预先列清单。
+- **默认值只在 Rust 一处**。固定的默认值会写进解析后的配置；由别的参数或机器推出来的（`state_units` = 4 × `max_rows`、`decode_buckets`）保持 `null`，意思是“自动”，实际取值在启动日志和 `info()` 里。否则存档后只改 `max_rows`，写死的旧值就会出错。
+- **重名报错**：同一槽位里两个组件同名，第一次使用注册表时报错并写出两个 crate；不同槽位可以同名。
+- **链接**：一处都没被引用的 crate 不会被链接，它的组件也就不存在，所以发行版里要写 `use my_tier as _;`。写了这一行，组件在 release、fat LTO、thin LTO 的可执行文件与 cdylib 里都在（macOS ld64、GNU ld 2.42 实测）。
+
+#### 2.3.2 存档（`openinfer_core::config`）
+
+`oi.Engine(...)` 描述的、`save()` 写出的、worker 读取的是同一个 JSON：
+
+```json
+{"version": 1, "openinfer_version": "0.1.0",
+ "model": {"graph": {...}, "cache": {...}, "manifest": {...}, "checkpoint": "/abs/path"},
+ "engine": {"memory": 13958643712, "max_seq_len": 4096, "max_tokens": 2048, "max_rows": 16,
+            "scheduler": {"component": "split", "decode_streak": 8},
+            "kv": {"component": "kv_manager", "state_units": 48, "index": {"component": "hash"},
+                   "checkpoints": {"per_request": 2, "spacing": 256}},
+            "executor": {"component": "serial", "decode_buckets": null}},
+ "trace": null, "serve": {"host": "0.0.0.0", "port": 8000, "model": "Qwen/Qwen3.5-4B", ...}}
+```
+
+- 图、缓存声明、权重清单内嵌；算子源文件和 checkpoint 以绝对路径引用，不记录内容哈希。
+- `resolve` 是唯一的入口：先看 `version`，再解析、补默认值、检查。它不碰 GPU 和 checkpoint 文件，所以在主进程里、在不带 CUDA 的 wheel 里都能跑，配置写错在加载权重之前就报出来。checkpoint 本身、算子编译、显存够不够，要到真正构造时才知道。
+- 用哪张卡、父进程号不属于存档，由 `start(device=)` / `serve(device=)` 和 worker 的命令行参数给出；多 rank 时所有 rank 用同一份 `engine`。
+- HTTP 服务不是组件：核心库不依赖服务层，`start()` 也不跑 HTTP。它的设置是可选的顶层 `serve` 块。
 
 ### 2.4 示例
 
@@ -79,13 +121,15 @@ import openinfer as oi
 
 kv = oi.KVManager(                                            # 默认 KV 管理器
     layout    = oi.Paged(block_size=16),
-    index     = oi.Radix(),
+    index     = oi.HashIndex(),
     tiers     = [oi.HBM(size="4GB"),                          # 小暂存区
                  oi.Component("my_nvme_tier", queue_depth=64)],   # 自己写的组件
     policy    = oi.Component("my_tier_policy", lookahead=2),
     transport = oi.CudaCopy(),
 )
 ```
+
+（`layout`、`tiers`、`policy`、`transport` 是以后的槽位，M0 已有的见第 6 节。）
 
 同一个实验可以在不同粒度上动手：只写一个存储层级；再换掉层级策略，自己控制预取；或者整个 `KVManager` 自己实现，底下照样使用内核的块存储、传输和追踪原语。
 
@@ -173,22 +217,41 @@ python abc.py
 
 **第三方发行版示例**
 
+组件 crate 实现 trait，再实现 `Component` 并注册：
+
+```rust
+// my-index/src/lib.rs
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HashMinConfig { pub min_tokens: u32 }
+
+impl Component for HashMin {
+    const NAME: &'static str = "hash_min";
+    const DOC: &'static str = "hash, ignoring matches shorter than min_tokens";
+    type Slot = PrefixIndexSlot;
+    type Config = HashMinConfig;
+    fn build(cfg: HashMinConfig, _: &mut BuildEnv<'_>) -> Result<Box<dyn PrefixIndex>, BuildError> { /* ... */ }
+}
+register_component!(HashMin);
+```
+
+发行版 crate 把它和框架编进同一个 `openinfer._core`：
+
 ```toml
-# my-openinfer/Cargo.toml
-[dependencies]
-openinfer-core = { version = "0.1", features = ["cuda", "radix", "nccl"] }
-my-tier        = { path = "../my-tier" }   # 实现 openinfer_api::StorageTier
+# dist/Cargo.toml（cdylib，名字是 _core）
+openinfer-python = { path = "...", default-features = false }   # 关掉它自己的模块入口，否则 PyInit__core 重复
+my-index         = { path = ".." }
 ```
 
 ```rust
-// my-tier/src/lib.rs
-use openinfer_api::{StorageTier, register_component};
+// dist/src/lib.rs
+use my_index as _;                       // 链接即注册
 
-pub struct MyNvmeTier { /* ... */ }
-impl StorageTier for MyNvmeTier { /* ... */ }
-
-register_component!("my_nvme_tier", MyNvmeTier::from_config);
+#[pymodule]
+fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> { openinfer_python::init_module(m) }
 ```
+
+然后用 maturin 打出自己的 `openinfer` wheel（例子里的 `dist/build.sh`），Python 里写 `oi.KVManager(index=oi.Component("hash_min", min_tokens=64))`。完整的例子在 `examples/third_party_component/`。`.py` 文件取自框架仓库，所以目前要在仓库的工作区里构建；让第三方 wheel 只带 `.so`、由官方包去加载它，以后再做。
 
 ---
 
@@ -245,6 +308,18 @@ add = oi.register_op("add_bf16", source="kernel/add.cu",
 ## 6. 默认组装
 
 > 下表不是规范，只是默认组装里最上层的几个组件槽位。槽位下面需要替换什么，就在那时提取 trait。
+
+M0 已实现的节点（`openinfer_core::engine::components`；`python -m openinfer components` 列出当前构建里的全部组件）：
+
+| 路径 | 组件 | 参数 | 构造出 | 第三方可实现 |
+|---|---|---|---|---|
+| `engine`（根，不是组件） | | `memory`、`max_seq_len`、`max_tokens`、`max_rows` | `Engine` | |
+| `engine.scheduler` | `split` | `decode_streak` | `SplitScheduler` | 否（M1 提取 `Scheduler` trait） |
+| `engine.kv` | `kv_manager` | `state_units`、`index`、`checkpoints` | 缓存池与 `KvManager` | 否 |
+| `engine.kv.index` | `none`、`hash` | | `Box<dyn PrefixIndex>` | 是 |
+| `engine.executor` | `serial` | `decode_buckets` | `ExecPlan` | 否 |
+
+上限（`max_tokens`、`max_rows`）执行器和调度器都要用，所以放在根上。M0 的采样器在模型图里，不是节点。整个默认组装的规划：
 
 | 槽位 | 回答的问题 | 内置实现（计划） |
 |---|---|---|
@@ -326,7 +401,7 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 - **融合推迟到 M1**：add + rmsnorm、qk_norm + rope + kv_write、更大的投影拼接，都等有了时间线再定。M1 的大头是把逐 token 的 DeltaNet 换成分块算法、注意力换成 FlashAttention 式实现。
 - **与 HF 对齐**：
   - GPU 机器上另建 uv 环境装 torch 与 transformers（固定 5.27.0）。16 GB 放不下两份模型：HF 跑完把中间结果与 logits 写盘再退出，OpenInfer 读入比对。
-  - 模型带调试开关，把指定层的输出作为额外的具名输出导出；Python 侧有最小的 `oi.Engine`（加载图、配方、checkpoint，提交 token、执行一步，返回 token 与调试输出）。
+  - 模型带调试开关，把指定层的输出作为额外的具名输出导出；Python 侧有最小的同步引擎 `oi.Engine(...).start()`（加载图、配方、checkpoint，提交 token、执行一步，返回 token 与调试输出）。
   - 排查时先让 HF 的 prefill 也走递归算法（两边计算顺序相同），再对照 HF 默认的分块算法。
   - 验收（初值，先在固定的 prompt 集上校准再定死）：逐层隐状态相对 L2 第 0 层 ≤ 5e-3、第 31 层 ≤ 3e-2；teacher-forced logits 的 KL < 1e-3，HF 第一名领先第二名 0.3 以上的位置第一名 100% 相同；答案明确的 prompt 上 greedy 生成一致（分叉只允许发生在 HF 自己也接近的那一步）；OpenInfer 自身：同一个桶 eager 与 CUDA Graph 逐位相同，chunked prefill、前缀命中、混批与单条比在容差内一致且 token 相同。
 - **顺序**：框架小改动（`link=`、`oi_prepare`、`unflatten`、`gated_delta_rule` 支持行跨步）→ 4 个算子各自单测（`linear` 先在真机上测通捕获与重放）→ 32 层配方经 `manifest.check()` 校验，没用到的只剩 `model.visual` 与 `mtp` → 第 0 层、第 3 层单独对齐 → 32 层 + lm_head → 调度器与缓存各条路径。
@@ -569,7 +644,7 @@ oi.CacheManager(state_restore=oi.Replay())                     # recompute state
   - P0 消息边界提示：服务层给出 system（含工具定义）的结尾，以及多轮对话里最后一条用户消息之前的位置，经 `Submission.checkpoint_hints` 交给引擎（尽力而为，不影响前缀身份）。服务层把要提示的那段消息前缀渲染出来、tokenize，与完整 prompt 的 token 取最长公共前缀得到位置，不把各条消息单独 tokenize 再相加。
   - P0 分叉点：请求的 KV 匹配长度比它能恢复到的 checkpoint 更深时，在 KV 匹配长度（向下取整）处补一个。没有消息结构的请求（completions、RAG 文档与问题同在一条消息）第 2 个请求补上、第 3 个起命中。
   - P1 prompt 末尾：`align_down(L − 1)`，用于同一 prompt 重发与多轮续接。
-- 同一请求内相邻 checkpoint 至少相隔 `checkpoint_spacing`（默认 256）个 token（请求恢复所用的那个也算在内），每个请求最多新存 `checkpoints_per_request`（默认 2）个；两者是 `oi.serve` / `oi.Engine` 的参数（Rust 侧 `CheckpointPolicy`），由模型入口文件给出。提示随请求常驻，抢占后重新准入时按实际恢复位置重新筛选。decode 不写 checkpoint。
+- 同一请求内相邻 checkpoint 至少相隔 `spacing`（默认 256）个 token（请求恢复所用的那个也算在内），每个请求最多新存 `per_request`（默认 2）个；两者是 `oi.KVManager(checkpoints=oi.StateCheckpoints(...))` 的参数（Rust 侧 `CheckpointPolicy`，归 KV 管理器），由模型入口文件给出。提示随请求常驻，抢占后重新准入时按实际恢复位置重新筛选。decode 不写 checkpoint。
 
 **淘汰**
 - 两层：来自提示或分叉点的、以及被真正用来恢复过的 checkpoint 受保护；末尾 checkpoint 先在观察区，被用来恢复一次就升为受保护。层内按"最近一次被用来恢复"的时间做 LRU（只经过前缀而没用它恢复不算）。
@@ -751,11 +826,10 @@ trace = oi.Trace(
     categories=None,        # 默认全部：内置的 server engine sched kv exec request，及组件自己的（名字带点）
     max_bytes=256 << 20,
 )
-engine = oi.Engine(graph, checkpoint, ..., trace=trace)
-oi.serve(graph, checkpoint, ..., trace=trace)
+engine = oi.Engine(graph, checkpoint, ..., trace=trace)   # 再 start() 或 serve()
 ```
 
-- 窗口永远有界，没有“一直录”。`oi.Engine` 与 `oi.serve` 用同一份规格（Rust 侧 `CaptureSpec`，经 worker 的 JSON 配置传入）。
+- 窗口永远有界，没有“一直录”。`start()` 与 `serve()` 用同一份规格（Rust 侧 `CaptureSpec`，在存档的 `trace` 里）。
 - GPU 粒度（RTX PRO 6000、Qwen3.5-4B 实测，每步 533 个节点）：
 
 | `gpu=` | 看到什么 | 开销 |
@@ -769,7 +843,7 @@ oi.serve(graph, checkpoint, ..., trace=trace)
 - 保证：关闭的打点只做一次原子读与一次分支，参数不求值；trace 里没有 prompt、没有 token id；超过 `max_bytes` 时截断收尾，文件仍合法；缓冲满了丢弃并计数，不阻塞引擎。
 
 **打点接口（`openinfer_api::trace`）**
-- **每个引擎一个 `Tracer`**：开关位、标签表、每线程缓冲都归它。`build_engine` 创建，传给 `ExecutorDevice::new` 与 `Engine::new`（KV 计数器与驱逐区间由引擎打，调度器与 `KvManager` 暂不持有；以后需要时在构造时传入）；第三方组件在构造时从上下文拿到。引擎就绪时随能力信息一起交给服务端，tokio 任务带着它跨 `.await`。不用进程级全局开关：`cargo test` 并行跑多个引擎、一个进程里开多个 `oi.Engine` 时，全局开关会把各自的时间线混在一起。
+- **每个引擎一个 `Tracer`**：开关位、标签表、每线程缓冲都归它。`build_engine` 创建，传给 `ExecutorDevice::new` 与 `Engine::new`（KV 计数器与驱逐区间由引擎打，调度器与 `KvManager` 暂不持有）；组件在构造时从上下文拿到（`BuildEnv::tracer`）。引擎就绪时随能力信息一起交给服务端，tokio 任务带着它跨 `.await`。不用进程级全局开关：`cargo test` 并行跑多个引擎、一个进程里开多个引擎时，全局开关会把各自的时间线混在一起。
 - **打点位置在调用处静态声明**，组件只需持有 `Tracer`，不用为每个组件另写一份打点清单：
 
 ```rust
@@ -808,7 +882,7 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
   - 执行器不懂层与追踪：`ExecConfig::detail_groups` 给出每组起始的节点号（`layer` 由 `stage` 分段得出，`op` 是每个节点一组），`ExecPlan::new` 校验（从 0 开始、严格递增、不越界）。时间戳区按最多的个数分配（35B 的 `op` 档 1029 个，约 8 KiB，仍在计算 KV 池之前切出），每步只拷用到的那几个。
   - 每个桶在录完普通图之后、同一轮里紧接着再录一张带内部 N − 1 个时间戳的图（`prepare` 只做一次）；首尾两个边界仍在图外。内部时间戳为 0 个时不另录。逐个发射的步、以及假后端手动重放图时，用同一个函数在节点之间插时间戳。
   - 接口：`Stamps::{Step, Detail}` 与 `StepInputs::submit_stamped(stamps)`，没配置分组却要 `Detail` 时在发射前报错；`InFlight` 记下用的布局；`StepOutputs::stamps() -> Option<&[u64]>`。
-  - 启动能力：`BuildConfig::gpu_timing` 取启动时采集规格的 `gpu`（至少 `step`），`oi.Engine` / `oi.serve` 传入；`layer` / `op` 才计算分组、多录图。`Engine::arm` 只接受 `none`、`step` 与启动时准备的那一档：准备了 `op` 的引擎不回答 `layer`，因为 op 图里每层多出几十个时间戳，测出的层时间会偏大 3–7%。
+  - 启动能力：`build_engine` 取启动时采集规格的 `gpu`（至少 `step`）；`layer` / `op` 才计算分组、多录图。`Engine::arm` 只接受 `none`、`step` 与启动时准备的那一档：准备了 `op` 的引擎不回答 `layer`，因为 op 图里每层多出几十个时间戳，测出的层时间会偏大 3–7%。
   - 每步选择：采集在 `gpu >= layer` 时另开内置位 `gpu_detail`（第 7 位，不能写进 `categories`）；`ExecutorDevice` 提交前同时读这一位与校准，决定 `Step` 还是 `Detail`，写出时用同一个决定。只在窗口边界切换。
 - **显存**：时间戳区接在设备输入区末尾（输入区本来就在计算 KV 池大小之前切出；只有一条 stream，设备上一份就够），设备输入区加 256 字节；主机侧每个 slot 的输出区也加 256 字节，保持 256 字节对齐。主机输入槽不变（不能把时间戳加在 `input_slot_bytes` 上：主机输入槽也按它切）。主机锁页区的总量改由 `ExecPlan::host_bytes()` 给出，`build.rs` 不再自己重算。
 - **发布原始区间**：图里两个相邻时间戳之间什么都不夹时约 0.67–0.70 μs（逐个发射时 2.1 μs），不减去这个常数——B=16 时 535 × 0.67 μs 已超过实际观测到的变慢幅度，减了反而失真。这些区间是 stream 上的区间，包含发射间隙与打点本身；拷贝与图在同一条 stream 上串行。
@@ -823,7 +897,7 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 
 **采集控制**
 - 启动时决定 GPU 能力（时间戳缓冲、带时间戳的图），之后不变；采集窗口另行控制。
-- 引擎提供 `arm(spec) -> CaptureId`、`disarm(id)`、`trace_status()`；`arm` 在已有窗口或粒度超过启动能力时拒绝，`disarm` 在文件没能写完整时报错。`oi.Engine(..., trace=)` 建好后直接 `arm`，Python 侧另有 `trace_status()` 与 `stop_trace()`（写不完整时抛 `OSError`）；服务的 worker 在报告就绪之前才 `arm`，录图时间不算进窗口。
+- 引擎提供 `arm(spec) -> CaptureId`、`disarm(id)`、`trace_status()`；`arm` 在已有窗口或粒度超过启动能力时拒绝，`disarm` 在文件没能写完整时报错。`oi.Engine(..., trace=).start()` 建好后直接 `arm`，Python 侧另有 `trace_status()` 与 `stop_trace()`（写不完整时抛 `OSError`）；服务的 worker 在报告就绪之前才 `arm`，录图时间不算进窗口。
 - 窗口由采集的写出线程掌管：只有它开关类别、写文件。采集关闭时在 stderr 打一行结果（路径、事件数、丢弃数、截断数，或写不完整的原因）。
 - `steps`：数的是真正提交到设备的步（含逐个发射的步）。最后一个被跳过的步返回后打开（跳过 0 步时在 `arm` 时打开），最后一个选中的步返回后关闭。`disarm` 后不再选中新的步，已在飞的步按提交时的布局完成，排空后收尾。
 - `seconds`：写出线程睡到下一个截止时刻（或 10 ms 的排空节拍）自己开关窗口，与引擎是否在跑长的一步、是否空闲、同步引擎是否还有人调 `step` 都无关；两个时刻都从 `arm` 起算。延迟为 0 时 `arm` 返回前窗口已打开。
@@ -844,7 +918,7 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - 离线汇总（第 ⑤ 步，2026-12-15 与 Gemini Neon、Carbon 讨论后定）：Rust 实现、Python 暴露，自己读 JSON，不依赖 trace_processor（它要在运行时下载一个约 20 MB 的二进制，在 CI、Colab 上不稳；用户仍可自行用它查询）。
   - 接口：`openinfer_core::trace::summary` 的 `summarize(path)` 与 `summarize_reader(reader)`，返回 `Summary`（可序列化与反序列化，带 `schema_version`，耗时一律整数纳秒、字段带 `_ns`，键有序）；报表格式只在 Rust 的 `Display` 里实现一份。Python 的 `oi.summarize_trace(path)` 只解析一次，返回字典的子类，`print` 时输出这份报表（走 Python 自己的 stdout）；命令行 `python -m openinfer.summary TRACE.json [--json]`。`examples/qwen3_5/trace_round.py` 只保留采集、开销对比与基于汇总的验收断言。
   - 读取：只读本框架写出的格式，流式解析、边读边累加到各类统计（256 MiB 的文件只占十几 MB；整棵 JSON 树要 3–4 GiB）；时间戳是不带引号的数字，按浮点读入乘 1000 取整（tracer 启动后约 104 天内精确到纳秒）。事件按区间结束的顺序写出（子区间在父区间之前，多线程交错），读完后按线程、按请求排序。名字由结构识别：轮按名字（`decode B=` 开头、`prefill`、`mixed`、`idle`），GPU 轨道上带 `group` 的是层区间（层名取参数 `stage`）、带 `node` 的是算子区间（算子取参数 `op`），`kv.units <组>` 是计数器，类别带点的是外部组件；轨道命名标记与 flow 事件跳过；不认识的内置事件计数。JSON 在中途结束（采集没正常收尾）时报错；完整但没有状态事件时用首尾时间戳代替窗口。缺父区间、缺配对的事件不报错，计入质量统计。
-  - 内容：窗口与数据质量（事件、丢弃、截断、不认识与外部事件、无法配对的步、时钟校准次数、耗时与最大误差）；每轮耗时与吞吐（全部、空闲、decode、prefill / 混合；decode 按桶统计真实行数与填充率）；CPU 各阶段（最细一层：`sched.decide`、`engine.admit`、`engine.lower`、`exec.stage`、`exec.submit`、`exec.wait`、`exec.read`、`engine.commit`，`kv.evict` 列在准入下面；占比 = 该阶段总时长 ÷ 所有轮的总时长；“其他” = 一轮减去最细区间的并集）；GPU（H2D、`gpu.graph` 与 `gpu.eager` 分开、D2H，带符号的发射与唤醒间隙，裁到窗口内的 stream 覆盖率，按步号匹配的每轮 GPU 占比，端到端未解释时间 U）；逐层、逐算子（占比按总和 ÷ GPU 计算总和，另给每步的均值与中位数；decode 与 prefill 都有时分开出表；最慢节点按总时长排，带节点号）；请求（完成原因、吞吐、排队时间、引擎 TTFT、TPOT、引擎延迟、prompt / 缓存 / 输出 token 与前缀命中率、抢占；只用 `oi.serve` 时另有服务端 TTFT、端到端延迟、模板渲染、tokenize、收到到提交、第一个采样 token 到第一个内容 SSE）；计数器（各缓存组的空闲 / 可驱逐单元、等待 / 运行中的请求，按采样点统计）。统计量为个数、最小、均值、p50、p90、p99、最大（最近秩）。不算随上下文的斜率。
+  - 内容：窗口与数据质量（事件、丢弃、截断、不认识与外部事件、无法配对的步、时钟校准次数、耗时与最大误差）；每轮耗时与吞吐（全部、空闲、decode、prefill / 混合；decode 按桶统计真实行数与填充率）；CPU 各阶段（最细一层：`sched.decide`、`engine.admit`、`engine.lower`、`exec.stage`、`exec.submit`、`exec.wait`、`exec.read`、`engine.commit`，`kv.evict` 列在准入下面；占比 = 该阶段总时长 ÷ 所有轮的总时长；“其他” = 一轮减去最细区间的并集）；GPU（H2D、`gpu.graph` 与 `gpu.eager` 分开、D2H，带符号的发射与唤醒间隙，裁到窗口内的 stream 覆盖率，按步号匹配的每轮 GPU 占比，端到端未解释时间 U）；逐层、逐算子（占比按总和 ÷ GPU 计算总和，另给每步的均值与中位数；decode 与 prefill 都有时分开出表；最慢节点按总时长排，带节点号）；请求（完成原因、吞吐、排队时间、引擎 TTFT、TPOT、引擎延迟、prompt / 缓存 / 输出 token 与前缀命中率、抢占；只有 `serve()` 时另有服务端 TTFT、端到端延迟、模板渲染、tokenize、收到到提交、第一个采样 token 到第一个内容 SSE）；计数器（各缓存组的空闲 / 可驱逐单元、等待 / 运行中的请求，按采样点统计）。统计量为个数、最小、均值、p50、p90、p99、最大（最近秩）。不算随上下文的斜率。
   - 请求口径：引擎侧（`request` 的 b..e）与服务端（收到..完成）的完整性分开判断。某个指标只要自己的两个端点都在窗口内就计入（如 TTFT 要求开始与第一个 token），避免窗口短、回答长时只剩短回答；端到端延迟、TPOT、输出长度要求开头与结尾都在窗口内。排队时间与缓存 token 取第一次准入；被取消的请求计入完成原因，不计入延迟与输出长度；只输出思考、没有正文的请求算正常完成，只是不计入服务端 TTFT。不完整的请求按“只有开头 / 只有结尾 / 只有中间事件”计数。
   - 测试：3 个手写的小 trace（引擎侧混合 decode / prefill 与 op 档；服务端的抢占、取消、只有思考、跨窗口边界；丢弃、截断、孤立区间），与预期的 `Summary` 反序列化后逐字段比对（浮点字段留容差，不比对报表文字）；用假设备真实采集一次再汇总，断言不认识的事件为 0（事件改名时立刻失败）；读取端的边角情况写成内联的小测试。
 
@@ -861,7 +935,7 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
   - 时钟对齐：stamp0 不早于 `exec.submit` 开始、stamp3 不晚于 `exec.wait` 结束，各留 max(2 × 误差, 50 μs) 的容限；
   - 未解释 = 这一轮的时长 − （CPU 各阶段 `sched.decide`、`engine.admit`、`engine.lower`、`exec.stage`、`exec.submit`、`exec.read`、`engine.commit` 与 GPU 三段的并集），低于 1%。`exec.wait` 不算进并集，否则“发射间隙 + GPU 三段 + 唤醒间隙”首尾相接，恒等于整段等待，量不出任何东西；发射间隙（`exec.submit` 开始到 stamp0）与唤醒间隙（stamp3 到 `exec.wait` 结束）逐轮单独列出。
   - 开销：`gpu="step"` 与不采集交替跑，各至少 100 步，比较每步耗时。
-- ① 录制器、采集规格、JSON 写出（Mac：关闭时参数不求值且不分配、溢出计数、截断后仍合法、微基准）；② CPU 与请求时间线，`oi.Trace` 接入 `oi.Engine` / `oi.serve`，请求 id 提前分配，空闲等待加截止时刻（Mac：mock 设备跑 `steps=(2, 5)`，axum 测两个 TTFT 打点，输出不含文本）；③ 时间戳 kernel、`step` 级时间戳与时钟校准，在 Colab 上通过验收；④ 图 v2 的 `scope` / `stage`，`layer` / `op` 带时间戳的图（Colab：与普通图输出逐位一致）；⑤ 离线汇总（Mac：手写的 trace 文件做数值回归，假设备采集的 trace 做格式一致性检查）。
+- ① 录制器、采集规格、JSON 写出（Mac：关闭时参数不求值且不分配、溢出计数、截断后仍合法、微基准）；② CPU 与请求时间线，`oi.Trace` 接入引擎与服务，请求 id 提前分配，空闲等待加截止时刻（Mac：mock 设备跑 `steps=(2, 5)`，axum 测两个 TTFT 打点，输出不含文本）；③ 时间戳 kernel、`step` 级时间戳与时钟校准，在 Colab 上通过验收；④ 图 v2 的 `scope` / `stage`，`layer` / `op` 带时间戳的图（Colab：与普通图输出逐位一致）；⑤ 离线汇总（Mac：手写的 trace 文件做数值回归，假设备采集的 trace 做格式一致性检查）。
 
 **M0 不做**
 - 运行中触发采集；`/metrics`（指标名、标签、直方图分桶一旦暴露就成了契约，现在也没有引擎到 HTTP 的快照通道；以后作为另一个读取方，与追踪共用 `EngineView::budgets()` 等现有数据）。
@@ -892,7 +966,7 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 ### 7.9 服务
 - Rust 实现 HTTP / OpenAI 兼容接口、tokenizer、流式输出，请求路径上没有 GIL。
 - **M0 的形态**：
-  - 入口 `oi.serve(graph, checkpoint, served_model_name=..., memory=..., max_seq_len=..., port=..., sampling_defaults=...)`：主进程（不碰 CUDA）启动一个 worker（`python -m openinfer._worker`），worker 同时负责 HTTP 和引擎；两者之间只有启动、就绪、退出的消息。worker 设 `PR_SET_PDEATHSIG`，主进程转发 Ctrl-C / SIGTERM 并回收。`oi.Engine` 保留给同步调用。分配显存、加载权重、捕获、建缓存抽成核心库里的 `build_engine`，同步绑定与 worker 共用。
+  - 入口 `oi.Engine(graph, checkpoint, memory=..., max_seq_len=..., ...).serve(served_model_name=..., port=..., sampling_defaults=...)`：主进程（不碰 CUDA）把存档（2.3.2）写到临时文件，启动一个 worker（`python -m openinfer._worker`），worker 同时负责 HTTP 和引擎。worker 设 `PR_SET_PDEATHSIG`，主进程转发 Ctrl-C / SIGTERM 并回收。`oi.Engine(...).start()` 在当前线程上同步运行（`LocalEngine`）。`python -m openinfer serve run.json` 直接用存档起服务。构造都走核心库里的 `build_engine`。
   - 新 crate `openinfer-server`：axum + tokio（HTTP、SSE），`tokenizers`（onig），`minijinja` + `minijinja-contrib`；输出处理（增量解码、停止匹配、思考拆分）是同步模块，不需要 GPU 就能测试。
   - 线程：一条专用的引擎线程创建、运行、销毁 `Engine`；进引擎的通道无界，HTTP 入口用信号量限制在途请求数（满了返回 503 + `Retry-After`），取消和关闭永不阻塞、不丢；每个请求一条无界的出通道，引擎不会被慢客户端卡住。每个请求带取消标记（HTTP 侧守卫释放即置位，比如客户端断开）和从收到请求起算的墙钟截止时刻，引擎每步检查。引擎出致命错误时 `/health` 返回 503，在途请求以错误结束。
   - tokenizer：`tokenizers` 加载 tokenizer.json，聊天模板渲染出的文本不再加特殊 token；增量解码用 `DecodeStream`，结束时补齐半截 UTF-8；logprobs 的原始字节启动时预建查表。
@@ -900,12 +974,12 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
   - 思考内容：按 `</think>` 的 token id 拆出 `reasoning_content`（Qwen 的模板已在 prompt 末尾写了 `<think>\n`）。工具：`tools` 与历史工具消息交给模板渲染；把生成的工具调用解析成 `tool_calls` 以后再做。
   - 停止：EOS = tokenizer 的 eos ∪ config（含 `text_config`）的 `eos_token_id` ∪ `generation_config.json` ∪ 请求的 `stop_token_ids`（Qwen3.5：248046 与 248044）。停止字符串在引擎线程上判定：核心引擎提交每个 token 时调用服务层的钩子（核心库不依赖 tokenizer），钩子增量解码并匹配，只扣留可能是停止串前缀的末尾文本；命中时截掉停止串及其后内容，结束原因为 stop（优先于同一 token 上的 length）。
   - API：`/health`、`/v1/models`、`/v1/completions`、`/v1/chat/completions`，SSE 流式（chat 首包带 role；`include_usage` 时在结束包之后、`[DONE]` 之前单独发 usage 包）；completions 的 `logprobs` 是整数（0–5），chat 的是布尔加 `top_logprobs`（0–20）；扩展参数 `top_k`（0 与 -1 都是关闭）、`min_p`、`stop_token_ids`、`ignore_eos`、`chat_template_kwargs`；未知字段忽略，不支持的功能取了会生效的值才返回 400（`n > 1`、`echo`、惩罚项等）；不给 `max_tokens` 时用到上下文剩余长度；usage 的 `cached_tokens` 由引擎在接收请求、确定前缀后回报；请求体上限 32 MB。
-  - 采样默认值，从高到低：请求 → `oi.serve` 传入 → `generation_config.json` → 框架兜底（与 OpenAI 一致）。Qwen 示例传 0.6 / 0.95 / 20，模型名 `Qwen/Qwen3.5-4B`（不给时取 checkpoint 目录名）。
+  - 采样默认值，从高到低：请求 → `serve()` 传入（存档的 `serve` 块）→ `generation_config.json` → 框架兜底（与 OpenAI 一致）。Qwen 示例传 0.6 / 0.95 / 20，模型名 `Qwen/Qwen3.5-4B`（不给时取 checkpoint 目录名）。
   - 顺序：纯 CPU 的 tokenizer / 模板 / 输出处理（对照 HF 固定样例）→ `build_engine`、worker 与 HTTP，先用 greedy 跑通两个接口 → typed 输入、`sample.cu` 与 logprobs。
 - **已实现（前两阶段）**：
   - `openinfer-server`：`tokenizer`（`TextTokenizer`、`Detokenizer`）、`template`（`ChatTemplate`）、`output`（`StopMatcher`、`ReasoningSplitter`、`RequestOutput`）、`protocol`（请求、校验、响应与流式数据包）、`backend`（引擎线程 `EngineHandle`）、`http`（`Server` / `serve`）。HF transformers 5.27.0 生成的固定样例（`tests/fixtures/make_qwen3_5.py`）逐字节对上：10 段对话的渲染字符串与 token id（含 3 个模板报错）、9 段文本的编码、10 组解码与逐 token 增量解码。
   - 核心库：`engine::build_engine`（同步绑定与 worker 共用）、`Engine::step_with`（每个 token 的停止钩子：先查停止 token，再调钩子，最后查长度）、`Output::cached_tokens`（第一次成功接收时命中的前缀长度，只报一次）。
-  - Python：`oi.serve` 与 `openinfer._worker`；一个模型一个入口文件：`examples/qwen3_5/Qwen3.5-4B.py CHECKPOINT [PORT]` 只服务 Qwen3.5-4B（13 GiB、`max_rows=16`、48 个 state 单元：一个 Gated DeltaNet state 单元约 49 MiB，默认的 `4 × max_rows` 放不下），`Qwen3.5-35B-A3B.py` 只服务 Qwen3.5-35B-A3B（88 GiB、`max_rows=32`、64 个 state 单元）。每个文件写死自己模型的 `Config`，启动时与 checkpoint 的 config 比对，不是这个模型就拒绝启动；`qwen3_5.py` 只定义两者共用的 Qwen3.5 结构。
+  - Python：`oi.Engine.serve` 与 `openinfer._worker`；一个模型一个入口文件：`examples/qwen3_5/Qwen3.5-4B.py CHECKPOINT [PORT]` 只服务 Qwen3.5-4B（13 GiB、`max_rows=16`、48 个 state 单元：一个 Gated DeltaNet state 单元约 49 MiB，默认的 `4 × max_rows` 放不下），`Qwen3.5-35B-A3B.py` 只服务 Qwen3.5-35B-A3B（88 GiB、`max_rows=32`、64 个 state 单元）。每个文件写死自己模型的 `Config`，启动时与 checkpoint 的 config 比对，不是这个模型就拒绝启动；`qwen3_5.py` 只定义两者共用的 Qwen3.5 结构。
   - 在 RTX 5060 Ti 上：权重 7.83 GiB、激活 128 MiB、5608 个 KV 页（约 9 万 token）、decode 桶 1–16；思考开 / 关、流式、停止字符串、前缀命中（同一 300 token 的 prompt 第二次 `cached_tokens` 256）、错误格式、12 个并发请求都正确。图里还没有采样器，所以现在只做 greedy，带 temperature 的请求返回 400。
 
 ### 7.10 错误处理与故障恢复
@@ -942,16 +1016,18 @@ class LlamaBlock(oi.Module):
         self.o    = oi.RowParallelLinear(cfg, par, reduce="allreduce_nccl", group="tp")
 
 engine = oi.Engine(
-    Llama(cfg, par, arch="sm90"),
-    weights   = oi.Weights("model.safetensors", cache=True),
-    scheduler = oi.SeparatePD(max_batched_tokens=8192),
-    kv        = oi.KVManager(layout=oi.Paged(16), index=oi.Radix(),
-                             tiers=[oi.HBM()], transport=oi.CudaCopy()),
-    executor  = oi.Serial(graph_buckets=[1, 2, 4, 8, 16, 32, 64, 128, 256]),
-    sampler   = oi.TopP(),
+    trace(Llama(cfg, par, arch="sm90")), "/models/llama",        # 模型：建好的图 + checkpoint
+    memory=70 << 30, max_seq_len=32768, max_tokens=8192, max_rows=256,
+    scheduler = oi.SplitScheduler(decode_streak=8),
+    kv        = oi.KVManager(index=oi.HashIndex()),
+    executor  = oi.Serial(decode_buckets=[1, 2, 4, 8, 16, 32, 64, 128, 256]),
     trace     = oi.Trace("trace.json", steps=(16, 8), gpu="layer"),
 )
-engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
+engine.serve(port=8000, timeout=60.0)              # 起 worker，之后控制权在 Rust
+
+with engine.start() as e:                          # 或者：在当前线程上同步运行，退出时释放显存
+    e.generate(prompts, 16)
+engine.save("run.json", port=8000)                 # 或者：存档，以后 python -m openinfer serve run.json
 ```
 
 ---
@@ -998,7 +1074,7 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 以下事项方向已定，具体细节在实现过程中确定：
 
 1. **原语接口**：7 项原语各自的函数签名，在 M0 实现时确定。
-2. **组件的“需要 / 提供”声明**：能力名称的命名与校验规则。
+2. **组件的“需要 / 提供”声明**：机制与命名规则已定（2.3.1），具体的能力名在第一个需要它的组件出现时定义。
 3. **Rust 侧 CUDA 绑定**：「建议」先用 cudarc，封装在原语之后，以后可替换。
 4. **启动速度优化**：权重加载、CUDA Graph 预录制耗时（崩溃重启策略下很重要）。
 5. **暂时搁置、需要时再做**：带宽延迟可配的仿真存储 / 传输层级、不用 GPU 的离线仿真器、Python 写的策略原型。它们都可以作为普通组件加入，不需要改动骨架。
@@ -1015,6 +1091,12 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 原语共 7 项（含通信组） | 通信器需要多 rank 协调创建，组件无法自行完成 |
 | trait 按需提取 | 扩展点无法提前预测；源码级重构代价低 |
 | 组合机制：配置树 + Rust 工厂 | 第三方组件无需 Python 绑定；先整体校验再构造；配置可存档复现 |
+| `oi.Engine` 只是描述，`start()` / `serve()` / `save()` 是用法 | 主进程不碰 CUDA；写错的配置在加载权重之前就报出来；同步运行、起服务、存档用同一份数据 |
+| 引擎是配置树的根，不是组件；HTTP 服务也不是 | 引擎是保证不变量的协调者，不是策略；核心库不依赖服务层 |
+| 还没有第二种实现的槽位先用具体类型占住 | 配置格式现在就定下来，以后提取 trait 时存档和用户代码不用改 |
+| 组件用 `validate` 对照模型检查，`needs` / `provides` 只管组件之间 | M0 的检查要比较数值、按缓存组逐个报错，能力字符串表达不了 |
+| 派生默认值在存档里保持 `null` | 写死之后只改 `max_rows` 就会和旧的桶、单元数冲突 |
+| 用 `inventory` 注册，不用显式清单 | 加组件不用改任何清单；两种做法对第三方都是一行；实测写了 `use` 就不会被链接器丢掉 |
 | 源码级扩展为主，自建发行版 | 二进制 ABI 维护成本高 |
 | 二进制 ABI 只有算子一套 | 算子数量多、编译慢，需要独立分发；传输和存储交给 NIXL |
 | 传输 / 存储的二进制扩展走 NIXL | NIXL 已有 UCX、GDS、Mooncake 等后端和插件机制，主流推理框架都在用 |

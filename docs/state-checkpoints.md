@@ -23,19 +23,19 @@
   1. 消息边界提示（受保护层）：服务层用聊天模板算出 system prompt（含工具定义）的结尾、最后一条用户消息之前的位置，经 `checkpoint_hints` 交给引擎（`ChatTemplate::branch_points`）。
   2. 分叉点（受保护层）：KV 匹配得比可恢复的 checkpoint 更深时，在 KV 匹配处补一个。没有消息结构的请求靠它：第 2 个请求补上，第 3 个起命中。
   3. prompt 末尾（观察层）：`align_down(L − 1)`，用于同一 prompt 重发与多轮续接。
-- 每个请求最多新存 `checkpoints_per_request` 个；任意两个相隔至少 `checkpoint_spacing` 个 token，**请求恢复所用的那个也算在内**。decode 不写。
+- 每个请求最多新存 `per_request` 个；任意两个相隔至少 `spacing` 个 token，**请求恢复所用的那个也算在内**。decode 不写。
 
 **淘汰**（`cache/manager.rs`）
 - 两层：受保护层（来自提示或分叉点，或被真正用来恢复过）和观察层（末尾 checkpoint，被用来恢复一次就升层）。
 - 层内按"最近一次被真正用来恢复"做 LRU：请求只是经过某个前缀、并没有用它的 state 恢复，不刷新它。
 - 新 checkpoint 只能挤掉层级不高于自己的。
 
-**可配置项**（模型入口文件里传给 `oi.serve` / `oi.Engine`；Rust 侧是 `CheckpointPolicy`）
+**可配置项**（模型入口文件里的 `oi.KVManager(state_units=..., checkpoints=oi.StateCheckpoints(per_request=..., spacing=...))`；Rust 侧是 `CheckpointPolicy`）
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
-| `checkpoints_per_request` | 2 | 每个请求最多新存几个（0 表示不存） |
-| `checkpoint_spacing` | 256 | 一个请求的 checkpoint 之间（含它恢复所用的那个）至少相隔多少 token |
+| `checkpoints.per_request` | 2 | 每个请求最多新存几个（0 表示不存） |
+| `checkpoints.spacing` | 256 | 一个请求的 checkpoint 之间（含它恢复所用的那个）至少相隔多少 token |
 | `state_units` | 4 × `max_rows` | State 池的单元数，live state 与 checkpoint 共用 |
 
 **计数器**（`Engine::stats()` / `engine.info()`）：`checkpoints_requested`、`checkpoints_reserved`、`checkpoints_dropped`（池子太紧放弃的）、`checkpoints_evicted_probation` / `_protected`、`checkpoint_tokens_lost`（KV 已经匹配、却因为缺 checkpoint 而重算的 token 数之和）。
