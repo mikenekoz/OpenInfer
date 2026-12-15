@@ -866,6 +866,7 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - 开销：layer 档每步 +38 μs（+0.38%，图内 +29 μs，约 44 个时间戳 × 0.66 μs），op 档 +814 μs（+7.9%，图内 +612 μs；其余是每步写出约 1070 个事件的 CPU 时间）。每张带时间戳的图第一次重放多约 0.5 ms（图在首次发射时上传），只影响窗口里的第一步。
 - 每步 GPU 时间（第 151–250 步，中位 9.59 ms）：30 个 GDN 层合计 4.90 ms（每层约 163 μs，不随上下文变），10 个全注意力层 3.94 ms（每层约 394 μs，合计每多一个 token +11.6 μs），lm_head 0.68 ms（7.1%），采样 37 μs，embedding、gather、final_norm 合计约 11 μs。
 - 按算子：`linear_bf16` 29%（320 个），`paged_attention_bf16` 24.8%（10 个，每个约 252 μs，每 token +1.16 μs），`moe_gemm` 16%（80 个），lm_head 的 `linear_bf16_f32` 6.7%，`gated_delta_rule_bf16` 5.5%，其余每类不到 3.1%。第 ③ 步看到的图时间随上下文增长全部来自 `paged_attention`：它每（行，头）一个 block，B=1 时只有 16 个 block 串行扫完整个上下文，是下一步优化的首要目标（拆分上下文并行，即 flash-decoding 式的 split-K）。
+- 随后（2026-12-15，由 Gemini Neon 在 GPU 上实现，经审查与复测）`paged_attention` 改写为 split-K：每步不超过 32 行时把上下文切段并行，再用一个合并 kernel 汇总（workspace 封顶 36 MiB，放不下时退回单遍 kernel）；共享同一个 KV 头的查询头只读一次 KV，`cp.async` 双缓冲，每个位置只做 warp 内归约；prefill 两行一组共享 KV 读取。每行切几段、怎么分组合并只取决于这一行自己的可见长度，各条路径的归约顺序相同，结果与批次组成、桶大小逐位无关（测试覆盖 7 种执行方式）。单算子（35B 形状）：B=1 上下文 256 / 4096 / 32768 从 181 / 2856 / 22811 μs 降到 8.2 / 12.6 / 36.9 μs，2048 行的 prefill 从 29.8 ms 降到 1.25 ms；35B decode 中每次调用 252 → 7.8 μs，不再随上下文增长，一步的 GPU 时间 10.2 → 7.7 ms。已知限制：block table 2048 宽（32k 上下文）时 split-K 只覆盖到 8 行，16–32 行退回单遍。
 
 **原型实测**（2026-12-13，脚本原型：每个节点之后插一个时间戳 kernel，框架未改；正式实现完成后复测）：
 - decode B=1：linear（GEMV）占 GPU 时间 82%，带宽 1.2–1.4 TB/s，lm_head（248320×2560）单个 0.88 ms；主要受权重带宽限制，不是每个 kernel 的延迟。

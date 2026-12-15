@@ -956,3 +956,748 @@ fn engine_batches_and_caches_like_single_requests() {
     assert!(batched.kv().stats().cached_units > 0);
     gpu.stream.synchronize().unwrap();
 }
+
+/// CPU reference for one query row and all `hq` heads given paged K/V caches.
+#[allow(clippy::too_many_arguments)]
+fn cpu_paged_attention_row(
+    q_row: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    table_row: &[i32],
+    count: usize,
+    hq: usize,
+    hkv: usize,
+    dim: usize,
+    bs: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; hq * dim];
+    if count == 0 {
+        return out;
+    }
+    let g = hq / hkv;
+    let unit_stride = bs * hkv * dim;
+    for h in 0..hq {
+        let qh = &q_row[h * dim..(h + 1) * dim];
+        let kvh = h / g;
+        let mut scores = Vec::with_capacity(count);
+        let mut max_s = f32::NEG_INFINITY;
+        for p in 0..count {
+            let unit = table_row[p / bs] as usize;
+            let k_off = unit * unit_stride + ((p % bs) * hkv + kvh) * dim;
+            let mut dot = 0.0f64;
+            for d in 0..dim {
+                dot += qh[d] as f64 * k_cache[k_off + d] as f64;
+            }
+            let s = (scale as f64 * dot) as f32;
+            max_s = max_s.max(s);
+            scores.push(s);
+        }
+        let mut sum = 0.0f64;
+        let mut acc = vec![0.0f64; dim];
+        for (p, &s) in scores.iter().enumerate() {
+            let w = (s - max_s).exp() as f64;
+            sum += w;
+            let unit = table_row[p / bs] as usize;
+            let v_off = unit * unit_stride + ((p % bs) * hkv + kvh) * dim;
+            for d in 0..dim {
+                acc[d] += w * v_cache[v_off + d] as f64;
+            }
+        }
+        let oh = &mut out[h * dim..(h + 1) * dim];
+        for d in 0..dim {
+            oh[d] = (acc[d] / sum) as f32;
+        }
+    }
+    out
+}
+
+fn paged_attn_op(gpu: &mut Gpu, dt: DType) -> Arc<openinfer_core::ops::OpDef> {
+    let i32_dt = DType::I32;
+    let schema = AttrSchema::new([("scale", AttrType::Scalar(AttrScalar::F32))]).unwrap();
+    gpu.op("paged_attention.cu", &format!("paged_attention_{dt}"), &[dt, dt, dt, i32_dt, i32_dt, i32_dt], &[dt], schema)
+}
+
+fn run_paged_with_ws<T: Float>(
+    gpu: &Gpu,
+    inst: &openinfer_core::ops::OpInstance,
+    inputs: &[TensorDesc],
+    o_shape: &[i64],
+    ws: Option<&openinfer_api::memory::DeviceRegion>,
+) -> Vec<T> {
+    let n: usize = o_shape.iter().map(|&x| x as usize).product();
+    let (d_out, mut o) = gpu.upload::<T>(&vec![73.0f32; n], o_shape);
+    unsafe { inst.launch(inputs, std::slice::from_mut(&mut o), ws, &gpu.stream).unwrap() };
+    gpu.stream.synchronize().unwrap();
+    gpu.download::<T>(&d_out, n)
+}
+
+fn raw_bytes_of<T>(slice: &[T]) -> Vec<u8> {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)).to_vec() }
+}
+
+/// Long contexts across chunk/group boundaries, non-multiple lengths & block sizes, GQA ratios
+/// (including G > 8), general non-256 head dims, prefill rows, zero rows, and padding rows.
+fn check_paged_long_and_edges<T: Float>() {
+    let mut gpu = Gpu::new();
+    let op = paged_attn_op(&mut gpu, T::DTYPE);
+
+    // 1. D = 256 fast path, GQA=8 (Hq=16, Hkv=2), BS=16: mixed lengths across 16/512/4096 boundaries,
+    //    plus zero-length and padding rows past cu_seqlens[B].
+    {
+        const HQ: usize = 16;
+        const HKV: usize = 2;
+        const D: usize = 256;
+        const BS: usize = 16;
+        const SCALE: f32 = 0.0625;
+        let inst = op.instantiate(0, [("scale", AttrValue::from(SCALE))]).unwrap();
+
+        let lens: [i32; 9] = [1, 15, 16, 17, 73, 512, 513, 4097, 0];
+        let b_cnt = lens.len();
+        let rows = b_cnt + 2; // 2 trailing padding rows past cu_seqlens[B]
+        let m_width = 257usize; // 257 * 16 = 4112 >= 4097
+        let total_units: usize = lens.iter().map(|&l| (l as usize).div_ceil(BS)).sum::<usize>().max(1);
+
+        let k_host = values::<T>(total_units * BS * HKV * D, 101);
+        let v_host = values::<T>(total_units * BS * HKV * D, 102);
+        let q_host = values::<T>(rows * HQ * D, 103);
+        let (_dk, kc) = gpu.upload::<T>(&k_host, &[total_units as i64, BS as i64, HKV as i64, D as i64]);
+        let (_dv, vc) = gpu.upload::<T>(&v_host, &[total_units as i64, BS as i64, HKV as i64, D as i64]);
+        let (_dq, tq) = gpu.upload::<T>(&q_host, &[rows as i64, HQ as i64, D as i64]);
+
+        let mut table = vec![0i32; b_cnt * m_width];
+        let mut cursor = 0usize;
+        for (b, &l) in lens.iter().enumerate() {
+            let need = (l as usize).div_ceil(BS);
+            for slot in 0..need {
+                // Non-contiguous unit permutation
+                table[b * m_width + slot] = ((cursor * 7 + 3) % total_units) as i32;
+                cursor += 1;
+            }
+        }
+        let cu: Vec<i32> = (0..=b_cnt as i32).collect();
+        let (_dt, t_tbl) = gpu.upload_i32(&table, &[b_cnt as i64, m_width as i64]);
+        let (_dc, t_cu) = gpu.upload_i32(&cu, &[(b_cnt + 1) as i64]);
+        let (_dl, t_lens) = gpu.upload_i32(&lens, &[b_cnt as i64]);
+        let inputs = [tq, kc, vc, t_tbl, t_cu, t_lens];
+
+        let ws_bytes = inst.workspace_bytes(&inputs);
+        assert!(ws_bytes > 0 && ws_bytes <= 40 << 20, "unexpected workspace {ws_bytes}");
+        let ws = gpu.dev.carve(ws_bytes, MemTag::Activations).unwrap();
+
+        let got_split = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[rows as i64, HQ as i64, D as i64], Some(&ws));
+        let got_single = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[rows as i64, HQ as i64, D as i64], None);
+        assert_eq!(raw_bytes_of(&got_split), raw_bytes_of(&got_single), "split vs single bit-exact ({})", T::DTYPE);
+
+        for r in 0..rows {
+            let count = if r < b_cnt { lens[r] as usize } else { 0 };
+            let tbl_row = if r < b_cnt { &table[r * m_width..(r + 1) * m_width] } else { &[] };
+            let want = cpu_paged_attention_row(
+                &q_host[r * HQ * D..(r + 1) * HQ * D],
+                &k_host,
+                &v_host,
+                tbl_row,
+                count,
+                HQ,
+                HKV,
+                D,
+                BS,
+                SCALE,
+            );
+            let got_row = &got_split[r * HQ * D..(r + 1) * HQ * D];
+            if count == 0 {
+                assert!(got_row.iter().all(|x| x.to_f32() == 0.0), "zero/padding row {r} ({})", T::DTYPE);
+            } else {
+                assert_close(&format!("d256 row {r} ctx={count}"), got_row, &want);
+            }
+        }
+    }
+
+    // 2. Non-16 block size (BS=7), GQA ratios G=1, G=4, and G=12 (> kMaxWarps=8) on D=256.
+    for (hq, hkv, bs, ctx) in [(4usize, 4usize, 7usize, 95usize), (16, 4, 13, 130), (12, 1, 7, 100)] {
+        const D: usize = 256;
+        const SCALE: f32 = 0.0625;
+        let inst = op.instantiate(0, [("scale", AttrValue::from(SCALE))]).unwrap();
+        let units = ctx.div_ceil(bs);
+        let k_host = values::<T>(units * bs * hkv * D, 200 + hq as u64);
+        let v_host = values::<T>(units * bs * hkv * D, 250 + hq as u64);
+        let q_host = values::<T>(hq * D, 300 + hq as u64);
+        let (_dk, kc) = gpu.upload::<T>(&k_host, &[units as i64, bs as i64, hkv as i64, D as i64]);
+        let (_dv, vc) = gpu.upload::<T>(&v_host, &[units as i64, bs as i64, hkv as i64, D as i64]);
+        let (_dq, tq) = gpu.upload::<T>(&q_host, &[1, hq as i64, D as i64]);
+        let table: Vec<i32> = (0..units as i32).rev().collect();
+        let (_dt, t_tbl) = gpu.upload_i32(&table, &[1, units as i64]);
+        let (_dc, t_cu) = gpu.upload_i32(&[0, 1], &[2]);
+        let (_dl, t_lens) = gpu.upload_i32(&[ctx as i32], &[1]);
+        let inputs = [tq, kc, vc, t_tbl, t_cu, t_lens];
+        let ws_bytes = inst.workspace_bytes(&inputs);
+        let ws = (ws_bytes > 0).then(|| gpu.dev.carve(ws_bytes, MemTag::Activations).unwrap());
+        let got_split = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[1, hq as i64, D as i64], ws.as_ref());
+        let got_single = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[1, hq as i64, D as i64], None);
+        assert_eq!(raw_bytes_of(&got_split), raw_bytes_of(&got_single), "GQA {hq}/{hkv} BS={bs}");
+        let want = cpu_paged_attention_row(&q_host, &k_host, &v_host, &table, ctx, hq, hkv, D, bs, SCALE);
+        assert_close(&format!("GQA {hq}/{hkv} BS={bs}"), &got_split, &want);
+    }
+
+    // 3. General path (non-256 head dims across all 3 kMaxPerLane tiers: 64, 160, 300).
+    for (dim, hq, hkv, bs, ctx) in [(64usize, 4usize, 2usize, 8usize, 85usize), (160, 6, 2, 16, 70), (300, 2, 1, 5, 41)]
+    {
+        let scale = (dim as f32).powf(-0.5);
+        let inst = op.instantiate(0, [("scale", AttrValue::from(scale))]).unwrap();
+        let units = ctx.div_ceil(bs);
+        let k_host = values::<T>(units * bs * hkv * dim, 400 + dim as u64);
+        let v_host = values::<T>(units * bs * hkv * dim, 450 + dim as u64);
+        let q_host = values::<T>(hq * dim, 500 + dim as u64);
+        let (_dk, kc) = gpu.upload::<T>(&k_host, &[units as i64, bs as i64, hkv as i64, dim as i64]);
+        let (_dv, vc) = gpu.upload::<T>(&v_host, &[units as i64, bs as i64, hkv as i64, dim as i64]);
+        let (_dq, tq) = gpu.upload::<T>(&q_host, &[1, hq as i64, dim as i64]);
+        let table: Vec<i32> = (0..units as i32).collect();
+        let (_dt, t_tbl) = gpu.upload_i32(&table, &[1, units as i64]);
+        let (_dc, t_cu) = gpu.upload_i32(&[0, 1], &[2]);
+        let (_dl, t_lens) = gpu.upload_i32(&[ctx as i32], &[1]);
+        let inputs = [tq, kc, vc, t_tbl, t_cu, t_lens];
+        let ws_bytes = inst.workspace_bytes(&inputs);
+        let ws = (ws_bytes > 0).then(|| gpu.dev.carve(ws_bytes, MemTag::Activations).unwrap());
+        let got_split = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[1, hq as i64, dim as i64], ws.as_ref());
+        let got_single = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[1, hq as i64, dim as i64], None);
+        assert_eq!(raw_bytes_of(&got_split), raw_bytes_of(&got_single), "general dim={dim}");
+        let want = cpu_paged_attention_row(&q_host, &k_host, &v_host, &table, ctx, hq, hkv, dim, bs, scale);
+        assert_close(&format!("general dim={dim}"), &got_split, &want);
+    }
+
+    // 4. Prefill rows (D=256, straddling the 512 -> 513 chunk-size boundary + mixed sequence + zero + padding).
+    {
+        const HQ: usize = 8;
+        const HKV: usize = 2;
+        const D: usize = 256;
+        const BS: usize = 16;
+        const SCALE: f32 = 0.0625;
+        let inst = op.instantiate(0, [("scale", AttrValue::from(SCALE))]).unwrap();
+
+        // seq 0: 525 prefill rows with 5 prefix tokens (counts 6..=530, straddling 512/513)
+        // seq 1: 3 prefill rows (counts 1..=3)
+        // seq 2: 2 rows with kv_lens=0 (both see nothing -> zeros)
+        // + 1 trailing padding row past cu_seqlens[B]
+        let seq0_rows = 525usize;
+        let seq0_prefix = 5usize;
+        let seq0_kv = seq0_prefix + seq0_rows; // 530
+        let rows = seq0_rows + 3 + 2 + 1; // 531
+        let m_width = seq0_kv.div_ceil(BS); // 34
+        let units = m_width + 1;
+
+        let k_host = values::<T>(units * BS * HKV * D, 601);
+        let v_host = values::<T>(units * BS * HKV * D, 602);
+        let q_host = values::<T>(rows * HQ * D, 603);
+        let (_dk, kc) = gpu.upload::<T>(&k_host, &[units as i64, BS as i64, HKV as i64, D as i64]);
+        let (_dv, vc) = gpu.upload::<T>(&v_host, &[units as i64, BS as i64, HKV as i64, D as i64]);
+        let (_dq, tq) = gpu.upload::<T>(&q_host, &[rows as i64, HQ as i64, D as i64]);
+
+        let mut table = vec![0i32; 3 * m_width];
+        for (i, slot) in table[..m_width].iter_mut().enumerate() {
+            *slot = ((i * 5 + 1) % m_width) as i32;
+        }
+        table[m_width] = m_width as i32; // seq 1 unit
+        let cu = [0i32, seq0_rows as i32, (seq0_rows + 3) as i32, (seq0_rows + 5) as i32];
+        let lens = [seq0_kv as i32, 3, 0];
+        let (_dt, t_tbl) = gpu.upload_i32(&table, &[3, m_width as i64]);
+        let (_dc, t_cu) = gpu.upload_i32(&cu, &[4]);
+        let (_dl, t_lens) = gpu.upload_i32(&lens, &[3]);
+        let inputs = [tq, kc, vc, t_tbl, t_cu, t_lens];
+
+        let got = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[rows as i64, HQ as i64, D as i64], None);
+        // Check critical rows: start, subtile boundary, straddling 512/513, end of seq 0, all of seq 1, zeros, padding.
+        let check_rows: Vec<usize> =
+            [0, 1, 10, 11, 15, 16, 505, 506, 507, 508, 509, 523, 524, 525, 526, 527, 528, 529, 530].to_vec();
+        for r in check_rows {
+            let (b, count) = if r < seq0_rows {
+                (0usize, seq0_prefix + r + 1)
+            } else if r < seq0_rows + 3 {
+                (1usize, r - seq0_rows + 1)
+            } else {
+                (2usize, 0usize)
+            };
+            let got_row = &got[r * HQ * D..(r + 1) * HQ * D];
+            if count == 0 {
+                assert!(got_row.iter().all(|x| x.to_f32() == 0.0), "prefill zero/pad row {r} ({})", T::DTYPE);
+            } else {
+                let want = cpu_paged_attention_row(
+                    &q_host[r * HQ * D..(r + 1) * HQ * D],
+                    &k_host,
+                    &v_host,
+                    &table[b * m_width..(b + 1) * m_width],
+                    count,
+                    HQ,
+                    HKV,
+                    D,
+                    BS,
+                    SCALE,
+                );
+                assert_close(&format!("prefill row {r} ctx={count}"), got_row, &want);
+            }
+        }
+    }
+}
+
+#[test]
+fn paged_attention_long_and_edge_cases() {
+    check_paged_long_and_edges::<f32>();
+    check_paged_long_and_edges::<f16>();
+    check_paged_long_and_edges::<bf16>();
+}
+
+/// Strict bit-for-bit batch invariance: a row's output must be identical across:
+///   (a) alone (Split-K, 16 combine warps, tight M),
+///   (b) alone without workspace (Single-Pass),
+///   (c) alone with wide block_table (M = 2048),
+///   (d) inside a mixed decode batch (B = 8, Split-K with 4 combine warps),
+///   (e) padded into a larger bucket (B = 16 with zero & trailing padding rows),
+///   (f) inside a large batch (B = 40 > kMaxSplitRows, Single-Pass),
+///   (g) inside a causal prefill batch (Tiled-Q BM = 2, even/odd rows and straddling 512/513).
+fn check_batch_invariance<T: Float>(dim: usize, hq: usize, hkv: usize) {
+    let mut gpu = Gpu::new();
+    let op = paged_attn_op(&mut gpu, T::DTYPE);
+    let scale = (dim as f32).powf(-0.5);
+    let inst = op.instantiate(0, [("scale", AttrValue::from(scale))]).unwrap();
+    const BS: usize = 16;
+
+    // Shared physical KV cache large enough for ctx=4100 (257 units) + distractor units.
+    let max_ctx = 4100usize;
+    let units = max_ctx.div_ceil(BS) + 16;
+    let k_host = values::<T>(units * BS * hkv * dim, 701);
+    let v_host = values::<T>(units * BS * hkv * dim, 702);
+    let (_dk, kc) = gpu.upload::<T>(&k_host, &[units as i64, BS as i64, hkv as i64, dim as i64]);
+    let (_dv, vc) = gpu.upload::<T>(&v_host, &[units as i64, BS as i64, hkv as i64, dim as i64]);
+
+    let ws_max_q = unsafe { TensorDesc::from_raw(0, &[64, hq as i64, dim as i64], T::DTYPE) }.unwrap();
+    let ws_max_tbl = unsafe { TensorDesc::from_raw(0, &[64, 2048], DType::I32) }.unwrap();
+    let ws_max_cu = unsafe { TensorDesc::from_raw(0, &[65], DType::I32) }.unwrap();
+    let ws_max_lens = unsafe { TensorDesc::from_raw(0, &[64], DType::I32) }.unwrap();
+    let ws_bytes = inst.workspace_bytes(&[ws_max_q, kc, vc, ws_max_tbl, ws_max_cu, ws_max_lens]);
+    let ws = gpu.dev.carve(ws_bytes.max(256), MemTag::Activations).unwrap();
+
+    // Target sequence unit map and distinct queries at critical lengths across chunk/group regimes.
+    let target_units: Vec<i32> = (0..max_ctx.div_ceil(BS)).map(|i| ((i * 11 + 5) % units) as i32).collect();
+    let test_ctxs = [1usize, 17, 73, 512, 513, 600, 4100];
+    let q_targets: Vec<Vec<f32>> =
+        test_ctxs.iter().enumerate().map(|(i, _)| values::<T>(hq * dim, 800 + i as u64)).collect();
+
+    // (a) Baseline: each target row alone (Split-K, tight M).
+    let mut alone_bytes: Vec<Vec<u8>> = Vec::new();
+    for (idx, &ctx) in test_ctxs.iter().enumerate() {
+        let m = ctx.div_ceil(BS).max(2);
+        let (_dq, tq) = gpu.upload::<T>(&q_targets[idx], &[1, hq as i64, dim as i64]);
+        let mut tbl = vec![0i32; m];
+        tbl[..ctx.div_ceil(BS)].copy_from_slice(&target_units[..ctx.div_ceil(BS)]);
+        let (_dt, t_tbl) = gpu.upload_i32(&tbl, &[1, m as i64]);
+        let (_dc, t_cu) = gpu.upload_i32(&[0, 1], &[2]);
+        let (_dl, t_lens) = gpu.upload_i32(&[ctx as i32], &[1]);
+        let inputs = [tq, kc, vc, t_tbl, t_cu, t_lens];
+
+        let out_a = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[1, hq as i64, dim as i64], Some(&ws));
+        let bytes_a = raw_bytes_of(&out_a);
+
+        // (b) Alone without workspace (Single-Pass)
+        let out_b = run_paged_with_ws::<T>(&gpu, &inst, &inputs, &[1, hq as i64, dim as i64], None);
+        assert_eq!(raw_bytes_of(&out_b), bytes_a, "single-pass mismatch ctx={ctx} dim={dim} ({})", T::DTYPE);
+
+        // (c) Alone with wide block_table M = 2048
+        let mut wide_tbl = vec![0i32; 2048];
+        wide_tbl[..ctx.div_ceil(BS)].copy_from_slice(&target_units[..ctx.div_ceil(BS)]);
+        let (_dtw, t_tbl_w) = gpu.upload_i32(&wide_tbl, &[1, 2048]);
+        let out_c = run_paged_with_ws::<T>(
+            &gpu,
+            &inst,
+            &[tq, kc, vc, t_tbl_w, t_cu, t_lens],
+            &[1, hq as i64, dim as i64],
+            Some(&ws),
+        );
+        assert_eq!(raw_bytes_of(&out_c), bytes_a, "wide-M mismatch ctx={ctx} dim={dim} ({})", T::DTYPE);
+
+        alone_bytes.push(bytes_a);
+    }
+
+    // (d) Mixed decode batch B=8 (Split-K, 4 combine warps), (e) Padded bucket B=16, (f) Large batch B=40 (Single-Pass).
+    let m_batch = max_ctx.div_ceil(BS); // 257
+    for &(batch, total_rows, label) in &[(8usize, 8usize, "batch8"), (16, 18, "padded16"), (40, 40, "batch40")] {
+        let mut q_all = values::<T>(total_rows * hq * dim, 900 + batch as u64);
+        let mut tbl_all = vec![0i32; batch * m_batch];
+        let mut lens_all = vec![0i32; batch];
+        let cu_all: Vec<i32> = (0..=batch as i32).collect();
+        // Place our 7 target rows at varied positions in the batch; other slots get distractors or zeros.
+        let positions: [usize; 7] = [0, 1, 2, 3, 4, 5, 7];
+        for b in 0..batch {
+            if b % 3 == 0 {
+                lens_all[b] = 0;
+            } else {
+                lens_all[b] = 35;
+                for m in 0..3 {
+                    tbl_all[b * m_batch + m] = ((b + m) % units) as i32;
+                }
+            }
+        }
+        for (idx, (&pos, &ctx)) in positions.iter().zip(&test_ctxs).enumerate() {
+            q_all[pos * hq * dim..(pos + 1) * hq * dim].copy_from_slice(&q_targets[idx]);
+            lens_all[pos] = ctx as i32;
+            let n_u = ctx.div_ceil(BS);
+            tbl_all[pos * m_batch..pos * m_batch + n_u].copy_from_slice(&target_units[..n_u]);
+        }
+        let (_dq, tq) = gpu.upload::<T>(&q_all, &[total_rows as i64, hq as i64, dim as i64]);
+        let (_dt, t_tbl) = gpu.upload_i32(&tbl_all, &[batch as i64, m_batch as i64]);
+        let (_dc, t_cu) = gpu.upload_i32(&cu_all, &[(batch + 1) as i64]);
+        let (_dl, t_lens) = gpu.upload_i32(&lens_all, &[batch as i64]);
+        let got = run_paged_with_ws::<T>(
+            &gpu,
+            &inst,
+            &[tq, kc, vc, t_tbl, t_cu, t_lens],
+            &[total_rows as i64, hq as i64, dim as i64],
+            Some(&ws),
+        );
+        let row_elems = hq * dim;
+        for (idx, (&pos, &ctx)) in positions.iter().zip(&test_ctxs).enumerate() {
+            let got_row = raw_bytes_of(&got[pos * row_elems..(pos + 1) * row_elems]);
+            assert_eq!(got_row, alone_bytes[idx], "{label} mismatch at pos={pos} ctx={ctx} dim={dim} ({})", T::DTYPE);
+        }
+        // Check trailing padding rows past cu_seqlens[B] are exact zeros.
+        for r in batch..total_rows {
+            assert!(
+                got[r * row_elems..(r + 1) * row_elems].iter().all(|x| x.to_f32() == 0.0),
+                "{label} trailing pad row {r}"
+            );
+        }
+    }
+
+    // (g) Inside a causal prefill batch (100 rows starting at prefix 500 -> counts 501..=600,
+    //     hitting ctx=512 (row 11, odd), ctx=513 (row 12, even), ctx=600 (row 99, odd) in Tiled-Q Prefill).
+    {
+        let pf_rows = 100usize;
+        let pf_prefix = 500usize;
+        let pf_kv = pf_prefix + pf_rows; // 600
+        let m_pf = pf_kv.div_ceil(BS);
+        let mut q_pf = values::<T>(pf_rows * hq * dim, 950);
+        // Embed target queries for ctx=512 (idx 3), ctx=513 (idx 4), ctx=600 (idx 5).
+        let embedded = [(11usize, 3usize), (12usize, 4usize), (99usize, 5usize)];
+        for &(r, idx) in &embedded {
+            q_pf[r * hq * dim..(r + 1) * hq * dim].copy_from_slice(&q_targets[idx]);
+        }
+        let (_dq, tq) = gpu.upload::<T>(&q_pf, &[pf_rows as i64, hq as i64, dim as i64]);
+        let (_dt, t_tbl) = gpu.upload_i32(&target_units[..m_pf], &[1, m_pf as i64]);
+        let (_dc, t_cu) = gpu.upload_i32(&[0, pf_rows as i32], &[2]);
+        let (_dl, t_lens) = gpu.upload_i32(&[pf_kv as i32], &[1]);
+        let got = run_paged_with_ws::<T>(
+            &gpu,
+            &inst,
+            &[tq, kc, vc, t_tbl, t_cu, t_lens],
+            &[pf_rows as i64, hq as i64, dim as i64],
+            Some(&ws),
+        );
+        let row_elems = hq * dim;
+        for &(r, idx) in &embedded {
+            let got_row = raw_bytes_of(&got[r * row_elems..(r + 1) * row_elems]);
+            assert_eq!(
+                got_row,
+                alone_bytes[idx],
+                "prefill mismatch row={r} ctx={} dim={dim} ({})",
+                test_ctxs[idx],
+                T::DTYPE
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_attention_strict_batch_invariance() {
+    check_batch_invariance::<bf16>(256, 16, 2);
+    check_batch_invariance::<f16>(256, 8, 2);
+    check_batch_invariance::<f32>(256, 8, 2);
+    check_batch_invariance::<bf16>(96, 4, 2);
+}
+
+/// A captured CUDA Graph for paged_attention replayed with changing kv_lens, block_table, and q
+/// must produce bit-for-bit identical output to eager launches and match the CPU reference.
+#[test]
+fn paged_attention_cuda_graph_changing_kv_lens() {
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const D: usize = 256;
+    const BS: usize = 16;
+    const B: usize = 4;
+    const M: usize = 256; // up to 4096 tokens
+    const SCALE: f32 = 0.0625;
+
+    let mut gpu = Gpu::new();
+    let op = paged_attn_op(&mut gpu, DType::BF16);
+    let inst = op.instantiate(0, [("scale", AttrValue::from(SCALE))]).unwrap();
+
+    // Physical pool large enough for 2 full 4096-token sequences + smaller ones.
+    let units = 600usize;
+    let k_host = values::<bf16>(units * BS * HKV * D, 1101);
+    let v_host = values::<bf16>(units * BS * HKV * D, 1102);
+    let (_dk, kc) = gpu.upload::<bf16>(&k_host, &[units as i64, BS as i64, HKV as i64, D as i64]);
+    let (_dv, vc) = gpu.upload::<bf16>(&v_host, &[units as i64, BS as i64, HKV as i64, D as i64]);
+
+    // Fixed device buffers whose contents are mutated between CUDA Graph replays.
+    let q_elems = B * HQ * D;
+    let (dq, tq) = gpu.empty(&[B as i64, HQ as i64, D as i64], DType::BF16);
+    let (d_tbl, t_tbl) = gpu.empty(&[B as i64, M as i64], DType::I32);
+    let (d_cu, t_cu) = gpu.upload_i32(&[0, 1, 2, 3, 4], &[(B + 1) as i64]);
+    let (d_lens, t_lens) = gpu.empty(&[B as i64], DType::I32);
+    let (d_out_graph, mut o_graph) = gpu.empty(&[B as i64, HQ as i64, D as i64], DType::BF16);
+    let (d_out_eager, mut o_eager) = gpu.empty(&[B as i64, HQ as i64, D as i64], DType::BF16);
+    let _ = d_cu;
+
+    let inputs = [tq, kc, vc, t_tbl, t_cu, t_lens];
+    let ws_bytes = inst.workspace_bytes(&inputs);
+    let ws = gpu.dev.carve(ws_bytes.max(256), MemTag::Activations).unwrap();
+
+    // Initialize inputs with valid data before capture (capture records kernel launches only).
+    let stage = gpu.host.carve((B * M * 4).max(q_elems * 2) as u64, MemTag::Staging).unwrap();
+    let copy_to = |dst: &openinfer_api::memory::DeviceRegion, bytes: &[u8]| unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), stage.as_ptr(), bytes.len());
+        backend::memcpy(dst.ptr(), stage.as_ptr() as u64, bytes.len() as u64).unwrap();
+    };
+    copy_to(&d_lens, &raw_bytes_of(&[1i32, 1, 1, 0]));
+    copy_to(&d_tbl, &raw_bytes_of(&vec![0i32; B * M]));
+
+    // Warm up once outside capture so nvcc/CUDA module init happens prior to capture.
+    unsafe { inst.launch(&inputs, std::slice::from_mut(&mut o_graph), Some(&ws), &gpu.stream).unwrap() };
+    gpu.stream.synchronize().unwrap();
+
+    gpu.stream.begin_capture().unwrap();
+    unsafe { inst.launch(&inputs, std::slice::from_mut(&mut o_graph), Some(&ws), &gpu.stream).unwrap() };
+    let graph = gpu.stream.end_capture().unwrap();
+
+    // Replay the captured graph across wildly changing kv_lens crossing every chunk/group boundary.
+    let steps: [[i32; B]; 4] = [[1, 15, 0, 0], [17, 73, 512, 0], [513, 1000, 2050, 0], [4096, 37, 0, 0]];
+    for (step_idx, lens) in steps.iter().enumerate() {
+        let q_f32 = values::<bf16>(q_elems, 1200 + step_idx as u64);
+        let q_bf16: Vec<bf16> = q_f32.iter().map(|&x| bf16::from_f32(x)).collect();
+        copy_to(&dq, &raw_bytes_of(&q_bf16));
+
+        let mut table = vec![0i32; B * M];
+        let mut cursor = step_idx * 17;
+        for (b, &l) in lens.iter().enumerate() {
+            for slot in 0..(l as usize).div_ceil(BS) {
+                table[b * M + slot] = ((cursor * 13 + 7) % units) as i32;
+                cursor += 1;
+            }
+        }
+        copy_to(&d_tbl, &raw_bytes_of(&table));
+        copy_to(&d_lens, &raw_bytes_of(lens));
+
+        // Poison outputs with sentinel before replay & eager.
+        let sentinel = vec![bf16::from_f32(73.0); q_elems];
+        let sentinel_bytes = raw_bytes_of(&sentinel);
+        copy_to(&d_out_graph, &sentinel_bytes);
+        copy_to(&d_out_eager, &sentinel_bytes);
+
+        unsafe {
+            graph.launch(&gpu.stream).unwrap();
+            inst.launch(&inputs, std::slice::from_mut(&mut o_eager), Some(&ws), &gpu.stream).unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+
+        let got_graph = gpu.download::<bf16>(&d_out_graph, q_elems);
+        let got_eager = gpu.download::<bf16>(&d_out_eager, q_elems);
+        assert_eq!(raw_bytes_of(&got_graph), raw_bytes_of(&got_eager), "graph vs eager mismatch at step {step_idx}");
+
+        for (b, &l) in lens.iter().enumerate() {
+            let got_row = &got_graph[b * HQ * D..(b + 1) * HQ * D];
+            if l == 0 {
+                assert!(got_row.iter().all(|x| x.to_f32() == 0.0), "step {step_idx} row {b} expected zero");
+            } else {
+                let want = cpu_paged_attention_row(
+                    &q_f32[b * HQ * D..(b + 1) * HQ * D],
+                    &k_host,
+                    &v_host,
+                    &table[b * M..(b + 1) * M],
+                    l as usize,
+                    HQ,
+                    HKV,
+                    D,
+                    BS,
+                    SCALE,
+                );
+                assert_close(&format!("cuda graph step {step_idx} row {b} ctx={l}"), got_row, &want);
+            }
+        }
+    }
+    gpu.stream.synchronize().unwrap();
+}
+
+/// Microbenchmark for paged_attention_bf16 at Qwen3.5-35B-A3B shapes (Hq=16, Hkv=2, D=256, BS=16).
+/// Run with: cargo test -p openinfer-core --features cuda --release --test example_kernels
+///           paged_attention_bench -- --include-ignored --nocapture
+#[test]
+#[ignore]
+fn paged_attention_bench() {
+    use openinfer_api::memory::DeviceRegion;
+    use openinfer_core::device::{Event, Stream};
+
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const D: usize = 256;
+    const BS: usize = 16;
+    const SCALE: f32 = 0.0625; // 256^-0.5
+
+    let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("op-cache");
+    let compiler = Compiler::detect().unwrap().with_cache_dir(cache);
+    let mut reg = OpRegistry::new();
+    let dt = DType::BF16;
+    let i32_dt = DType::I32;
+    let schema = AttrSchema::new([("scale", AttrType::Scalar(AttrScalar::F32))]).unwrap();
+    let decl = openinfer_api::ops::OpDecl {
+        name: "paged_attention_bf16".into(),
+        source: PathBuf::from(format!("{KERNELS}/paged_attention.cu")),
+        inputs: vec![dt, dt, dt, i32_dt, i32_dt, i32_dt],
+        outputs: vec![dt],
+        attrs: schema,
+        inplace: vec![],
+        link: vec![],
+    };
+    let op = reg.register(decl, &compiler).unwrap();
+    let inst = op.instantiate(0, [("scale", AttrValue::from(SCALE))]).unwrap();
+
+    // 2 GiB device arena holds distinct physical KV pages for B=64 x ctx=4096 (~512 MiB) plus workspace.
+    let dev = DeviceArena::with_capacity(0, 2 << 30).unwrap();
+    let host = HostArena::reserve(64 << 20).unwrap();
+    let stream = Stream::new(0).unwrap();
+
+    let max_units: usize = 64 * 4096 / BS; // 16384 units -> 256 MiB K + 256 MiB V
+    let unit_elems = BS * HKV * D;
+    let kv_bytes = (max_units * unit_elems * std::mem::size_of::<bf16>()) as u64;
+    let dk = dev.carve(kv_bytes, MemTag::Activations).unwrap();
+    let dv = dev.carve(kv_bytes, MemTag::Activations).unwrap();
+
+    // Fill K and V caches with non-zero deterministic bf16 data in 16 MiB chunks.
+    let chunk_elems = 8 * 1024 * 1024;
+    let chunk_vals: Vec<bf16> = values::<bf16>(chunk_elems, 42).into_iter().map(bf16::from_f32).collect();
+    let chunk_bytes = (chunk_elems * std::mem::size_of::<bf16>()) as u64;
+    let h_stage = host.carve(chunk_bytes, MemTag::Staging).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(chunk_vals.as_ptr().cast::<u8>(), h_stage.as_ptr(), chunk_bytes as usize);
+        for off in (0..kv_bytes).step_by(chunk_bytes as usize) {
+            let n = (kv_bytes - off).min(chunk_bytes);
+            backend::memcpy(dk.ptr() + off, h_stage.as_ptr() as u64, n).unwrap();
+            backend::memcpy(dv.ptr() + off, h_stage.as_ptr() as u64, n).unwrap();
+        }
+    }
+    let kc = TensorDesc::on_device(&dk, 0, &[max_units as i64, BS as i64, HKV as i64, D as i64], dt).unwrap();
+    let vc = TensorDesc::on_device(&dv, 0, &[max_units as i64, BS as i64, HKV as i64, D as i64], dt).unwrap();
+
+    // Workspace queried at the largest shapes: T=2048, M=2048.
+    let max_q = unsafe { TensorDesc::from_raw(0, &[2048, HQ as i64, D as i64], dt) }.unwrap();
+    let max_tbl = unsafe { TensorDesc::from_raw(0, &[64, 2048], i32_dt) }.unwrap();
+    let max_cu = unsafe { TensorDesc::from_raw(0, &[65], i32_dt) }.unwrap();
+    let max_lens = unsafe { TensorDesc::from_raw(0, &[64], i32_dt) }.unwrap();
+    let ws_bytes = inst.workspace_bytes(&[max_q, kc, vc, max_tbl, max_cu, max_lens]);
+    let ws = (ws_bytes > 0).then(|| dev.carve(ws_bytes, MemTag::Activations).unwrap());
+    println!(
+        "\npaged_attention_bf16 bench (Hq={HQ}, Hkv={HKV}, D={D}, BS={BS}, workspace={:.2} MiB):",
+        ws_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!("{:<32} {:>10} {:>10} {:>10}", "case", "eager us", "graph us", "GB/s");
+
+    struct Case {
+        label: &'static str,
+        rows: usize,
+        batch: usize,
+        ctx: usize,
+        table_width: usize,
+    }
+    let cases = [
+        Case { label: "decode B=1,  ctx=256   (M=256)", rows: 1, batch: 1, ctx: 256, table_width: 256 },
+        Case { label: "decode B=1,  ctx=256   (M=2048)", rows: 1, batch: 1, ctx: 256, table_width: 2048 },
+        Case { label: "decode B=1,  ctx=4096  (M=256)", rows: 1, batch: 1, ctx: 4096, table_width: 256 },
+        Case { label: "decode B=1,  ctx=4096  (M=2048)", rows: 1, batch: 1, ctx: 4096, table_width: 2048 },
+        Case { label: "decode B=1,  ctx=32768 (M=2048)", rows: 1, batch: 1, ctx: 32768, table_width: 2048 },
+        Case { label: "decode B=16, ctx=256   (M=256)", rows: 16, batch: 16, ctx: 256, table_width: 256 },
+        Case { label: "decode B=16, ctx=4096  (M=256)", rows: 16, batch: 16, ctx: 4096, table_width: 256 },
+        Case { label: "decode B=64, ctx=256   (M=256)", rows: 64, batch: 64, ctx: 256, table_width: 256 },
+        Case { label: "decode B=64, ctx=4096  (M=256)", rows: 64, batch: 64, ctx: 4096, table_width: 256 },
+        Case { label: "prefill T=2048, ctx=2048", rows: 2048, batch: 1, ctx: 2048, table_width: 256 },
+    ];
+
+    let upload_raw = |bytes: &[u8], shape: &[i64], dtype: DType| -> (DeviceRegion, TensorDesc) {
+        let len = bytes.len().max(1) as u64;
+        let d = dev.carve(len, MemTag::Activations).unwrap();
+        let h = host.carve(len, MemTag::Staging).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), h.as_ptr(), bytes.len());
+            backend::memcpy(d.ptr(), h.as_ptr() as u64, bytes.len() as u64).unwrap();
+        }
+        let desc = TensorDesc::on_device(&d, 0, shape, dtype).unwrap();
+        (d, desc)
+    };
+    let upload_i32 = |vals: &[i32], shape: &[i64]| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        upload_raw(&bytes, shape, i32_dt)
+    };
+
+    let ev_start = Event::new(true).unwrap();
+    let ev_end = Event::new(true).unwrap();
+
+    for c in &cases {
+        let q_vals: Vec<bf16> = values::<bf16>(c.rows * HQ * D, 99).into_iter().map(bf16::from_f32).collect();
+        let q_bytes = unsafe {
+            std::slice::from_raw_parts(q_vals.as_ptr().cast::<u8>(), std::mem::size_of_val(q_vals.as_slice()))
+        };
+        let (_dq, tq) = upload_raw(q_bytes, &[c.rows as i64, HQ as i64, D as i64], dt);
+        let o_bytes = (c.rows * HQ * D * std::mem::size_of::<bf16>()) as u64;
+        let do_reg = dev.carve(o_bytes, MemTag::Activations).unwrap();
+        let mut to = TensorDesc::on_device(&do_reg, 0, &[c.rows as i64, HQ as i64, D as i64], dt).unwrap();
+
+        // Assign distinct physical units per sequence (strided prime permutation to avoid trivial locality).
+        let blocks_per_seq = c.ctx.div_ceil(BS);
+        let mut table = vec![0i32; c.batch * c.table_width];
+        let mut next_unit = 0usize;
+        for b in 0..c.batch {
+            for m in 0..blocks_per_seq {
+                table[b * c.table_width + m] = ((next_unit * 131 + 7) % max_units) as i32;
+                next_unit += 1;
+            }
+        }
+        let cu: Vec<i32> = if c.batch == 1 { vec![0, c.rows as i32] } else { (0..=c.batch as i32).collect() };
+        let lens = vec![c.ctx as i32; c.batch];
+        let (_dt, t_tbl) = upload_i32(&table, &[c.batch as i64, c.table_width as i64]);
+        let (_dc, t_cu) = upload_i32(&cu, &[(c.batch + 1) as i64]);
+        let (_dl, t_lens) = upload_i32(&lens, &[c.batch as i64]);
+        let inputs = [tq, kc, vc, t_tbl, t_cu, t_lens];
+
+        // Warm up and measure one launch to pick an iteration count.
+        unsafe { inst.launch(&inputs, std::slice::from_mut(&mut to), ws.as_ref(), &stream).unwrap() };
+        stream.synchronize().unwrap();
+        ev_start.record(&stream).unwrap();
+        unsafe { inst.launch(&inputs, std::slice::from_mut(&mut to), ws.as_ref(), &stream).unwrap() };
+        ev_end.record(&stream).unwrap();
+        ev_end.synchronize().unwrap();
+        let probe_ms = Event::elapsed_ms(&ev_start, &ev_end).unwrap().max(0.001);
+        let iters = ((50.0 / probe_ms) as usize).clamp(5, 200);
+
+        ev_start.record(&stream).unwrap();
+        for _ in 0..iters {
+            unsafe { inst.launch(&inputs, std::slice::from_mut(&mut to), ws.as_ref(), &stream).unwrap() };
+        }
+        ev_end.record(&stream).unwrap();
+        ev_end.synchronize().unwrap();
+        let eager_us = Event::elapsed_ms(&ev_start, &ev_end).unwrap() as f64 * 1000.0 / iters as f64;
+
+        // Also measure CUDA Graph replay latency.
+        stream.begin_capture().unwrap();
+        unsafe { inst.launch(&inputs, std::slice::from_mut(&mut to), ws.as_ref(), &stream).unwrap() };
+        let graph = stream.end_capture().unwrap();
+        unsafe { graph.launch(&stream).unwrap() };
+        stream.synchronize().unwrap();
+        ev_start.record(&stream).unwrap();
+        for _ in 0..iters {
+            unsafe { graph.launch(&stream).unwrap() };
+        }
+        ev_end.record(&stream).unwrap();
+        ev_end.synchronize().unwrap();
+        let graph_us = Event::elapsed_ms(&ev_start, &ev_end).unwrap() as f64 * 1000.0 / iters as f64;
+
+        // Effective KV bytes read (unique KV bytes for decode: B * ctx * 2 * Hkv * D * 2 B).
+        let kv_moved = (c.batch * c.ctx * 2 * HKV * D * 2) as f64;
+        let gbps = kv_moved / (graph_us * 1e-6) / 1e9;
+        println!("{:<32} {:>10.2} {:>10.2} {:>10.1}", c.label, eager_us, graph_us, gbps);
+    }
+}
