@@ -278,14 +278,14 @@ async fn dropping_the_stream_cancels_generation() {
     let events = captured(&spec.path);
     let track: Vec<(&str, &str)> = events
         .iter()
-        .filter(|e| e["id"] == "0x0")
+        .filter(|e| e["id2"]["local"] == "0x0" && e["name"] != "request #0")
         .map(|e| (e["ph"].as_str().unwrap(), e["name"].as_str().unwrap()))
         .collect();
     let at = |item: (&str, &str)| track.iter().position(|&t| t == item).unwrap();
     assert!(at(("n", "http.done")) < at(("e", "request")), "{track:?}");
     let intervals: Vec<_> = track.iter().filter(|(ph, _)| *ph == "b" || *ph == "e").collect();
     assert_eq!(intervals, [&("b", "request"), &("e", "request")]);
-    let end = events.iter().find(|e| e["id"] == "0x0" && e["ph"] == "e").unwrap();
+    let end = events.iter().find(|e| e["id2"]["local"] == "0x0" && e["ph"] == "e").unwrap();
     assert_eq!(end["args"]["finish"], "cancelled");
 }
 
@@ -310,13 +310,26 @@ async fn a_request_on_the_timeline() {
     drop(app);
 
     let raw = std::fs::read_to_string(&path).unwrap();
+    let summary = openinfer_core::trace::summary::summarize(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     assert!(!raw.contains(user_text), "user message text leaked into trace");
+
+    // the summary reads every event the server and the engine write
+    assert_eq!(summary.quality.unknown_events, 0);
+    assert_eq!(summary.quality.orphan_spans, 0);
+    let server = summary.server.as_ref().expect("server section");
+    assert_eq!((server.received, server.complete, server.chat), (1, 1, 1));
+    assert_eq!((server.ttft_ns.count, server.latency_ns.count, server.prep_ns.count), (1, 1, 1));
+    assert_eq!((server.template_ns.count, server.tokenize_ns.count), (1, 1));
+    assert_eq!(summary.requests.as_ref().expect("requests section").complete, 1);
 
     let trace: Value = serde_json::from_str(&raw).unwrap();
     let events = trace["traceEvents"].as_array().unwrap();
 
-    let req: Vec<&Value> = events.iter().filter(|e| e["id"] == "0x0").collect();
+    let req: Vec<&Value> = events.iter().filter(|e| e["id2"]["local"] == "0x0").collect();
+    // the track is named after the request, by a marker at its earliest event (its receipt)
+    let marker = req.iter().find(|e| e["name"] == "request #0").expect("missing the track's marker");
+    assert_eq!(marker["ts"], req.iter().find(|e| e["name"] == "http.received").unwrap()["ts"]);
     let ts_of = |name: &str, ph: &str| -> f64 {
         let matches: Vec<_> = req.iter().filter(|e| e["name"] == name && e["ph"] == ph).collect();
         assert_eq!(matches.len(), 1, "expected one ({name}, {ph}) on 0x0, got {matches:?}");
@@ -340,10 +353,14 @@ async fn a_request_on_the_timeline() {
 
     assert!(events.iter().any(|e| e["ph"] == "X" && e["name"] == "http.template"));
     assert!(events.iter().any(|e| e["ph"] == "X" && e["name"] == "http.tokenize"));
-    assert!(
-        events.iter().any(|e| e["ph"] == "M" && e["name"] == "thread_name" && e["args"]["name"] == "oi-engine"),
-        "missing oi-engine thread_name metadata event",
-    );
+    // the engine thread is first in the engine's process, the server's threads in their own
+    let thread = |name: &str| {
+        events.iter().find(|e| e["ph"] == "M" && e["name"] == "thread_name" && e["args"]["name"] == name).cloned()
+    };
+    let engine = thread("engine").expect("missing the engine thread's name");
+    assert_eq!((&engine["pid"], &engine["tid"]), (&json!(1), &json!(1)));
+    let template = events.iter().find(|e| e["name"] == "http.template").unwrap();
+    assert_eq!(template["pid"], 2);
     let status = events.iter().find(|e| e["name"] == "trace.status").expect("missing trace.status event");
     assert_eq!(status["args"]["dropped"], json!(0));
     assert_eq!(status["args"]["truncated"], json!(0));

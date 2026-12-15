@@ -298,7 +298,11 @@ impl Writer {
         // that emitters pair with an acquire fence: a record emitted under the new mask therefore
         // has a timestamp at or after the start and passes the filter in `drain` (the full
         // argument is on Tracer::set_mask).
-        self.window_start = Some(self.tracer.now());
+        let start = self.tracer.now();
+        self.window_start = Some(start);
+        if let Some(json) = self.json.as_mut() {
+            json.open(start);
+        }
         self.tracer.set_mask(self.mask);
         self.shared.set_state(CaptureState::Open);
     }

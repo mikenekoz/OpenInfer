@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "window": {
+    "start_ns": 0,
+    "end_ns": 500000,
+    "duration_ns": 500000,
+    "has_status": true
+  },
+  "quality": {
+    "events": 28,
+    "dropped": 7,
+    "truncated": 12,
+    "unknown_events": 1,
+    "external_events": {
+      "acme.storage": 1
+    },
+    "orphan_spans": 1,
+    "unmatched_gpu_steps": 1,
+    "clock": null
+  },
+  "rounds": {
+    "all": {
+      "count": 2,
+      "total_ns": 200000
+    },
+    "decode": {
+      "count": 2,
+      "total_ns": 200000
+    },
+    "committed_rows_per_s": 4000.0
+  },
+  "gpu": {
+    "h2d_ns": {
+      "count": 2,
+      "min": 4000,
+      "max": 4000
+    },
+    "graph_ns": {
+      "count": 2,
+      "min": 40000,
+      "max": 40000
+    },
+    "d2h_ns": {
+      "count": 1,
+      "min": 4000,
+      "max": 4000
+    }
+  },
+  "detail": null,
+  "requests": null,
+  "server": null
+}

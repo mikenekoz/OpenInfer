@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use openinfer_api::trace::{Arg, Site, SiteKind, Tag, ThreadInfo, Tracer, Track, ENGINE, GPU, GPU_DETAIL, KV};
-use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
+use openinfer_api::trace::{
+    Arg, Site, SiteKind, Tag, ThreadInfo, Tracer, Track, ENGINE, EXEC, GPU, GPU_DETAIL, KV, SERVER,
+};
+use openinfer_api::{trace_counter, trace_instant, trace_span};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -97,89 +99,157 @@ fn writer_formats_tracks_arguments_metadata_and_status() {
     let tag = tracer.tag("queue\"0");
     static SPAN: Site = Site::new(&ENGINE, "work", &["unsigned", "signed", "scale"], SiteKind::Span);
     static INTERVAL: Site = Site::new(&ENGINE, "interval", &[], SiteKind::Span);
+    static LIFE_BEGIN: Site = Site::new(&ENGINE, "request.life", &[], SiteKind::Begin);
+    static MARK: Site = Site::new(&KV, "request.mark", &[], SiteKind::Instant);
+    static LIFE_END: Site = Site::new(&ENGINE, "request.life", &["tokens"], SiteKind::End);
     let request = Track::Request(0x1abc);
     tracer.emit_at(&SPAN, Track::Thread, 1_234_005, 5000, &[Arg::U64(u64::MAX), Arg::I64(-3), Arg::F64(0.25)]);
     trace_instant!(tracer, ENGINE, "point", ok = true, label = tag, cost = f64::INFINITY);
     trace_instant!(tracer, ENGINE, "unknown", label = Tag(u32::MAX));
     tracer.emit_at(&INTERVAL, Track::Named(tag), 2_000, 10, &[]);
     trace_counter!(tracer, KV, "free" on Track::Named(tag), blocks = 12usize);
-    trace_begin!(tracer, ENGINE, "request.life" on request);
-    trace_instant!(tracer, KV, "request.mark" on request);
-    trace_end!(tracer, ENGINE, "request.life" on request);
-    tracer.emit_at(&INTERVAL, request, 100_100, 3_007, &[]);
+    tracer.emit_at(&LIFE_BEGIN, request, 50_000, 0, &[]);
+    tracer.emit_at(&MARK, request, 60_000, 0, &[]);
+    tracer.emit_at(&LIFE_END, request, 70_000, 0, &[Arg::U64(9)]);
+    // earlier than the request's events so far: a second marker
+    tracer.emit_at(&INTERVAL, request, 40_100, 3_007, &[]);
     trace_counter!(tracer, KV, "usage" on request, blocks = 5usize);
 
     let mut writer = JsonWriter::new(Vec::new(), DEFAULT_MAX_BYTES).unwrap();
+    writer.open(1_000);
     let thread = ThreadInfo { tid: 17, name: "quoted\"thread".into() };
     tracer.drain(|_, record| writer.record(&tracer, &thread, record).unwrap());
     let before_status = writer.counts();
-    let (bytes, counts) = writer.finish(1_001, 2_000_000, 7).unwrap();
+    let (bytes, counts) = writer.finish(1_000, 2_000_000, 7).unwrap();
     assert_eq!(counts.bytes, bytes.len() as u64);
     assert!(before_status.bytes < counts.bytes);
     assert_eq!(before_status.events, counts.events);
-    assert_eq!(counts.events, 11);
+    assert_eq!(counts.events, 13);
     assert_eq!(counts.truncated, 0);
     let text = std::str::from_utf8(&bytes).unwrap();
-    assert!(text.contains(r#""ts":1234.005"#));
+    assert!(text.starts_with("{\"traceEvents\":[\n{"), "{text}");
+    assert!(text.contains(r#""ts":1233.005"#));
     assert!(text.contains(r#""dur":5.000"#));
-    assert!(text.contains(r#""window_end":2000.000"#));
+    assert!(text.contains(r#""window_end":1999.000"#));
     let events = serde_json::from_slice::<TraceFile>(&bytes).unwrap().events;
-    assert!(events.iter().all(|e| e["pid"] == 1));
-    assert_eq!(events[0], json!({"ph":"M","pid":1,"tid":0,"name":"process_name","args":{"name":"openinfer"}}));
-    let names = named(&events, "thread_name");
-    assert_eq!(names.len(), 2);
-    assert_eq!(names[0], &json!({"ph":"M","pid":1,"tid":17,"name":"thread_name","args":{"name":"quoted\"thread"}}));
+    // the thread is not the engine's: the server process, file tid 2
     assert_eq!(
-        names[1],
-        &json!({"ph":"M","pid":1,"tid":1000000 + tag.0,"name":"thread_name","args":{"name":"queue\"0"}})
+        &events[..4],
+        [
+            json!({"ph":"M","pid":2,"tid":0,"name":"process_name","args":{"name":"openinfer · server"}}),
+            json!({"ph":"M","pid":2,"tid":0,"name":"process_sort_index","args":{"sort_index":2}}),
+            json!({"ph":"M","pid":2,"tid":2,"name":"thread_name","args":{"name":"quoted\"thread"}}),
+            json!({"ph":"M","pid":2,"tid":2,"name":"thread_sort_index","args":{"sort_index":2}}),
+        ]
     );
-
     let span = named(&events, "work")[0];
     assert_eq!(
         span,
-        &json!({"ph":"X","cat":"engine","name":"work","pid":1,"tid":17,"ts":1234.005,"dur":5.0,
+        &json!({"ph":"X","cat":"engine","name":"work","pid":2,"tid":2,"ts":1233.005,"dur":5.0,
                        "args":{"unsigned":u64::MAX,"signed":-3,"scale":0.25}})
     );
     let point = named(&events, "point")[0];
-    assert_eq!(point["ph"], "i");
-    assert_eq!(point["s"], "t");
-    assert_eq!(point["tid"], 17);
+    assert_eq!(
+        (&point["ph"], &point["s"], &point["pid"], &point["tid"]),
+        (&json!("i"), &json!("t"), &json!(2), &json!(2))
+    );
     assert_eq!(point["args"], json!({"ok":true,"label":"queue\"0","cost":null}));
     assert_eq!(named(&events, "unknown")[0]["args"], json!({"label":null}));
-    let counter = named(&events, "free queue\"0")[0];
-    assert_eq!(counter["ph"], "C");
-    assert_eq!(counter["args"], json!({"blocks":12}));
+    // a named track: the engine process, the next file tid
+    assert_eq!(
+        named(&events, "process_name")[1],
+        &json!({"ph":"M","pid":1,"tid":0,"name":"process_name","args":{"name":"openinfer"}})
+    );
+    assert_eq!(
+        named(&events, "thread_name")[1],
+        &json!({"ph":"M","pid":1,"tid":3,"name":"thread_name","args":{"name":"queue\"0"}})
+    );
     let intervals = named(&events, "interval");
     assert_eq!(intervals.len(), 3);
-    assert_eq!(intervals[0]["ph"], "X");
-    assert_eq!(intervals[0]["tid"], 1000000 + tag.0);
-    let request_events: Vec<_> = events.iter().filter(|e| e.get("id").is_some()).collect();
-    assert_eq!(request_events.len(), 6);
-    for (event, (name, phase)) in request_events.iter().zip([
-        ("request.life", "b"),
-        ("request.mark", "n"),
-        ("request.life", "e"),
-        ("interval", "b"),
-        ("interval", "e"),
-        ("usage", "C"),
-    ]) {
+    assert_eq!(intervals[0], &json!({"ph":"X","cat":"engine","name":"interval","pid":1,"tid":3,"ts":1.0,"dur":0.01}));
+    // counters: their own process, no tid
+    let counter = named(&events, "free queue\"0")[0];
+    assert_eq!(counter, &json!({"ph":"C","name":"free queue\"0","pid":4,"ts":counter["ts"],"args":{"blocks":12}}));
+    assert_eq!(named(&events, "usage request #6844")[0]["args"], json!({"blocks":5}));
+    // a request: its own async track, named by a marker before its earliest event
+    let request_events: Vec<_> = events.iter().filter(|e| e.get("id2").is_some()).collect();
+    let expected = [
+        ("request #6844", "n", 49.0),
+        ("request.life", "b", 49.0),
+        ("request.mark", "n", 59.0),
+        ("request.life", "e", 69.0),
+        ("request #6844", "n", 39.1),
+        ("interval", "b", 39.1),
+        ("interval", "e", 42.107),
+    ];
+    assert_eq!(request_events.len(), expected.len());
+    for (event, (name, phase, ts)) in request_events.iter().zip(expected) {
         assert_eq!(event["cat"], "request");
         assert_eq!(event["name"], name);
         assert_eq!(event["ph"], phase);
-        assert_eq!(event["id"], "0x1abc");
-        assert_eq!(event["tid"], 17);
+        assert_eq!(event["ts"], ts);
+        assert_eq!(event["id2"], json!({"local":"0x1abc"}));
+        assert_eq!(event["pid"], 3);
+        assert!(event.get("tid").is_none());
     }
-    assert!(request_events[..5].iter().all(|e| e.get("args").is_none()));
-    assert_eq!(request_events[5]["args"], json!({"blocks":5}));
-    assert_eq!(intervals[1]["ts"], 100.1);
-    assert_eq!(intervals[2]["ts"], 103.107);
+    assert_eq!(request_events[3]["args"], json!({"tokens":9}));
+    assert!(request_events.iter().filter(|e| e["name"] != "request.life").all(|e| e.get("args").is_none()));
     assert_eq!(
         events.last().unwrap(),
         &json!({
-            "ph":"i", "s":"g", "name":"trace.status", "pid":1, "tid":0, "ts":2000.0,
-            "args":{"events":11, "dropped":7, "truncated":0, "window_start":1.001,"window_end":2000.0}
+            "ph":"M", "pid":1, "tid":0, "name":"trace.status",
+            "args":{"events":13, "dropped":7, "truncated":0, "window_start":0.0,"window_end":1999.0}
         })
     );
+}
+
+#[test]
+fn the_engine_thread_comes_first_and_copies_flow_from_their_submits() {
+    static SUBMIT: Site = Site::new(&EXEC, "exec.submit", &["step"], SiteKind::Span);
+    static H2D: Site = Site::new(&GPU, "gpu.h2d", &["step"], SiteKind::Span);
+    static OTHER: Site = Site::new(&SERVER, "http.template", &[], SiteKind::Span);
+    let tracer = Tracer::new();
+    tracer.set_mask(u64::MAX);
+    let gpu = Track::Named(tracer.tag("gpu stream 0"));
+    // a server thread appears first, yet the engine thread takes tid 1
+    let server = ThreadInfo { tid: 1, name: "tokio-runtime-worker".into() };
+    let engine = ThreadInfo { tid: 2, name: openinfer_api::trace::ENGINE_THREAD.into() };
+    let mut writer = JsonWriter::new(Vec::new(), DEFAULT_MAX_BYTES).unwrap();
+    tracer.emit_at(&OTHER, Track::Thread, 500, 100, &[]);
+    tracer.drain(|_, r| writer.record(&tracer, &server, r).unwrap());
+    tracer.emit_at(&SUBMIT, Track::Thread, 1_000, 200, &[Arg::U64(1)]);
+    tracer.emit_at(&SUBMIT, Track::Thread, 2_000, 200, &[Arg::U64(2)]);
+    tracer.emit_at(&H2D, gpu, 1_500, 100, &[Arg::U64(1)]);
+    tracer.emit_at(&H2D, gpu, 2_500, 100, &[Arg::U64(2)]);
+    // no submit of this step: no flow
+    tracer.emit_at(&H2D, gpu, 3_500, 100, &[Arg::U64(9)]);
+    tracer.drain(|_, r| writer.record(&tracer, &engine, r).unwrap());
+    let (bytes, counts) = writer.finish(0, 4_000, 0).unwrap();
+    let events = serde_json::from_slice::<TraceFile>(&bytes).unwrap().events;
+    let threads: Vec<_> = named(&events, "thread_name")
+        .iter()
+        .map(|e| (e["pid"].clone(), e["tid"].clone(), e["args"]["name"].clone()))
+        .collect();
+    assert_eq!(
+        threads,
+        [
+            (json!(2), json!(2), json!("tokio-runtime-worker")),
+            (json!(1), json!(1), json!("engine")),
+            (json!(1), json!(3), json!("gpu stream 0")),
+        ]
+    );
+    let flows: Vec<_> = events.iter().filter(|e| e["cat"] == "flow").collect();
+    assert_eq!(
+        flows,
+        [
+            &json!({"ph":"s","cat":"flow","name":"launch","id":1,"pid":1,"tid":1,"ts":1.1}),
+            &json!({"ph":"f","bp":"e","cat":"flow","name":"launch","id":1,"pid":1,"tid":3,"ts":1.55}),
+            &json!({"ph":"s","cat":"flow","name":"launch","id":2,"pid":1,"tid":1,"ts":2.1}),
+            &json!({"ph":"f","bp":"e","cat":"flow","name":"launch","id":2,"pid":1,"tid":3,"ts":2.55}),
+        ]
+    );
+    // six spans and four flow events
+    assert_eq!(counts.events, 10);
 }
 
 struct TempDir(PathBuf);
@@ -211,21 +281,56 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn counters_name_no_thread() {
+fn a_flow_starts_on_its_submits_own_track() {
+    // an executor driven outside the engine: its thread is a server-process thread
+    static SUBMIT: Site = Site::new(&EXEC, "exec.submit", &["step"], SiteKind::Span);
+    static H2D: Site = Site::new(&GPU, "gpu.h2d", &["step"], SiteKind::Span);
+    let tracer = Tracer::new();
+    tracer.set_mask(u64::MAX);
+    let gpu = Track::Named(tracer.tag("gpu stream 0"));
+    tracer.emit_at(&SUBMIT, Track::Thread, 1_000, 200, &[Arg::U64(5)]);
+    tracer.emit_at(&H2D, gpu, 1_500, 100, &[Arg::U64(5)]);
+    let mut writer = JsonWriter::new(Vec::new(), DEFAULT_MAX_BYTES).unwrap();
+    let thread = ThreadInfo { tid: 1, name: "worker".into() };
+    tracer.drain(|_, r| writer.record(&tracer, &thread, r).unwrap());
+    let (bytes, _) = writer.finish(0, 2_000, 0).unwrap();
+    let events = serde_json::from_slice::<TraceFile>(&bytes).unwrap().events;
+    let at = |name: &str| named(&events, name).iter().map(|e| (e["pid"].clone(), e["tid"].clone())).next().unwrap();
+    let flow = |ph: &str| {
+        let e = events.iter().find(|e| e["cat"] == "flow" && e["ph"] == ph).unwrap();
+        (e["pid"].clone(), e["tid"].clone())
+    };
+    assert_eq!(at("exec.submit"), (json!(2), json!(2)));
+    assert_eq!(flow("s"), at("exec.submit"));
+    assert_eq!(flow("f"), at("gpu.h2d"));
+}
+
+#[test]
+fn counters_name_no_thread_and_skip_series_that_were_always_zero() {
     let tracer = Tracer::new();
     tracer.set_mask(u64::MAX);
     let tag = tracer.tag("kv");
-    trace_counter!(tracer, KV, "kv.units" on Track::Named(tag), free = 3u32);
-    trace_counter!(tracer, KV, "requests", running = 1u32);
+    for (free, evictable) in [(3u32, 0u32), (0, 0), (2, 1), (2, 0)] {
+        trace_counter!(tracer, KV, "kv.units" on Track::Named(tag), free = free, evictable = evictable);
+    }
+    for (waiting, running) in [(0u32, 0u32), (0, 1)] {
+        trace_counter!(tracer, ENGINE, "requests", waiting = waiting, running = running);
+    }
     let mut writer = JsonWriter::new(Vec::new(), DEFAULT_MAX_BYTES).unwrap();
     let thread = ThreadInfo { tid: 3, name: "oi-engine".into() };
     tracer.drain(|_, record| writer.record(&tracer, &thread, record).unwrap());
     let (bytes, counts) = writer.finish(0, 1, 0).unwrap();
-    assert_eq!(counts.events, 2);
+    assert_eq!(counts.events, 6);
     let events = serde_json::from_slice::<TraceFile>(&bytes).unwrap().events;
     assert!(named(&events, "thread_name").is_empty(), "{events:?}");
-    assert_eq!(named(&events, "kv.units kv").len(), 1);
-    assert!(events.iter().filter(|e| e["ph"] == "C").all(|e| e.get("tid").is_none()));
+    assert!(events.iter().filter(|e| e["ph"] == "C").all(|e| e.get("tid").is_none() && e["pid"] == 4));
+    let args = |name| named(&events, name).iter().map(|e| e["args"].clone()).collect::<Vec<_>>();
+    assert_eq!(
+        args("kv.units kv"),
+        [json!({"free":3}), json!({"free":0}), json!({"free":2,"evictable":1}), json!({"free":2,"evictable":0})]
+    );
+    // all zero: the first series still gives the counter a track
+    assert_eq!(args("requests"), [json!({"waiting":0}), json!({"running":1})]);
 }
 
 const FIRST_STEP: Window = Window::Steps { skip: 0, count: 1 };
@@ -238,11 +343,11 @@ fn check_file(capture: &Capture) -> (Vec<Value>, CaptureResult) {
     assert_eq!(result.bytes, bytes.len() as u64);
     let events = serde_json::from_slice::<TraceFile>(&bytes).unwrap().events;
     let (last, records) = events.split_last().unwrap();
-    assert_eq!(last["name"], "trace.status");
+    assert_eq!((&last["ph"], &last["name"]), (&json!("M"), &json!("trace.status")));
     assert_eq!(last["args"]["events"], result.events);
     assert_eq!(last["args"]["dropped"], result.dropped);
     assert_eq!(last["args"]["truncated"], result.truncated);
-    assert_eq!(last["ts"], last["args"]["window_end"]);
+    assert_eq!(last["args"]["window_start"], 0.0);
     assert_eq!(records.iter().filter(|e| e["ph"] != "M").count() as u64, result.events);
     (events, result)
 }
@@ -271,8 +376,44 @@ fn file_fits_budget_and_counts_each_skipped_event() {
     assert_eq!(result.dropped, 0);
     assert!(result.events > 0);
     assert!(result.truncated > 0);
-    // 257 records, two thread names, the process name, and the status.
-    assert_eq!(result.truncated, 261 - events.len() as u64);
+    // 257 records, the name and order of two threads and of their process, and the status.
+    assert_eq!(result.truncated, 264 - events.len() as u64);
+}
+
+#[test]
+fn truncation_keeps_a_clean_prefix() {
+    // room for many short events; then one long event that does not fit, then short ones that would
+    static SHORT: Site = Site::new(&ENGINE, "s", &[], SiteKind::Instant);
+    static LONG: Site = Site::new(&ENGINE, "a-much-longer-event-name", &[], SiteKind::Instant);
+    let tracer = Tracer::new();
+    tracer.set_mask(ENGINE.mask());
+    let long_track = Track::Named(tracer.tag(&"x".repeat(1024)));
+    let budget = MIN_MAX_BYTES;
+    let mut writer = JsonWriter::new(Vec::new(), budget).unwrap();
+    let thread = ThreadInfo { tid: 3, name: "t".into() };
+    let mut write = |site: &'static Site, track: Track| {
+        tracer.emit_at(site, track, 1_000, 0, &[]);
+        tracer.drain(|_, r| writer.record(&tracer, &thread, r).unwrap());
+        writer.counts()
+    };
+    let mut counts = write(&SHORT, Track::Thread);
+    while counts.bytes + 200 < budget - super::json::RESERVE {
+        counts = write(&SHORT, Track::Thread);
+    }
+    let written = counts.events;
+    // the long track's process metadata fits; its 1 KiB name does not: it, its order, the long
+    // event and everything after are cut
+    write(&LONG, long_track);
+    for _ in 0..3 {
+        write(&SHORT, Track::Thread);
+    }
+    let (bytes, counts) = writer.finish(0, 2_000, 0).unwrap();
+    assert!(counts.bytes <= budget);
+    assert_eq!(counts.events, written);
+    assert_eq!(counts.truncated, 6);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(!text.contains("a-much-longer"));
+    serde_json::from_str::<Value>(text).unwrap();
 }
 
 #[test]

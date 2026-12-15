@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "window": {
+    "start_ns": 0,
+    "end_ns": 1000000,
+    "duration_ns": 1000000,
+    "has_status": true
+  },
+  "quality": {
+    "events": 56,
+    "dropped": 0,
+    "truncated": 0,
+    "unknown_events": 0,
+    "external_events": {},
+    "orphan_spans": 0,
+    "unmatched_gpu_steps": 0,
+    "clock": null
+  },
+  "gpu": null,
+  "detail": null,
+  "requests": {
+    "finish": {
+      "cancelled": 1,
+      "length": 1,
+      "stop": 2
+    },
+    "complete": 4,
+    "incomplete": {
+      "start_only": 1,
+      "end_only": 1,
+      "middle_only": 0
+    },
+    "completed_per_s": 4000.0,
+    "output_tokens_per_s": 12000.0,
+    "queue_ns": {
+      "count": 4,
+      "min": 10000,
+      "mean": 25000.0,
+      "p50": 20000,
+      "p90": 40000,
+      "p99": 40000,
+      "max": 40000
+    },
+    "ttft_ns": {
+      "count": 3,
+      "min": 50000,
+      "mean": 60000.0,
+      "p50": 60000,
+      "p90": 70000,
+      "p99": 70000,
+      "max": 70000
+    },
+    "tpot_ns": {
+      "count": 3,
+      "min": 30000,
+      "mean": 40000.0,
+      "p50": 40000,
+      "p90": 50000,
+      "p99": 50000,
+      "max": 50000
+    },
+    "latency_ns": {
+      "count": 3,
+      "min": 140000,
+      "mean": 176666.66666666666,
+      "p50": 170000,
+      "p90": 220000,
+      "p99": 220000,
+      "max": 220000
+    },
+    "prompt_tokens": {
+      "count": 5,
+      "min": 10,
+      "mean": 14.0,
+      "p50": 12,
+      "p90": 20,
+      "p99": 20,
+      "max": 20
+    },
+    "cached_tokens": {
+      "count": 4,
+      "min": 0,
+      "mean": 2.5,
+      "p50": 0,
+      "p90": 6,
+      "p99": 6,
+      "max": 6
+    },
+    "prefix_hit_pct": 20.0,
+    "output_tokens": {
+      "count": 3,
+      "min": 3,
+      "mean": 4.0,
+      "p50": 4,
+      "p90": 5,
+      "p99": 5,
+      "max": 5
+    },
+    "preemptions": 2,
+    "preempted_requests": 1
+  },
+  "server": {
+    "received": 5,
+    "complete": 4,
+    "chat": 4,
+    "ttft_ns": {
+      "count": 2,
+      "min": 110000,
+      "mean": 115000.0,
+      "p50": 110000,
+      "p90": 120000,
+      "p99": 120000,
+      "max": 120000
+    },
+    "latency_ns": {
+      "count": 3,
+      "min": 170000,
+      "mean": 210000.0,
+      "p50": 205000,
+      "p90": 255000,
+      "p99": 255000,
+      "max": 255000
+    },
+    "prep_ns": {
+      "count": 5,
+      "min": 20000,
+      "mean": 30000.0,
+      "p50": 30000,
+      "p90": 40000,
+      "p99": 40000,
+      "max": 40000
+    },
+    "template_ns": {
+      "count": 4,
+      "min": 6000,
+      "mean": 9000.0,
+      "p50": 8000,
+      "p90": 12000,
+      "p99": 12000,
+      "max": 12000
+    },
+    "tokenize_ns": {
+      "count": 5,
+      "min": 10000,
+      "mean": 14000.0,
+      "p50": 14000,
+      "p90": 18000,
+      "p99": 18000,
+      "max": 18000
+    },
+    "first_token_to_content_ns": {
+      "count": 2,
+      "min": 20000,
+      "mean": 30000.0,
+      "p50": 20000,
+      "p90": 40000,
+      "p99": 40000,
+      "max": 40000
+    }
+  }
+}

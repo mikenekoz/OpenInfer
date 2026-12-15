@@ -6,6 +6,7 @@
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use super::Record;
 
@@ -18,12 +19,15 @@ struct Padded<T>(T);
 pub struct ThreadInfo {
     /// Numbered by the tracer from 1, in the order threads first emitted.
     pub tid: u32,
-    /// The thread's name, or `thread-<tid>` for an unnamed thread.
+    /// The name given with [`super::Tracer::name_current_thread`], else the thread's own name, else
+    /// `thread-<tid>`.
     pub name: String,
 }
 
 pub(super) struct Ring {
-    pub(super) thread: ThreadInfo,
+    tid: u32,
+    /// Renamed by the producer ([`super::Tracer::name_current_thread`]), read by the consumer.
+    pub(super) name: Mutex<String>,
     slots: Box<[UnsafeCell<MaybeUninit<Record>>]>,
     /// Next slot the consumer reads.
     head: Padded<AtomicUsize>,
@@ -44,7 +48,8 @@ impl Ring {
         debug_assert!(capacity.is_power_of_two());
         let slots = (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect();
         Self {
-            thread,
+            tid: thread.tid,
+            name: Mutex::new(thread.name),
             slots,
             head: Padded(AtomicUsize::new(0)),
             tail: Padded(AtomicUsize::new(0)),
@@ -70,12 +75,16 @@ impl Ring {
     pub(super) fn drain(&self, f: &mut dyn FnMut(&ThreadInfo, &Record)) {
         let head = self.head.0.load(Ordering::Relaxed);
         let tail = self.tail.0.load(Ordering::Acquire);
+        if head == tail {
+            return;
+        }
+        let thread = ThreadInfo { tid: self.tid, name: self.name.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         let mut i = head;
         while i != tail {
             let slot = &self.slots[i & (self.slots.len() - 1)];
             // written by the producer before it released tail past this slot
             let record = unsafe { (*slot.get()).assume_init_read() };
-            f(&self.thread, &record);
+            f(&thread, &record);
             i = i.wrapping_add(1);
         }
         self.head.0.store(tail, Ordering::Release);

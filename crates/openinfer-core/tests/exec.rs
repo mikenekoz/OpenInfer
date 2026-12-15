@@ -922,7 +922,7 @@ fn executor_device_reports_stages_and_nodes() {
     let layer = gpu_spans(GpuDetail::Layer, on);
     assert_eq!(
         names(&layer),
-        [s("gpu.h2d", ""), s("gpu.eager", ""), s("a", "group=0"), s("b", "group=1"), s("gpu.d2h", "")]
+        [s("gpu.h2d", ""), s("gpu.eager", ""), s("a", "group=0,stage=a"), s("b", "group=1,stage=b"), s("gpu.d2h", "")]
     );
     let op = gpu_spans(GpuDetail::Op, on);
     assert_eq!(
@@ -930,10 +930,11 @@ fn executor_device_reports_stages_and_nodes() {
         [
             s("gpu.h2d", ""),
             s("gpu.eager", ""),
-            s("a", "group=0"),
-            s("add", "node=0,scope=a.first"),
-            s("b", "group=1"),
-            s("add", "node=1,scope=b"),
+            s("a", "group=0,stage=a"),
+            // named after the module that ran it, unless its stage ran it directly
+            s("first · add", "node=0,op=add,scope=a.first"),
+            s("b", "group=1,stage=b"),
+            s("add", "node=1,op=add,scope=b"),
             s("gpu.d2h", "")
         ]
     );
@@ -942,6 +943,39 @@ fn executor_device_reports_stages_and_nodes() {
     assert_eq!((op[2].2, end(&op[3])), (op[3].2, end(&op[2])));
     assert_eq!((op[1].2, end(&op[1])), (op[2].2, end(&op[4])));
     assert_eq!(end(&op[2]), op[4].2);
+    // the summary recognizes the stage and op spans of a real capture
+    {
+        use openinfer_core::trace::{summary::summarize, Capture, CaptureSpec};
+        let path = std::env::temp_dir().join(format!("oi-detail-{}.json", std::process::id()));
+        let spec =
+            CaptureSpec::from_json(&format!(r#"{{"path":{:?},"steps":[0,2],"gpu":"op"}}"#, path.display().to_string()))
+                .unwrap();
+        let tracer = Tracer::new();
+        let mut device = staged_device(tracer.clone(), GpuDetail::Op);
+        let mut capture = Capture::start(1, &tracer, &spec, std::time::Instant::now()).unwrap();
+        for _ in 0..2 {
+            device.prepare_trace().unwrap();
+            device.run(&step).unwrap();
+            capture.after_device_step();
+        }
+        capture.close();
+        let summary = summarize(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(summary.quality.unknown_events, 0);
+        let gpu = summary.gpu.as_ref().expect("gpu section");
+        assert_eq!((gpu.steps, gpu.eager_steps), (2, 2));
+        let detail = summary.detail.as_ref().expect("detail section");
+        assert_eq!(detail.level, "op");
+        let names = |t: &openinfer_core::trace::summary::DetailTable| {
+            t.stages.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(detail.tables.len(), 1);
+        assert_eq!(names(&detail.tables[0]), ["a", "b"]);
+        assert_eq!(detail.tables[0].ops.len(), 1);
+        assert_eq!(detail.tables[0].ops[0].op, "add");
+        assert_eq!(detail.tables[0].top_nodes.len(), 2);
+    }
+
     // a capture asking for step detail only: the plain three spans
     let step_only = gpu_spans(GpuDetail::Op, trace::GPU.mask());
     assert_eq!(names(&step_only), [s("gpu.h2d", ""), s("gpu.eager", ""), s("gpu.d2h", "")]);
@@ -976,4 +1010,94 @@ fn executor_device_needs_its_details_groups() {
     }
     // groups are not needed below layer detail
     assert!(staged_device_with(staged_graph(["a", "b"]), Tracer::new(), GpuDetail::Layer, GpuDetail::Step).is_ok());
+}
+
+/// A graph of chained nodes, one per `(op, scope, stage)`; every op takes and returns f32.
+fn scoped_graph(nodes: &[(&str, &str, &str)]) -> Graph {
+    let mut ops: Vec<&str> = Vec::new();
+    for &(op, ..) in nodes {
+        if !ops.contains(&op) {
+            ops.push(op);
+        }
+    }
+    let ops: Vec<Value> = ops
+        .iter()
+        .map(|name| json!({"name": name, "source": source("add"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": [], "inplace": [[0, 0]]}))
+        .collect();
+    let op_index = |name: &str| ops.iter().position(|o| o["name"] == name).unwrap();
+    let mut tensors = vec![
+        json!({"kind": "input", "id": 0, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}),
+        json!({"kind": "input", "id": 1, "name": "oi.x", "shape": ["T"], "dtype": "f32"}),
+        json!({"kind": "weight", "id": 2, "name": "w", "shape": [8], "dtype": "f32"}),
+    ];
+    let mut graph_nodes = Vec::new();
+    let mut last = 1;
+    for (i, &(op, scope, stage)) in nodes.iter().enumerate() {
+        let out = 3 + i;
+        tensors.push(json!({"kind": "activation", "id": out, "shape": ["T"], "dtype": "f32"}));
+        graph_nodes
+            .push(json!({"op": op_index(op), "inputs": [last, 2], "outputs": [out], "scope": scope, "stage": stage}));
+        last = out;
+    }
+    let g = json!({"version": 2, "ops": ops, "tensors": tensors, "nodes": graph_nodes, "outputs": {"oi.next_ids": 0, "z": last}});
+    Graph::from_json(&g.to_string()).unwrap()
+}
+
+#[test]
+fn stages_and_ops_get_display_names() {
+    use openinfer_core::engine::device::{op_label, stage_labels};
+
+    // a hybrid stack: layers that differ only in the ops their mixer runs (as in Qwen3.5), lists
+    // whose elements differ in their child modules, a uniform list, and stages outside lists
+    let gdn = |n: &'static str| {
+        let layer: &'static str = Box::leak(format!("layers.{n}").into_boxed_str());
+        let s = |rest: &str| -> &'static str { Box::leak(format!("{layer}{rest}").into_boxed_str()) };
+        vec![
+            ("rmsnorm_bf16", s(".input_norm"), layer),
+            ("linear_bf16", s(".mixer.qkv"), layer),
+            ("gdn_conv_bf16", s(".mixer"), layer),
+            ("gated_delta_rule_bf16", s(".mixer"), layer),
+            ("add_bf16", layer, layer),
+        ]
+    };
+    let mut nodes = vec![("embedding_bf16", "embed", "embed")];
+    nodes.extend(gdn("0"));
+    nodes.extend(gdn("1"));
+    nodes.extend([
+        ("rmsnorm_bf16", "layers.2.input_norm", "layers.2"),
+        ("linear_bf16", "layers.2.mixer.q", "layers.2"),
+        ("rope_bf16", "layers.2.mixer", "layers.2"),
+        ("paged_attention_bf16", "layers.2.mixer", "layers.2"),
+        ("add_bf16", "layers.2", "layers.2"),
+        ("linear_bf16", "vision.blocks.0.attn.qkv", "vision.blocks.0"),
+        ("linear_bf16", "vision.blocks.0.mlp.up", "vision.blocks.0"),
+        ("linear_bf16", "vision.blocks.1.attn.qkv", "vision.blocks.1"),
+        ("moe_gemm", "vision.blocks.1.moe.experts", "vision.blocks.1"),
+        ("linear_bf16", "text.layers.0.mlp", "text.layers.0"),
+        ("linear_bf16", "text.layers.1.mlp", "text.layers.1"),
+        ("linear_bf16", "lm_head", "lm_head"),
+        ("sample_f32", "", ""),
+    ]);
+    let labels = stage_labels(&scoped_graph(&nodes));
+    for (stage, label) in [
+        ("embed", "embed"),
+        ("layers.0", "L0 gated_delta_rule"),
+        ("layers.1", "L1 gated_delta_rule"),
+        ("layers.2", "L2 paged_attention"),
+        ("vision.blocks.0", "vision.B0 mlp"),
+        ("vision.blocks.1", "vision.B1 moe"),
+        ("text.layers.0", "text.L0"),
+        ("text.layers.1", "text.L1"),
+        ("lm_head", "lm_head"),
+        ("", "root"),
+    ] {
+        assert_eq!(labels[stage], label, "{stage:?}");
+    }
+    assert_eq!(labels.len(), 10);
+
+    assert_eq!(op_label("layers.0.mixer.qkv", "layers.0", "linear_bf16"), "qkv · linear");
+    assert_eq!(op_label("layers.0.mixer", "layers.0", "gated_delta_rule_bf16"), "mixer · gated_delta_rule");
+    assert_eq!(op_label("layers.0", "layers.0", "add_bf16"), "add");
+    assert_eq!(op_label("", "", "sample_f32"), "sample");
+    assert_eq!(op_label("layers.0.mlp.experts.3", "layers.0", "moe_gemm"), "experts.3 · moe_gemm");
 }

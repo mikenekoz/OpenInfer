@@ -5,6 +5,7 @@
 
 mod engine;
 mod serve;
+mod summary;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -121,5 +122,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_graph_ops, m)?)?;
     m.add_function(wrap_pyfunction!(plan_memory, m)?)?;
     m.add_function(wrap_pyfunction!(serve::serve_worker, m)?)?;
+    m.add_function(wrap_pyfunction!(summary::summarize_trace, m)?)?;
     Ok(())
 }

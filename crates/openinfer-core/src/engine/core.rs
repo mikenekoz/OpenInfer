@@ -19,7 +19,7 @@ use std::time::Instant;
 use openinfer_api::cache::GroupId;
 use openinfer_api::graph::Bindings;
 use openinfer_api::prefix::{NamespaceKey, Pos, RequestPath};
-use openinfer_api::trace::{self, Tag, Tracer, Track};
+use openinfer_api::trace::{self, intern_site, IntoArg, Site, SiteKind, Tag, Tracer, Track};
 use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
 
 use super::lower::{cache_input, lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, StateLayout};
@@ -108,7 +108,7 @@ pub trait Device {
     fn gpu_timing(&self) -> GpuDetail {
         GpuDetail::None
     }
-    /// Called before every round, outside its `engine.step` span: tracing setup that must not
+    /// Called before every round, outside its span: tracing setup that must not
     /// count against a round (the GPU clock calibration at the start of a window).
     fn prepare_trace(&mut self) -> Result<(), EngineError> {
         Ok(())
@@ -344,6 +344,32 @@ pub struct Engine<D: Device> {
     /// The last capture armed (it stays after closing, for its status).
     capture: Option<Capture>,
     captures: CaptureId,
+    /// The thread named [`trace::ENGINE_THREAD`] last.
+    engine_thread: Option<std::thread::ThreadId>,
+    /// The step the current round ran, for the round's span.
+    round_shape: Option<RoundShape>,
+    /// `decode B=<rows>` sites, by rows.
+    decode_sites: Vec<Option<&'static Site>>,
+}
+
+/// A round that ran a step with both one-token (decode) and longer (prefill) rows.
+static ROUND_MIXED: Site = Site::new(&trace::ENGINE, "mixed", &["now", "t", "b"], SiteKind::Span);
+/// A round whose rows all had more than one token.
+static ROUND_PREFILL: Site = Site::new(&trace::ENGINE, "prefill", &["now", "t", "b"], SiteKind::Span);
+/// A round that ran no step.
+static ROUND_IDLE: Site = Site::new(&trace::ENGINE, "idle", &["now"], SiteKind::Span);
+
+/// What a round's step ran: its bindings (padded to the bucket), its real rows, and whether rows
+/// of one token and of more were mixed.
+#[derive(Clone, Copy, Debug)]
+struct RoundShape {
+    t: i64,
+    b: i64,
+    rows: usize,
+    /// Some row had exactly one token.
+    decode_rows: bool,
+    /// Some row had more than one token.
+    prefill_rows: bool,
 }
 
 fn finish_index(f: Finish) -> usize {
@@ -418,6 +444,9 @@ impl<D: Device> Engine<D> {
             finish_tags,
             capture: None,
             captures: 0,
+            engine_thread: None,
+            round_shape: None,
+            decode_sites: Vec::new(),
         })
     }
 
@@ -576,12 +605,19 @@ impl<D: Device> Engine<D> {
         now: Tick,
         stop: &mut dyn FnMut(ReqId, u32) -> bool,
     ) -> Result<Vec<Output>, EngineError> {
+        let thread = std::thread::current().id();
+        if self.engine_thread != Some(thread) {
+            self.tracer.name_current_thread(trace::ENGINE_THREAD);
+            self.engine_thread = Some(thread);
+        }
         self.device.prepare_trace()?;
         let steps = self.device_steps;
-        let outputs = {
-            let _s = trace_span!(self.tracer, trace::ENGINE, "engine.step", now = now);
-            self.round(now, stop)
-        };
+        let start = self.tracer.enabled(&trace::ENGINE).then(|| self.tracer.now());
+        self.round_shape = None;
+        let outputs = self.round(now, stop);
+        if let Some(start) = start {
+            self.trace_round(start, now);
+        }
         // after the round's span is recorded: closing a steps window writes the file
         if let Some(c) = self.capture.as_mut().filter(|_| self.device_steps != steps) {
             c.after_device_step();
@@ -605,6 +641,31 @@ impl<D: Device> Engine<D> {
         let progressed = self.requests.is_empty() || preempted || self.device_steps != steps;
         self.stalled = if progressed { 0 } else { self.stalled.saturating_add(1) };
         Ok(outputs)
+    }
+
+    /// The round's span, named after what it ran (docs/design.md 7.8): `decode B=<rows>` (the real
+    /// rows; its `b` arg and the GPU's `gpu.graph B=<b>` are the bucket's), `prefill`, `mixed` or
+    /// `idle`. Recorded at the end, when that is known.
+    fn trace_round(&mut self, start: u64, now: Tick) {
+        let dur = self.tracer.now().saturating_sub(start);
+        let Some(shape) = self.round_shape else {
+            self.tracer.emit_at(&ROUND_IDLE, Track::Thread, start, dur, &[now.into_arg()]);
+            return;
+        };
+        let site = if shape.t == shape.b {
+            let rows = shape.rows;
+            if self.decode_sites.len() <= rows {
+                self.decode_sites.resize(rows + 1, None);
+            }
+            *self.decode_sites[rows].get_or_insert_with(|| {
+                intern_site(&trace::ENGINE, &format!("decode B={rows}"), &["now", "t", "b"], SiteKind::Span)
+            })
+        } else if shape.decode_rows && shape.prefill_rows {
+            &ROUND_MIXED
+        } else {
+            &ROUND_PREFILL
+        };
+        self.tracer.emit_at(site, Track::Thread, start, dur, &[now.into_arg(), shape.t.into_arg(), shape.b.into_arg()]);
     }
 
     fn trace_counters(&self, view: &EngineView<'_>) {
@@ -739,12 +800,14 @@ impl<D: Device> Engine<D> {
             (self.lower(rows)?, self.lease(rows)?)
         };
         self.device_steps += 1;
-        let result = {
-            let b = &lowered.bindings;
-            let _s =
-                trace_span!(self.tracer, trace::ENGINE, "engine.device", t = b.t.unwrap_or(0), b = b.b.unwrap_or(0));
-            self.device.run(&lowered)
-        };
+        self.round_shape = Some(RoundShape {
+            t: lowered.bindings.t.unwrap_or(0),
+            b: lowered.bindings.b.unwrap_or(0),
+            rows: rows.len(),
+            decode_rows: rows.iter().any(|r| r.end - r.start == 1),
+            prefill_rows: rows.iter().any(|r| r.end - r.start > 1),
+        });
+        let result = self.device.run(&lowered);
         for (g, lease) in leases {
             self.kv.store_mut(g).end_lease(lease)?;
         }

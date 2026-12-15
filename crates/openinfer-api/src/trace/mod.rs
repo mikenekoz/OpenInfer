@@ -120,6 +120,10 @@ pub static GPU: Category = Category::builtin("gpu", 6);
 pub static GPU_DETAIL: Category = Category::builtin("gpu_detail", 7);
 
 /// Every built-in category a capture can name, in bit order ([`GPU`] is not one of them).
+/// The name the engine gives its thread ([`Tracer::name_current_thread`]): the capture file puts
+/// this thread first, next to the GPU tracks.
+pub const ENGINE_THREAD: &str = "engine";
+
 pub static BUILTIN: [&Category; 6] = [&SERVER, &ENGINE, &SCHED, &KV, &EXEC, &REQUEST];
 
 /// External categories take bits from here on.
@@ -391,6 +395,8 @@ struct Session {
     draining: Mutex<()>,
     next_tid: AtomicU32,
     tags: Mutex<Tags>,
+    /// Names given with [`Tracer::name_current_thread`], for rings not created yet.
+    thread_names: Mutex<HashMap<std::thread::ThreadId, String>>,
 }
 
 #[derive(Default)]
@@ -438,6 +444,7 @@ impl Tracer {
             draining: Mutex::new(()),
             next_tid: AtomicU32::new(1),
             tags: Mutex::new(Tags::default()),
+            thread_names: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -538,6 +545,18 @@ impl Tracer {
         }
     }
 
+    /// Name the current thread in this tracer's captures (instead of its own name). Cheap enough
+    /// to call once per thread; allocates no ring.
+    pub fn name_current_thread(&self, name: &str) {
+        RINGS.with(|rings| {
+            if let Some((_, ring)) = rings.borrow().iter().find(|(id, _)| *id == self.0.id) {
+                *ring.name.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
+            }
+        });
+        let mut names = self.0.thread_names.lock().unwrap_or_else(|e| e.into_inner());
+        names.insert(std::thread::current().id(), name.to_owned());
+    }
+
     /// Records dropped so far because a thread's ring was full.
     pub fn dropped(&self) -> u64 {
         let rings = self.0.rings.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,7 +616,9 @@ impl Tracer {
     /// A ring for the current thread, registered with the session for draining.
     fn new_ring(&self) -> Arc<Ring> {
         let tid = self.0.next_tid.fetch_add(1, Ordering::Relaxed);
-        let name = std::thread::current().name().map_or_else(|| format!("thread-{tid}"), str::to_owned);
+        let thread = std::thread::current();
+        let given = self.0.thread_names.lock().unwrap_or_else(|e| e.into_inner()).get(&thread.id()).cloned();
+        let name = given.or_else(|| thread.name().map(str::to_owned)).unwrap_or_else(|| format!("thread-{tid}"));
         let ring = Arc::new(Ring::new(ThreadInfo { tid, name }, self.0.ring_records));
         self.0.rings.lock().unwrap_or_else(|e| e.into_inner()).push(ring.clone());
         ring

@@ -802,8 +802,8 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - **时间戳 kernel**：shim 的 `oirt_stamp(dst, stream)`，1 个线程读 `%globaltimer`（ns）写到 `dst`。PTX 文本（`.version 7.0`、`.target sm_80`，与框架其余 kernel 的最低架构一致；驱动在加载时 JIT 成本机架构）嵌在 C++ shim 里，用运行时的 `cudaLibraryLoadData` + `cudaLibraryGetKernel` 加载、`cudaLaunchKernel` 发射，不需要 nvcc、不链接 libcuda。2026-12-14 在 RTX PRO 6000（driver 580、sm_120）上实测：`CUDA_MODULE_LOADING` 为 LAZY 与 EAGER 都能加载，能被 CUDA Graph 捕获，图里相邻时间戳间隔 583 ns，无倒退。执行器创建时、捕获任何图之前加载并预热一次（发射一次并同步）；加载失败则执行器创建失败，不悄悄降级。不做成内置算子：时间戳是 stream 原语，校准、拷贝前后与（第 ④ 步的）图内都要用，不需要张量描述符与算子 ABI。假后端立即写入主机单调时钟加一个约 10¹⁸ ns 的固定起点（模拟 `%globaltimer` 的大起点，让符号与下溢错误在 Mac 上就暴露）。
 - **`step`**：图外 4 个时间戳——H2D 前、H2D 后、图（或逐个发射）后、输出 D2H 后——随后把 32 字节的时间戳也拷进这个 slot 的锁页区。图本身不动，不打时间戳的步与现在逐字节相同。执行器接口：`StepInputs::submit_stamped()`（`submit()` 不变），`InFlight` 记下是否打了时间戳、走的是图还是逐个发射，`StepOutputs::stamps() -> Option<[u64; 4]>` 与 `used_graph()`；执行器不持有 `Tracer`。
 - **何时打**：内置类别 `gpu`（第 6 位），只由规格的 `gpu` 字段打开（`gpu >= step` 时采集打开这一位），不能写进 `categories`。`ExecutorDevice` 每步提交前读一次这一位，决定走 `submit_stamped` 还是 `submit`。`step` 级只要 32 字节、图不变，所以 `ExecutorDevice` 总是具备（`gpu_timing() = Step`），`oi.Trace` 的 `gpu` 默认为 `"step"`。
-- **事件**：命名轨道 `gpu stream 0` 上三段区间 `gpu.h2d`、`gpu.graph`（逐个发射的步叫 `gpu.eager`，区间含 CPU 的发射间隙）、`gpu.d2h`，参数 `step`（`ExecutorDevice` 自己的步号，也标在 `exec.submit` 上，用来对上 CPU 与 GPU）、`t`、`b`。时长直接用原始时间戳相减，三段首尾严格相接。在 `exec.read` 区间里写出。不画 flow 箭头（引擎只有一个在飞的步，GPU 区间就在 `exec.wait` 下方）。
-- `layer` / `op` 档在 `gpu.graph` 里嵌套：每层一个区间，名字是 `stage`（空的显示为 `root`），参数 `step`、`group`（组序号，汇总按执行顺序排，不解析名字）；`op` 档在层区间里再嵌套每个节点一个区间，名字是算子名，参数 `step`、`node`、`scope`（登记成标签）。按先外后内的顺序写出：只有一个节点的层，层区间与算子区间起止完全相同，查看器靠写出顺序定包含关系。各区间都从同一个起点加原始时间戳之差得出，首尾严格相接。区间名在启动时登记成 `static Site`，层与算子各一张表（参数格式不同），进程内按名字只登记一次。35B 的 `op` 档每步约 1070 个事件，录 100 步约 18 MB；每线程 16384 条的环足够。
+- **事件**：命名轨道 `gpu stream 0` 上三段区间 `gpu.h2d`、`gpu.graph B=<b>`（逐个发射的步叫 `gpu.eager`，区间含 CPU 的发射间隙）、`gpu.d2h`，参数 `step`（`ExecutorDevice` 自己的步号，也标在 `exec.submit` 上，用来对上 CPU 与 GPU）、`t`、`b`。时长直接用原始时间戳相减，三段首尾严格相接。在 `exec.read` 区间里写出。写出端据 `step` 从 `exec.submit` 到 `gpu.h2d` 画一条 flow 箭头（见“输出与汇总”）。
+- `layer` / `op` 档在 `gpu.graph` 里嵌套：每层一个区间，参数 `step`、`group`（组序号，汇总按执行顺序排，不解析名字）、`stage`（层自己的名字，空的为 `root`）；`op` 档在层区间里再嵌套每个节点一个区间，参数 `node`、`op`（算子全名）、`scope`（都登记成标签），没有 `step`（属于包住它的层区间那一步，参数最多 3 个）。区间名供人看（2026-12-15 与 Gemini Neon、Carbon 讨论后定，Perfetto 按名字去掉数字后的哈希上色）：列表元素 `layers.<N>` 显示为 `L<N>`（`blocks` 为 `B<N>`，外层前缀保留），同一列表的元素不一样时再接类型：只有部分元素才有的子模块名，没有就取只有部分元素才跑的算子里名字最长的一个（Qwen3.5 为 `L0 gated_delta_rule`、`L3 paged_attention`，30 个 GDN 层一种颜色、10 个全注意力层另一种）；其余层保留原名。算子区间名为“调用它的模块名 · 去掉 dtype 后缀的算子名”（`qkv · linear`、`experts · moe_gemm`），层直接跑的算子只写算子名（`add`）。按先外后内的顺序写出：只有一个节点的层，层区间与算子区间起止完全相同，查看器靠写出顺序定包含关系。各区间都从同一个起点加原始时间戳之差得出，首尾严格相接。区间名在启动时登记成 `static Site`，层与算子各一张表（参数格式不同），进程内按名字只登记一次。35B 的 `op` 档每步约 1070 个事件，录 100 步约 18 MB；每线程 16384 条的环足够。
 - **`layer` / `op`**（第 ④ 步，2026-12-15 与 Gemini Neon、Carbon 讨论后定）：一步的节点分成 N 组连续的节点，共 N + 3 个时间戳：H2D 前、N + 1 个组边界（第一个在 H2D 后、最后一个在 D2H 前）、D2H 后；`step` 级就是 N = 1（整张图一组），三档走同一条代码路径。没有节点的图仍是 4 个时间戳。
   - 执行器不懂层与追踪：`ExecConfig::detail_groups` 给出每组起始的节点号（`layer` 由 `stage` 分段得出，`op` 是每个节点一组），`ExecPlan::new` 校验（从 0 开始、严格递增、不越界）。时间戳区按最多的个数分配（35B 的 `op` 档 1029 个，约 8 KiB，仍在计算 KV 池之前切出），每步只拷用到的那几个。
   - 每个桶在录完普通图之后、同一轮里紧接着再录一张带内部 N − 1 个时间戳的图（`prepare` 只做一次）；首尾两个边界仍在图外。内部时间戳为 0 个时不另录。逐个发射的步、以及假后端手动重放图时，用同一个函数在节点之间插时间戳。
@@ -818,7 +818,7 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - CPU 一律用 `CLOCK_MONOTONIC`（ns）。
 - GPU `%globaltimer`：刻度 32 ns，相对 CPU 时钟漂移约 6.7 ppm，起点约为 REALTIME + 5 ms，不可信。
 - 一次校准做 16 次夹逼采样（读 CPU 时间 → 发一个时间戳 kernel 并同步 stream → 再读 CPU 时间），取前后最接近的一次：偏移 = GPU 时间 − 中点，误差 = 半宽。把时间戳拷回主机的那次 8 字节拷贝放在夹逼区间之外，否则中点系统性偏晚。实测（PRO 6000）最窄一次 8.0 μs，即误差 ±4 μs。偏移用有符号 64 位整数。
-- 由设备线程在 stream 空闲时校准：引擎在打开 `engine.step` 区间之前调用设备的钩子 `Device::prepare_trace()`（默认什么都不做），`ExecutorDevice` 在 `gpu` 位打开、且窗口代号变了（`Tracer` 每次打开类别时加 1，两个采集紧挨着也能各校准一次）或距上次校准已超过 1 秒时，调用执行器的 `calibrate`（不持有 tracer），整段记为引擎线程上的 `gpu.calibrate` 区间，不算进任何一轮。每次校准写一个 `gpu.clock` 瞬时事件（偏移、误差）。两次校准之间只用偏移换算，不估漂移：6.7 ppm × 1 s ≈ 6.7 μs，与夹逼误差同一量级。
+- 由设备线程在 stream 空闲时校准：引擎在一轮开始之前调用设备的钩子 `Device::prepare_trace()`（默认什么都不做），`ExecutorDevice` 在 `gpu` 位打开、且窗口代号变了（`Tracer` 每次打开类别时加 1，两个采集紧挨着也能各校准一次）或距上次校准已超过 1 秒时，调用执行器的 `calibrate`（不持有 tracer），整段记为引擎线程上的 `gpu.calibrate` 区间，不算进任何一轮。每次校准写一个 `gpu.clock` 瞬时事件（偏移、误差）。两次校准之间只用偏移换算，不估漂移：6.7 ppm × 1 s ≈ 6.7 μs，与夹逼误差同一量级。
 - 不在窗口首尾做两点拟合：窗口由写出线程开关，设备线程看不到边界；写出线程若在另一条 stream 上校准，会排在正跑着的 prefill 或 decode 后面，误差到毫秒级，还要缓存窗口内所有 GPU 原始时间戳。
 
 **采集控制**
@@ -832,9 +832,21 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - 以后要在运行中触发时，加一个仅属主可访问（0600）的 Unix socket，在现有命令通道里加一种命令，调用 `arm` / `disarm` / `trace_status`；不做 HTTP 管理端点。
 
 **输出与汇总**
-- Chrome trace JSON：完整区间（`X`）、瞬时事件、计数器、异步事件与轨道命名；时间是相对单调时钟起点的微秒。后台线程分块流式写出；`max_bytes` 按整条记录计，预留最后一条状态事件（丢弃计数、是否截断）与收尾的位置，太小的上限在启动时拒绝。写出部分收在一个私有模块里，只有这一种实现。
+- Chrome trace JSON：完整区间（`X`）、瞬时事件、计数器、异步事件与轨道命名；时间是相对窗口起点的微秒。后台线程分块流式写出；`max_bytes` 按整条记录计，预留最后一条状态事件（丢弃计数、是否截断）与收尾的位置，太小的上限在启动时拒绝；第一条写不下之后后面一律不写（截断后的文件是完整的前缀，不会中间缺一条、后面又接上），线程名真正写进文件后才算已命名。写出部分收在一个私有模块里，只有这一种实现。
+- 为在 Perfetto 里好读的布局（2026-12-15 与 Gemini Neon、Carbon 讨论，并在 ui.perfetto.dev 上逐条实测；格式细节以 `trace/json.rs` 的模块文档为准）：
+  - 四个虚拟进程，按需出现并用排序元数据固定顺序：`openinfer`（引擎线程与 GPU 轨道上下相邻）、`openinfer · server`（其余线程）、`openinfer · requests`（每个请求一条异步轨道）、`openinfer · counters`（可整组折叠）。tid 由写出端从 1 连续编号，引擎线程固定为 1。引擎在自己的线程上调用 `Tracer::name_current_thread("engine")`，同步的 `oi.Engine` 跑在 Python 线程上也叫 `engine`。
+  - 每轮一个区间，在轮末按实际执行的内容命名：`decode B=<真实行数>`、`prefill`、`mixed`、`idle`，参数 `now`、`t`、`b`（`t`、`b` 与 GPU 的 `gpu.graph B=<b>` 都是补齐到桶之后的大小，两者对照能看出补齐了多少）；不再有 `engine.step` 与 `engine.device` 两层包装。
+  - 请求事件用 `id2.local` 归到请求进程（只用 `id` 会落到全局轨道）；Perfetto 按最早的事件给异步轨道命名，所以写出端在每个请求最早的事件前写一个名为 `request #<id>` 的瞬时标记（各线程的缓冲分别排空，后读到更早的事件时再补一个）。
+  - 计数器里一直为 0 的序列在第一次非零之前不写（全为 0 时写第一个序列），读取端把缺失的序列当 0。
+  - 写出端按 `step` 从 `exec.submit` 中点到 `gpu.h2d` 中点画 flow 箭头（选中区间时显示），不改打点接口。
+  - 状态写成 Perfetto 不认识的元数据事件（`"ph":"M"`），不再在时间线顶上多出一条无名轨道。
 - 以后若采集经常顶到 `max_bytes`，或 Perfetto UI 加载变慢，再换 Perfetto protobuf。验收时用约 55 万事件、约 65 MB 的文件在 Perfetto UI 里实测一次加载。
-- 离线汇总：Rust 实现、Python 暴露，自己读 JSON，不依赖 trace_processor（它要在运行时下载一个约 20 MB 的二进制，在 CI、Colab 上不稳；用户仍可自行用它查询）。内容：步耗时 p50 / p99，CPU 各阶段，GPU stream 覆盖率（区间并集；不叫“利用率”），每层 / 每类算子的 GPU 时间，两种口径的 TTFT，TPOT，丢弃计数，校准误差；跨窗口边界的请求标为不完整。
+- 离线汇总（第 ⑤ 步，2026-12-15 与 Gemini Neon、Carbon 讨论后定）：Rust 实现、Python 暴露，自己读 JSON，不依赖 trace_processor（它要在运行时下载一个约 20 MB 的二进制，在 CI、Colab 上不稳；用户仍可自行用它查询）。
+  - 接口：`openinfer_core::trace::summary` 的 `summarize(path)` 与 `summarize_reader(reader)`，返回 `Summary`（可序列化与反序列化，带 `schema_version`，耗时一律整数纳秒、字段带 `_ns`，键有序）；报表格式只在 Rust 的 `Display` 里实现一份。Python 的 `oi.summarize_trace(path)` 只解析一次，返回字典的子类，`print` 时输出这份报表（走 Python 自己的 stdout）；命令行 `python -m openinfer.summary TRACE.json [--json]`。`examples/qwen3_5/trace_round.py` 只保留采集、开销对比与基于汇总的验收断言。
+  - 读取：只读本框架写出的格式，流式解析、边读边累加到各类统计（256 MiB 的文件只占十几 MB；整棵 JSON 树要 3–4 GiB）；时间戳是不带引号的数字，按浮点读入乘 1000 取整（tracer 启动后约 104 天内精确到纳秒）。事件按区间结束的顺序写出（子区间在父区间之前，多线程交错），读完后按线程、按请求排序。名字由结构识别：轮按名字（`decode B=` 开头、`prefill`、`mixed`、`idle`），GPU 轨道上带 `group` 的是层区间（层名取参数 `stage`）、带 `node` 的是算子区间（算子取参数 `op`），`kv.units <组>` 是计数器，类别带点的是外部组件；轨道命名标记与 flow 事件跳过；不认识的内置事件计数。JSON 在中途结束（采集没正常收尾）时报错；完整但没有状态事件时用首尾时间戳代替窗口。缺父区间、缺配对的事件不报错，计入质量统计。
+  - 内容：窗口与数据质量（事件、丢弃、截断、不认识与外部事件、无法配对的步、时钟校准次数、耗时与最大误差）；每轮耗时与吞吐（全部、空闲、decode、prefill / 混合；decode 按桶统计真实行数与填充率）；CPU 各阶段（最细一层：`sched.decide`、`engine.admit`、`engine.lower`、`exec.stage`、`exec.submit`、`exec.wait`、`exec.read`、`engine.commit`，`kv.evict` 列在准入下面；占比 = 该阶段总时长 ÷ 所有轮的总时长；“其他” = 一轮减去最细区间的并集）；GPU（H2D、`gpu.graph` 与 `gpu.eager` 分开、D2H，带符号的发射与唤醒间隙，裁到窗口内的 stream 覆盖率，按步号匹配的每轮 GPU 占比，端到端未解释时间 U）；逐层、逐算子（占比按总和 ÷ GPU 计算总和，另给每步的均值与中位数；decode 与 prefill 都有时分开出表；最慢节点按总时长排，带节点号）；请求（完成原因、吞吐、排队时间、引擎 TTFT、TPOT、引擎延迟、prompt / 缓存 / 输出 token 与前缀命中率、抢占；只用 `oi.serve` 时另有服务端 TTFT、端到端延迟、模板渲染、tokenize、收到到提交、第一个采样 token 到第一个内容 SSE）；计数器（各缓存组的空闲 / 可驱逐单元、等待 / 运行中的请求，按采样点统计）。统计量为个数、最小、均值、p50、p90、p99、最大（最近秩）。不算随上下文的斜率。
+  - 请求口径：引擎侧（`request` 的 b..e）与服务端（收到..完成）的完整性分开判断。某个指标只要自己的两个端点都在窗口内就计入（如 TTFT 要求开始与第一个 token），避免窗口短、回答长时只剩短回答；端到端延迟、TPOT、输出长度要求开头与结尾都在窗口内。排队时间与缓存 token 取第一次准入；被取消的请求计入完成原因，不计入延迟与输出长度；只输出思考、没有正文的请求算正常完成，只是不计入服务端 TTFT。不完整的请求按“只有开头 / 只有结尾 / 只有中间事件”计数。
+  - 测试：3 个手写的小 trace（引擎侧混合 decode / prefill 与 op 档；服务端的抢占、取消、只有思考、跨窗口边界；丢弃、截断、孤立区间），与预期的 `Summary` 反序列化后逐字段比对（浮点字段留容差，不比对报表文字）；用假设备真实采集一次再汇总，断言不认识的事件为 0（事件改名时立刻失败）；读取端的边角情况写成内联的小测试。
 
 **图格式 v2**
 - 每个节点加 `scope`（从整个模型的根算起的模块路径，如 `layers.3.mlp.experts`）与 `stage`（层分组，如 `embed`、`layers.3`、`lm_head`），由 Python 的 tracer 填写。JSON 里两个字段可选（默认空串），手写的测试图只需改版本号。
@@ -844,12 +856,12 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - `GRAPH_VERSION` 升到 2；读取时先只读版本号，旧图提示“请用当前版本重新 trace”（以前是先反序列化、后查版本，旧图会先因缺字段报错）。
 
 **验收与实施顺序**
-- 验收（2026-12-14 改用 Qwen3.5-35B-A3B：decode B=1 约 8.8 ms 一步，1% 即约 88 μs）：`examples/qwen3_5/trace_round.py` 跑预热后的 B=1 decode（普通 CUDA Graph），`steps=(16, 8)`、`gpu="step"`，对每个被录下的 `engine.step` 检查：
+- 验收（2026-12-14 改用 Qwen3.5-35B-A3B：decode B=1 约 8.8 ms 一步，1% 即约 88 μs）：`examples/qwen3_5/trace_round.py` 跑预热后的 B=1 decode（普通 CUDA Graph），`steps=(16, 8)`、`gpu="step"`，对每个被录下的轮检查：
   - 有同一 `step` 的 `gpu.h2d`、`gpu.graph`（不是 `gpu.eager`）、`gpu.d2h`，trace 里至少一个 `gpu.clock`，误差小于 50 μs；
   - 时钟对齐：stamp0 不早于 `exec.submit` 开始、stamp3 不晚于 `exec.wait` 结束，各留 max(2 × 误差, 50 μs) 的容限；
   - 未解释 = 这一轮的时长 − （CPU 各阶段 `sched.decide`、`engine.admit`、`engine.lower`、`exec.stage`、`exec.submit`、`exec.read`、`engine.commit` 与 GPU 三段的并集），低于 1%。`exec.wait` 不算进并集，否则“发射间隙 + GPU 三段 + 唤醒间隙”首尾相接，恒等于整段等待，量不出任何东西；发射间隙（`exec.submit` 开始到 stamp0）与唤醒间隙（stamp3 到 `exec.wait` 结束）逐轮单独列出。
   - 开销：`gpu="step"` 与不采集交替跑，各至少 100 步，比较每步耗时。
-- ① 录制器、采集规格、JSON 写出（Mac：关闭时参数不求值且不分配、溢出计数、截断后仍合法、微基准）；② CPU 与请求时间线，`oi.Trace` 接入 `oi.Engine` / `oi.serve`，请求 id 提前分配，空闲等待加截止时刻（Mac：mock 设备跑 `steps=(2, 5)`，axum 测两个 TTFT 打点，输出不含文本）；③ 时间戳 kernel、`step` 级时间戳与时钟校准，在 Colab 上通过验收；④ 图 v2 的 `scope` / `stage`，`layer` / `op` 带时间戳的图（Colab：与普通图输出逐位一致）；⑤ 离线汇总（Mac：固定的 trace 文件做数值回归）。
+- ① 录制器、采集规格、JSON 写出（Mac：关闭时参数不求值且不分配、溢出计数、截断后仍合法、微基准）；② CPU 与请求时间线，`oi.Trace` 接入 `oi.Engine` / `oi.serve`，请求 id 提前分配，空闲等待加截止时刻（Mac：mock 设备跑 `steps=(2, 5)`，axum 测两个 TTFT 打点，输出不含文本）；③ 时间戳 kernel、`step` 级时间戳与时钟校准，在 Colab 上通过验收；④ 图 v2 的 `scope` / `stage`，`layer` / `op` 带时间戳的图（Colab：与普通图输出逐位一致）；⑤ 离线汇总（Mac：手写的 trace 文件做数值回归，假设备采集的 trace 做格式一致性检查）。
 
 **M0 不做**
 - 运行中触发采集；`/metrics`（指标名、标签、直方图分桶一旦暴露就成了契约，现在也没有引擎到 HTTP 的快照通道；以后作为另一个读取方，与追踪共用 `EngineView::budgets()` 等现有数据）。

@@ -1006,6 +1006,20 @@ fn named<'a>(events: &'a [serde_json::Value], name: &str) -> Vec<&'a serde_json:
     events.iter().filter(|e| e["name"] == name).collect()
 }
 
+/// The rounds' spans: `decode B=<b>`, `prefill`, `mixed` or `idle`.
+fn rounds(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    let round = |name: &str| matches!(name, "prefill" | "mixed" | "idle") || name.starts_with("decode B=");
+    events
+        .iter()
+        .filter(|e| e["ph"] == "X" && e["cat"] == "engine" && round(e["name"].as_str().unwrap_or("")))
+        .collect()
+}
+
+/// A request's async track id.
+fn request_id(event: &serde_json::Value) -> &serde_json::Value {
+    &event["id2"]["local"]
+}
+
 #[test]
 fn a_steps_capture_covers_exactly_its_device_steps() {
     use crate::trace::Window;
@@ -1031,20 +1045,21 @@ fn a_steps_capture_covers_exactly_its_device_steps() {
 
     let events = trace_events(&spec.path);
     // step 2 is skipped; steps 3 and 4 are recorded, with every phase of their rounds
-    for name in ["engine.step", "sched.decide", "engine.admit", "engine.lower", "engine.device", "engine.commit"] {
+    for name in ["decode B=1", "sched.decide", "engine.admit", "engine.lower", "engine.commit"] {
         assert_eq!(named(&events, name).len(), 2, "{name}");
     }
-    let rounds: Vec<_> = named(&events, "engine.step").iter().map(|e| e["args"]["now"].as_u64().unwrap()).collect();
-    assert_eq!(rounds, [3, 4]);
-    let device = named(&events, "engine.device");
-    assert_eq!((device[0]["args"]["t"].as_u64(), device[0]["args"]["b"].as_u64()), (Some(1), Some(1)));
+    let recorded = rounds(&events);
+    let at: Vec<_> = recorded.iter().map(|e| e["args"]["now"].as_u64().unwrap()).collect();
+    assert_eq!(at, [3, 4]);
+    assert_eq!((recorded[0]["args"]["t"].as_u64(), recorded[0]["args"]["b"].as_u64()), (Some(1), Some(1)));
     assert_eq!(named(&events, "kv.units kv").len(), 2);
+    // nobody waited during the window: that series is left out (it reads as zero)
     let requests = named(&events, "requests");
-    assert_eq!((requests[0]["args"]["running"].as_u64(), requests[0]["args"]["waiting"].as_u64()), (Some(1), Some(0)));
+    assert_eq!(requests[0]["args"], json!({"running": 1}));
     // the request began before the window and ended in its last step
     let lifetime: Vec<_> = named(&events, "request").iter().map(|e| e["ph"].as_str().unwrap()).collect();
     assert_eq!(lifetime, ["e"]);
-    assert_eq!(events.iter().filter(|e| e["ph"] == "X").count(), 12);
+    assert_eq!(events.iter().filter(|e| e["ph"] == "X").count(), 10);
     assert_eq!(id, 0);
 }
 
@@ -1060,11 +1075,15 @@ fn request_lifetimes_and_milestones() {
     e.cancel(b, 2).unwrap();
     run_steps(&mut e, Engine::step);
     drop(e); // dropping the engine closes the capture
+    let summary = crate::trace::summary::summarize(&spec.path).unwrap();
     let events = trace_events(&spec.path);
+    // a request's events, after the marker that names its track
     let on = |id: &str| -> Vec<(String, String)> {
-        events
+        let events: Vec<_> = events.iter().filter(|e| request_id(e) == id).collect();
+        let marker = events.first().unwrap();
+        assert_eq!((&marker["ph"], marker["name"].as_str().unwrap().starts_with("request #")), (&json!("n"), true));
+        events[1..]
             .iter()
-            .filter(|e| e["id"] == id)
             .map(|e| (e["ph"].as_str().unwrap().to_owned(), e["name"].as_str().unwrap().to_owned()))
             .collect()
     };
@@ -1079,10 +1098,25 @@ fn request_lifetimes_and_milestones() {
         pairs(&[("b", "request"), ("n", "request.admitted"), ("n", "request.first_token"), ("e", "request")])
     );
     let ends = named(&events, "request");
-    let end_of = |id: &str| ends.iter().find(|e| e["id"] == id && e["ph"] == "e").unwrap()["args"].clone();
+    let end_of = |id: &str| ends.iter().find(|e| request_id(e) == id && e["ph"] == "e").unwrap()["args"].clone();
     assert_eq!(end_of("0x0"), json!({"tokens": 2, "finish": "length"}));
     assert_eq!(end_of("0x4d"), json!({"tokens": 1, "finish": "cancelled"}));
     assert_eq!(named(&events, "request.first_token")[0]["cat"], "request");
+
+    // the summary reads every event the engine writes, and counts what it ran
+    assert_eq!(summary.quality.unknown_events, 0);
+    assert_eq!(summary.quality.orphan_spans, 0);
+    let device_rounds = summary.rounds.decode.count + summary.rounds.prefill.count;
+    assert_eq!(device_rounds, rounds(&events).iter().filter(|e| e["name"] != "idle").count() as u64);
+    assert_eq!(summary.rounds.all.count, rounds(&events).len() as u64);
+    assert!(summary.gpu.is_none() && summary.detail.is_none() && summary.server.is_none());
+    let requests = summary.requests.unwrap();
+    assert_eq!(requests.complete, 2);
+    assert_eq!(requests.finish, [("cancelled".to_owned(), 1), ("length".to_owned(), 1)].into());
+    // the cancelled request counts for its finish reason, not for latency or output tokens
+    assert_eq!((requests.latency_ns.count, requests.output_tokens.count), (1, 1));
+    assert_eq!(requests.output_tokens.max, 2);
+    assert_eq!(requests.ttft_ns.count, 2);
 }
 
 /// Wait (up to 5 s) until the capture's writer thread has moved it to `state`.
@@ -1108,9 +1142,9 @@ fn a_seconds_capture_opens_and_closes_by_itself() {
     e.step(2).unwrap();
     wait_for_capture(&e, CaptureState::Closed); // nobody steps: the window closes on time anyway
     e.step(3).unwrap();
-    let rounds: Vec<_> =
-        named(&trace_events(&spec.path), "engine.step").iter().map(|e| e["args"]["now"].as_u64().unwrap()).collect();
-    assert_eq!(rounds, [2]);
+    let events = trace_events(&spec.path);
+    let at: Vec<_> = rounds(&events).iter().map(|e| e["args"]["now"].as_u64().unwrap()).collect();
+    assert_eq!(at, [2]);
 }
 #[test]
 fn captures_are_checked_against_the_engine() {
@@ -1166,8 +1200,8 @@ fn seconds_windows_need_no_engine_activity() {
     e.disarm(capture).unwrap();
     let events = trace_events(&spec.path);
     let begins = events.iter().filter(|e| e["name"] == "request" && e["ph"] == "b").count();
-    assert_eq!((begins, named(&events, "engine.step").len()), (1, 1));
-    assert_eq!(named(&events, "request")[0]["id"], format!("0x{id:x}"));
+    assert_eq!((begins, rounds(&events).len()), (1, 1));
+    assert_eq!(request_id(named(&events, "request")[0]), &json!(format!("0x{id:x}")));
 
     // the window closes while the engine idles: the file is complete without another call, and
     // the next request, cancellation and round are not recorded
@@ -1195,15 +1229,17 @@ fn first_tokens_are_marked_before_the_commit_work() {
     e.submit(request(&prompt(1, 6), 3), 0).unwrap();
     e.submit(request(&prompt(2, 6), 3), 0).unwrap();
     let tracer = e.tracer().clone();
-    let mut hook_at = None;
+    let mut hooked = false;
     let out = e.step_with(1, &mut |_, _| {
-        hook_at.get_or_insert(tracer.now());
+        if !std::mem::replace(&mut hooked, true) {
+            trace_instant!(tracer, trace::ENGINE, "test.first_hook");
+        }
         false
     });
     assert_eq!(out.unwrap().len(), 2);
     let events = trace_events(&spec.path);
     let firsts: Vec<_> = named(&events, "request.first_token").iter().map(|e| e["ts"].as_f64().unwrap()).collect();
     assert_eq!(firsts.len(), 2);
-    let hook_us = hook_at.unwrap() as f64 / 1000.0;
-    assert!(firsts.iter().all(|&t| t <= hook_us), "first tokens {firsts:?}, first hook call {hook_us}");
+    let hook = named(&events, "test.first_hook")[0]["ts"].as_f64().unwrap();
+    assert!(firsts.iter().all(|&t| t <= hook), "first tokens {firsts:?}, first hook call {hook}");
 }

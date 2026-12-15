@@ -117,9 +117,11 @@ def test_trace_capture(empty_checkpoint, tmp_path):
     assert status["bytes"] == path.stat().st_size
 
     trace = json.loads(path.read_text())["traceEvents"]
-    steps = [e for e in trace if e["name"] == "engine.step"]
-    assert [e["args"]["now"] for e in steps] == [3, 4]  # the first step is skipped, then two
-    assert status["events"] == sum(e["ph"] != "M" and e["name"] != "trace.status" for e in trace)
+    # each round's span is named after what it ran
+    steps = [e for e in trace if e.get("cat") == "engine" and e["ph"] == "X"
+             and (e["name"].startswith("decode B=") or e["name"] in ("prefill", "mixed", "idle"))]
+    assert [(e["name"], e["args"]["now"]) for e in steps] == [("decode B=1", 3), ("decode B=1", 4)]  # first skipped
+    assert status["events"] == sum(e["ph"] != "M" for e in trace)
     engine.stop_trace()  # closed already: nothing to do
 
     # GPU timing ("step" by default): one calibration before the window's first round, then the
@@ -150,8 +152,8 @@ def test_trace_capture(empty_checkpoint, tmp_path):
     assert engine.trace_status()["state"] == "open"
     engine.stop_trace()
     names = [(e["ph"], e["name"]) for e in json.loads(path.read_text())["traceEvents"] if e["ph"] != "M"]
-    assert names == [("b", "request"), ("n", "request.admitted"), ("n", "request.first_token"), ("e", "request"),
-                     ("i", "trace.status")]
+    assert names == [("n", f"request #{req}"), ("b", "request"), ("n", "request.admitted"),
+                     ("n", "request.first_token"), ("e", "request")]
 
     for bad, match in [(dict(), "steps|seconds"), (dict(steps=(0, 1), seconds=(0, 1)), "steps|seconds"),
                        (dict(steps=(0, 0)), "count"), (dict(steps=(0, 1), categories=["kvv"]), "kvv"),

@@ -1,0 +1,880 @@
+{
+  "schema_version": 1,
+  "window": {
+    "start_ns": 0,
+    "end_ns": 1000000,
+    "duration_ns": 1000000,
+    "has_status": true
+  },
+  "quality": {
+    "events": 100,
+    "dropped": 0,
+    "truncated": 0,
+    "unknown_events": 0,
+    "external_events": {},
+    "orphan_spans": 0,
+    "unmatched_gpu_steps": 0,
+    "clock": {
+      "calibrations": 2,
+      "calibrate_ns": {
+        "count": 1,
+        "min": 20000,
+        "mean": 20000.0,
+        "p50": 20000,
+        "p90": 20000,
+        "p99": 20000,
+        "max": 20000
+      },
+      "max_half_width_ns": 3000,
+      "offset_drift_ns": 500
+    }
+  },
+  "rounds": {
+    "all": {
+      "count": 5,
+      "duration_ns": {
+        "count": 5,
+        "min": 40000,
+        "mean": 100000.0,
+        "p50": 100000,
+        "p90": 160000,
+        "p99": 160000,
+        "max": 160000
+      },
+      "total_ns": 500000,
+      "real_rows": {
+        "count": 4,
+        "min": 1,
+        "mean": 1.25,
+        "p50": 1,
+        "p90": 2,
+        "p99": 2,
+        "max": 2
+      },
+      "tokens": {
+        "count": 5,
+        "min": 0,
+        "mean": 1.8,
+        "p50": 2,
+        "p90": 4,
+        "p99": 4,
+        "max": 4
+      }
+    },
+    "idle": {
+      "count": 1,
+      "duration_ns": {
+        "count": 1,
+        "min": 40000,
+        "mean": 40000.0,
+        "p50": 40000,
+        "p90": 40000,
+        "p99": 40000,
+        "max": 40000
+      },
+      "total_ns": 40000,
+      "real_rows": {
+        "count": 0,
+        "min": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p90": 0,
+        "p99": 0,
+        "max": 0
+      },
+      "tokens": {
+        "count": 1,
+        "min": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p90": 0,
+        "p99": 0,
+        "max": 0
+      }
+    },
+    "decode": {
+      "count": 3,
+      "duration_ns": {
+        "count": 3,
+        "min": 80000,
+        "mean": 100000.0,
+        "p50": 100000,
+        "p90": 120000,
+        "p99": 120000,
+        "max": 120000
+      },
+      "total_ns": 300000,
+      "real_rows": {
+        "count": 3,
+        "min": 1,
+        "mean": 1.3333333333333333,
+        "p50": 1,
+        "p90": 2,
+        "p99": 2,
+        "max": 2
+      },
+      "tokens": {
+        "count": 3,
+        "min": 1,
+        "mean": 1.6666666666666667,
+        "p50": 2,
+        "p90": 2,
+        "p99": 2,
+        "max": 2
+      }
+    },
+    "prefill": {
+      "count": 1,
+      "duration_ns": {
+        "count": 1,
+        "min": 160000,
+        "mean": 160000.0,
+        "p50": 160000,
+        "p90": 160000,
+        "p99": 160000,
+        "max": 160000
+      },
+      "total_ns": 160000,
+      "real_rows": {
+        "count": 1,
+        "min": 1,
+        "mean": 1.0,
+        "p50": 1,
+        "p90": 1,
+        "p99": 1,
+        "max": 1
+      },
+      "tokens": {
+        "count": 1,
+        "min": 4,
+        "mean": 4.0,
+        "p50": 4,
+        "p90": 4,
+        "p99": 4,
+        "max": 4
+      }
+    },
+    "decode_buckets": [
+      {
+        "rows": 1,
+        "rounds": 1,
+        "real_rows": {
+          "count": 1,
+          "min": 1,
+          "mean": 1.0,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "max": 1
+        },
+        "fill_pct": 100.0,
+        "duration_ns": {
+          "count": 1,
+          "min": 80000,
+          "mean": 80000.0,
+          "p50": 80000,
+          "p90": 80000,
+          "p99": 80000,
+          "max": 80000
+        },
+        "gpu_compute_ns": {
+          "count": 1,
+          "min": 36000,
+          "mean": 36000.0,
+          "p50": 36000,
+          "p90": 36000,
+          "p99": 36000,
+          "max": 36000
+        }
+      },
+      {
+        "rows": 2,
+        "rounds": 2,
+        "real_rows": {
+          "count": 2,
+          "min": 1,
+          "mean": 1.5,
+          "p50": 1,
+          "p90": 2,
+          "p99": 2,
+          "max": 2
+        },
+        "fill_pct": 75.0,
+        "duration_ns": {
+          "count": 2,
+          "min": 100000,
+          "mean": 110000.0,
+          "p50": 100000,
+          "p90": 120000,
+          "p99": 120000,
+          "max": 120000
+        },
+        "gpu_compute_ns": {
+          "count": 2,
+          "min": 48000,
+          "mean": 50000.0,
+          "p50": 48000,
+          "p90": 52000,
+          "p99": 52000,
+          "max": 52000
+        }
+      }
+    ],
+    "committed_rows_per_s": 5000.0
+  },
+  "cpu": {
+    "phases": [
+      {
+        "name": "sched.decide",
+        "parent": null,
+        "count": 5,
+        "duration_ns": {
+          "count": 5,
+          "min": 4000,
+          "mean": 6400.0,
+          "p50": 6000,
+          "p90": 10000,
+          "p99": 10000,
+          "max": 10000
+        },
+        "total_ns": 32000,
+        "share_pct": 6.4
+      },
+      {
+        "name": "engine.admit",
+        "parent": null,
+        "count": 2,
+        "duration_ns": {
+          "count": 2,
+          "min": 10000,
+          "mean": 11000.0,
+          "p50": 10000,
+          "p90": 12000,
+          "p99": 12000,
+          "max": 12000
+        },
+        "total_ns": 22000,
+        "share_pct": 4.4
+      },
+      {
+        "name": "kv.evict",
+        "parent": "engine.admit",
+        "count": 1,
+        "duration_ns": {
+          "count": 1,
+          "min": 4000,
+          "mean": 4000.0,
+          "p50": 4000,
+          "p90": 4000,
+          "p99": 4000,
+          "max": 4000
+        },
+        "total_ns": 4000,
+        "share_pct": 0.8
+      },
+      {
+        "name": "engine.lower",
+        "parent": null,
+        "count": 4,
+        "duration_ns": {
+          "count": 4,
+          "min": 4000,
+          "mean": 6000.0,
+          "p50": 6000,
+          "p90": 8000,
+          "p99": 8000,
+          "max": 8000
+        },
+        "total_ns": 24000,
+        "share_pct": 4.8
+      },
+      {
+        "name": "exec.stage",
+        "parent": null,
+        "count": 4,
+        "duration_ns": {
+          "count": 4,
+          "min": 4000,
+          "mean": 4750.0,
+          "p50": 5000,
+          "p90": 5000,
+          "p99": 5000,
+          "max": 5000
+        },
+        "total_ns": 19000,
+        "share_pct": 3.8
+      },
+      {
+        "name": "exec.submit",
+        "parent": null,
+        "count": 4,
+        "duration_ns": {
+          "count": 4,
+          "min": 4000,
+          "mean": 4750.0,
+          "p50": 5000,
+          "p90": 5000,
+          "p99": 5000,
+          "max": 5000
+        },
+        "total_ns": 19000,
+        "share_pct": 3.8
+      },
+      {
+        "name": "exec.wait",
+        "parent": null,
+        "count": 4,
+        "duration_ns": {
+          "count": 4,
+          "min": 42000,
+          "mean": 58500.0,
+          "p50": 52000,
+          "p90": 80000,
+          "p99": 80000,
+          "max": 80000
+        },
+        "total_ns": 234000,
+        "share_pct": 46.8
+      },
+      {
+        "name": "exec.read",
+        "parent": null,
+        "count": 4,
+        "duration_ns": {
+          "count": 4,
+          "min": 4000,
+          "mean": 6000.0,
+          "p50": 6000,
+          "p90": 8000,
+          "p99": 8000,
+          "max": 8000
+        },
+        "total_ns": 24000,
+        "share_pct": 4.8
+      },
+      {
+        "name": "engine.commit",
+        "parent": null,
+        "count": 4,
+        "duration_ns": {
+          "count": 4,
+          "min": 4000,
+          "mean": 6000.0,
+          "p50": 6000,
+          "p90": 8000,
+          "p99": 8000,
+          "max": 8000
+        },
+        "total_ns": 24000,
+        "share_pct": 4.8
+      }
+    ],
+    "other": {
+      "name": "other",
+      "parent": null,
+      "count": 5,
+      "duration_ns": {
+        "count": 5,
+        "min": 14000,
+        "mean": 20400.0,
+        "p50": 16000,
+        "p90": 30000,
+        "p99": 30000,
+        "max": 30000
+      },
+      "total_ns": 102000,
+      "share_pct": 20.4
+    }
+  },
+  "gpu": {
+    "steps": 4,
+    "graph_steps": 3,
+    "eager_steps": 1,
+    "h2d_ns": {
+      "count": 4,
+      "min": 4000,
+      "mean": 4500.0,
+      "p50": 4000,
+      "p90": 6000,
+      "p99": 6000,
+      "max": 6000
+    },
+    "graph_ns": {
+      "count": 3,
+      "min": 36000,
+      "mean": 45333.333333333336,
+      "p50": 48000,
+      "p90": 52000,
+      "p99": 52000,
+      "max": 52000
+    },
+    "eager_ns": {
+      "count": 1,
+      "min": 70000,
+      "mean": 70000.0,
+      "p50": 70000,
+      "p90": 70000,
+      "p99": 70000,
+      "max": 70000
+    },
+    "d2h_ns": {
+      "count": 4,
+      "min": 4000,
+      "mean": 4000.0,
+      "p50": 4000,
+      "p90": 4000,
+      "p99": 4000,
+      "max": 4000
+    },
+    "step_ns": {
+      "count": 4,
+      "min": 44000,
+      "mean": 60000.0,
+      "p50": 56000,
+      "p90": 80000,
+      "p99": 80000,
+      "max": 80000
+    },
+    "launch_gap_ns": {
+      "count": 4,
+      "min": -1000,
+      "mean": 1750.0,
+      "p50": 2000,
+      "p90": 3000,
+      "p99": 3000,
+      "max": 3000
+    },
+    "wake_gap_ns": {
+      "count": 4,
+      "min": -1000,
+      "mean": 1500.0,
+      "p50": 2000,
+      "p90": 3000,
+      "p99": 3000,
+      "max": 3000
+    },
+    "coverage_pct": 24.0,
+    "round_busy_pct": {
+      "count": 4,
+      "min": 50.0,
+      "mean": 52.75,
+      "p50": 50.0,
+      "p90": 56.0,
+      "p99": 56.0,
+      "max": 56.0
+    },
+    "unexplained_ns": {
+      "count": 4,
+      "min": 14000,
+      "mean": 19750.0,
+      "p50": 17000,
+      "p90": 30000,
+      "p99": 30000,
+      "max": 30000
+    },
+    "unexplained_pct": {
+      "count": 4,
+      "min": 14.0,
+      "mean": 17.25,
+      "p50": 15.0,
+      "p90": 21.25,
+      "p99": 21.25,
+      "max": 21.25
+    }
+  },
+  "detail": {
+    "level": "op",
+    "tables": [
+      {
+        "kind": "decode",
+        "steps": 3,
+        "compute_ns": 136000,
+        "stages": [
+          {
+            "group": 0,
+            "name": "embed",
+            "per_step_ns": {
+              "count": 3,
+              "min": 8000,
+              "mean": 10000.0,
+              "p50": 10000,
+              "p90": 12000,
+              "p99": 12000,
+              "max": 12000
+            },
+            "total_ns": 30000,
+            "share_pct": 22.058823529411764
+          },
+          {
+            "group": 1,
+            "name": "layers.0",
+            "per_step_ns": {
+              "count": 3,
+              "min": 28000,
+              "mean": 34666.666666666664,
+              "p50": 36000,
+              "p90": 40000,
+              "p99": 40000,
+              "max": 40000
+            },
+            "total_ns": 104000,
+            "share_pct": 76.47058823529412
+          }
+        ],
+        "ops": [
+          {
+            "op": "linear",
+            "nodes": 2,
+            "per_step_ns": {
+              "count": 3,
+              "min": 28000,
+              "mean": 34666.666666666664,
+              "p50": 36000,
+              "p90": 40000,
+              "p99": 40000,
+              "max": 40000
+            },
+            "total_ns": 104000,
+            "share_pct": 76.47058823529412
+          },
+          {
+            "op": "embedding",
+            "nodes": 1,
+            "per_step_ns": {
+              "count": 3,
+              "min": 8000,
+              "mean": 10000.0,
+              "p50": 10000,
+              "p90": 12000,
+              "p99": 12000,
+              "max": 12000
+            },
+            "total_ns": 30000,
+            "share_pct": 22.058823529411764
+          }
+        ],
+        "top_nodes": [
+          {
+            "node": 1,
+            "op": "linear",
+            "scope": "layers.0.qkv",
+            "per_step_ns": {
+              "count": 3,
+              "min": 16000,
+              "mean": 19333.333333333332,
+              "p50": 20000,
+              "p90": 22000,
+              "p99": 22000,
+              "max": 22000
+            },
+            "total_ns": 58000,
+            "share_pct": 42.64705882352941
+          },
+          {
+            "node": 2,
+            "op": "linear",
+            "scope": "layers.0.proj",
+            "per_step_ns": {
+              "count": 3,
+              "min": 12000,
+              "mean": 15333.333333333334,
+              "p50": 16000,
+              "p90": 18000,
+              "p99": 18000,
+              "max": 18000
+            },
+            "total_ns": 46000,
+            "share_pct": 33.8235294117647
+          },
+          {
+            "node": 0,
+            "op": "embedding",
+            "scope": "embed",
+            "per_step_ns": {
+              "count": 3,
+              "min": 8000,
+              "mean": 10000.0,
+              "p50": 10000,
+              "p90": 12000,
+              "p99": 12000,
+              "max": 12000
+            },
+            "total_ns": 30000,
+            "share_pct": 22.058823529411764
+          }
+        ],
+        "tiling_ns": {
+          "count": 3,
+          "min": -2000,
+          "mean": -666.6666666666666,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 0
+        }
+      },
+      {
+        "kind": "prefill",
+        "steps": 1,
+        "compute_ns": 70000,
+        "stages": [
+          {
+            "group": 0,
+            "name": "embed",
+            "per_step_ns": {
+              "count": 1,
+              "min": 20000,
+              "mean": 20000.0,
+              "p50": 20000,
+              "p90": 20000,
+              "p99": 20000,
+              "max": 20000
+            },
+            "total_ns": 20000,
+            "share_pct": 28.571428571428573
+          },
+          {
+            "group": 1,
+            "name": "layers.0",
+            "per_step_ns": {
+              "count": 1,
+              "min": 50000,
+              "mean": 50000.0,
+              "p50": 50000,
+              "p90": 50000,
+              "p99": 50000,
+              "max": 50000
+            },
+            "total_ns": 50000,
+            "share_pct": 71.42857142857143
+          }
+        ],
+        "ops": [
+          {
+            "op": "linear",
+            "nodes": 2,
+            "per_step_ns": {
+              "count": 1,
+              "min": 50000,
+              "mean": 50000.0,
+              "p50": 50000,
+              "p90": 50000,
+              "p99": 50000,
+              "max": 50000
+            },
+            "total_ns": 50000,
+            "share_pct": 71.42857142857143
+          },
+          {
+            "op": "embedding",
+            "nodes": 1,
+            "per_step_ns": {
+              "count": 1,
+              "min": 20000,
+              "mean": 20000.0,
+              "p50": 20000,
+              "p90": 20000,
+              "p99": 20000,
+              "max": 20000
+            },
+            "total_ns": 20000,
+            "share_pct": 28.571428571428573
+          }
+        ],
+        "top_nodes": [
+          {
+            "node": 1,
+            "op": "linear",
+            "scope": "layers.0.qkv",
+            "per_step_ns": {
+              "count": 1,
+              "min": 32000,
+              "mean": 32000.0,
+              "p50": 32000,
+              "p90": 32000,
+              "p99": 32000,
+              "max": 32000
+            },
+            "total_ns": 32000,
+            "share_pct": 45.714285714285715
+          },
+          {
+            "node": 0,
+            "op": "embedding",
+            "scope": "embed",
+            "per_step_ns": {
+              "count": 1,
+              "min": 20000,
+              "mean": 20000.0,
+              "p50": 20000,
+              "p90": 20000,
+              "p99": 20000,
+              "max": 20000
+            },
+            "total_ns": 20000,
+            "share_pct": 28.571428571428573
+          },
+          {
+            "node": 2,
+            "op": "linear",
+            "scope": "layers.0.proj",
+            "per_step_ns": {
+              "count": 1,
+              "min": 18000,
+              "mean": 18000.0,
+              "p50": 18000,
+              "p90": 18000,
+              "p99": 18000,
+              "max": 18000
+            },
+            "total_ns": 18000,
+            "share_pct": 25.714285714285715
+          }
+        ],
+        "tiling_ns": {
+          "count": 1,
+          "min": 0,
+          "mean": 0.0,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 0
+        }
+      }
+    ]
+  },
+  "requests": {
+    "finish": {
+      "length": 1,
+      "stop": 1
+    },
+    "complete": 2,
+    "incomplete": {
+      "start_only": 0,
+      "end_only": 0,
+      "middle_only": 0
+    },
+    "completed_per_s": 2000.0,
+    "output_tokens_per_s": 5000.0,
+    "queue_ns": {
+      "count": 2,
+      "min": 22000,
+      "mean": 31000.0,
+      "p50": 22000,
+      "p90": 40000,
+      "p99": 40000,
+      "max": 40000
+    },
+    "ttft_ns": {
+      "count": 2,
+      "min": 132000,
+      "mean": 138500.0,
+      "p50": 132000,
+      "p90": 145000,
+      "p99": 145000,
+      "max": 145000
+    },
+    "tpot_ns": {
+      "count": 1,
+      "min": 160000,
+      "mean": 160000.0,
+      "p50": 160000,
+      "p90": 160000,
+      "p99": 160000,
+      "max": 160000
+    },
+    "latency_ns": {
+      "count": 2,
+      "min": 132000,
+      "mean": 378500.0,
+      "p50": 132000,
+      "p90": 625000,
+      "p99": 625000,
+      "max": 625000
+    },
+    "prompt_tokens": {
+      "count": 2,
+      "min": 4,
+      "mean": 4.0,
+      "p50": 4,
+      "p90": 4,
+      "p99": 4,
+      "max": 4
+    },
+    "cached_tokens": {
+      "count": 2,
+      "min": 0,
+      "mean": 1.5,
+      "p50": 0,
+      "p90": 3,
+      "p99": 3,
+      "max": 3
+    },
+    "prefix_hit_pct": 37.5,
+    "output_tokens": {
+      "count": 2,
+      "min": 1,
+      "mean": 2.5,
+      "p50": 1,
+      "p90": 4,
+      "p99": 4,
+      "max": 4
+    },
+    "preemptions": 0,
+    "preempted_requests": 0
+  },
+  "server": null,
+  "counters": {
+    "kv_units": {
+      "kv": {
+        "free": {
+          "count": 5,
+          "min": 94,
+          "mean": 96.6,
+          "p50": 96,
+          "p90": 100,
+          "p99": 100,
+          "max": 100
+        },
+        "evictable": {
+          "count": 5,
+          "min": 2,
+          "mean": 8.4,
+          "p50": 10,
+          "p90": 10,
+          "p99": 10,
+          "max": 10
+        },
+        "evictions": 1,
+        "evicted_units": 8,
+        "evict_ns": {
+          "count": 1,
+          "min": 4000,
+          "mean": 4000.0,
+          "p50": 4000,
+          "p90": 4000,
+          "p99": 4000,
+          "max": 4000
+        }
+      }
+    },
+    "waiting": {
+      "count": 5,
+      "min": 0,
+      "mean": 0.0,
+      "p50": 0,
+      "p90": 0,
+      "p99": 0,
+      "max": 0
+    },
+    "running": {
+      "count": 5,
+      "min": 0,
+      "mean": 0.6,
+      "p50": 1,
+      "p90": 1,
+      "p99": 1,
+      "max": 1
+    }
+  }
+}

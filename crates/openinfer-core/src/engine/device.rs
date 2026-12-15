@@ -7,13 +7,15 @@
 //! round of each window and again each second while the window is on; a step whose window has
 //! no calibration yet (a window that opened during the round) is not stamped.
 //!
-//! With layer or op detail prepared at startup ([`detail_groups`]) and `gpu_detail` on, the graph
-//! span also holds one span per stage (named after the stage, `root` for the unscoped root
-//! level; args step and group, its position) and, at op detail, inside each stage one span per
-//! node (named after the op; args step, node and scope). Spans are written outer first, so a
-//! stage of one node, whose span coincides with its node's, still nests.
+//! The graph span is named `gpu.graph B=<b>` (the step's rows). With layer or op detail prepared
+//! at startup ([`detail_groups`]) and `gpu_detail` on, it also holds one span per stage (named for
+//! display by [`stage_labels`], such as `L3 paged_attention`; args step, group (its position) and
+//! stage (its own name, `root` for the unscoped root level)) and, at op detail, inside each stage
+//! one span per node (named `<module> · <op>` by [`op_label`]; args node, op (the op's full name)
+//! and scope; its step is its stage's). Spans are written outer first, so a stage of one node,
+//! whose span coincides with its node's, still nests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use openinfer_api::dtype::DType;
 use openinfer_api::graph::{Bindings, Expr, Graph, Sym, TensorId};
@@ -38,7 +40,6 @@ const CLOCK_SAMPLES: usize = 16;
 const RECALIBRATE_NS: u64 = 1_000_000_000;
 
 static GPU_H2D: Site = Site::new(&trace::GPU, "gpu.h2d", &["step"], SiteKind::Span);
-static GPU_GRAPH: Site = Site::new(&trace::GPU, "gpu.graph", &["step", "t", "b"], SiteKind::Span);
 static GPU_EAGER: Site = Site::new(&trace::GPU, "gpu.eager", &["step", "t", "b"], SiteKind::Span);
 static GPU_D2H: Site = Site::new(&trace::GPU, "gpu.d2h", &["step"], SiteKind::Span);
 
@@ -56,16 +57,142 @@ pub fn detail_groups(graph: &Graph, detail: GpuDetail) -> Option<Vec<usize>> {
     }
 }
 
+/// Dtype suffixes dropped from op names in span names.
+const DTYPE_SUFFIXES: [&str; 9] = ["_bf16", "_fp16", "_f16", "_fp32", "_f32", "_fp8", "_i8", "_i32", "_i64"];
+
+/// An op's name without its dtype suffix: `linear_bf16` → `linear`.
+fn short_op(op: &str) -> &str {
+    DTYPE_SUFFIXES.iter().find_map(|suffix| op.strip_suffix(suffix)).filter(|s| !s.is_empty()).unwrap_or(op)
+}
+
+/// A node's span name: `<module> · <op>` (the scope's last segment, with its parent when it is a
+/// list index, and the short op), or the short op alone for an op its stage runs directly.
+pub fn op_label(scope: &str, stage: &str, op: &str) -> String {
+    let op = short_op(op);
+    if scope.is_empty() || scope == stage {
+        return op.to_owned();
+    }
+    let mut parts = scope.rsplit('.');
+    let leaf = parts.next().unwrap_or(scope);
+    match parts.next() {
+        Some(parent) if leaf.bytes().all(|c| c.is_ascii_digit()) => format!("{parent}.{leaf} · {op}"),
+        _ => format!("{leaf} · {op}"),
+    }
+}
+
+/// The span name of each stage of `graph`, by stage (`""`, the unscoped root level, is `root`).
+/// A list element `<path>.layers.<N>` is `<path>.L<N>` (`blocks` gives `B`; other lists keep
+/// their name), followed by the element's kind when the list's elements differ: the child modules
+/// only some of them have, else, of the ops (short names) only some of them run, the one with the
+/// longest name. In Qwen3.5, `L0 gated_delta_rule` and `L3 paged_attention`. Other stages keep
+/// their name. Perfetto colours slices by name with digits removed, so elements of one kind share
+/// a colour.
+pub fn stage_labels(graph: &Graph) -> HashMap<String, String> {
+    /// What one stage holds, each in order of first appearance.
+    #[derive(Default)]
+    struct Content {
+        children: Vec<String>,
+        ops: Vec<String>,
+    }
+    let nodes = graph.nodes();
+    let mut order: Vec<&str> = Vec::new();
+    let mut contents: HashMap<&str, Content> = HashMap::new();
+    for node in nodes {
+        let stage = node.stage.as_str();
+        let content = contents.entry(stage).or_insert_with(|| {
+            order.push(stage);
+            Content::default()
+        });
+        let child =
+            node.scope.strip_prefix(stage).and_then(|rest| rest.strip_prefix('.')).filter(|_| !stage.is_empty());
+        if let Some(child) = child.map(|c| c.split('.').next().unwrap_or(c)) {
+            if !content.children.iter().any(|c| c == child) {
+                content.children.push(child.to_owned());
+            }
+        }
+        let op = short_op(&graph.ops()[node.op].name);
+        if !content.ops.iter().any(|o| o == op) {
+            content.ops.push(op.to_owned());
+        }
+    }
+    // list elements: (list path, index)
+    fn element(stage: &str) -> Option<(&str, &str)> {
+        let (list, index) = stage.rsplit_once('.')?;
+        (!index.is_empty() && index.bytes().all(|c| c.is_ascii_digit())).then_some((list, index))
+    }
+    let mut lists: HashMap<&str, Vec<&str>> = HashMap::new();
+    for &stage in &order {
+        if let Some((list, _)) = element(stage) {
+            lists.entry(list).or_default().push(stage);
+        }
+    }
+    let kind_of = |stage: &str, siblings: &[&str]| -> String {
+        let signature = |s: &str| {
+            let c = &contents[s];
+            let mut children: Vec<&str> = c.children.iter().map(String::as_str).collect();
+            let mut ops: Vec<&str> = c.ops.iter().map(String::as_str).collect();
+            children.sort_unstable();
+            ops.sort_unstable();
+            (children, ops)
+        };
+        let kinds: HashSet<_> = siblings.iter().map(|s| signature(s)).collect();
+        if kinds.len() < 2 {
+            return String::new();
+        }
+        let content = &contents[stage];
+        let in_all = |pick: fn(&Content) -> &Vec<String>, item: &str| {
+            siblings.iter().all(|s| pick(&contents[s]).iter().any(|x| x == item))
+        };
+        let children: Vec<&str> =
+            content.children.iter().map(String::as_str).filter(|c| !in_all(|c| &c.children, c)).collect();
+        if !children.is_empty() {
+            return children.join("+");
+        }
+        let mut best: Option<&str> = None;
+        for op in content.ops.iter().map(String::as_str).filter(|o| !in_all(|c| &c.ops, o)) {
+            if best.is_none_or(|b| op.len() > b.len()) {
+                best = Some(op);
+            }
+        }
+        best.unwrap_or_default().to_owned()
+    };
+    order
+        .iter()
+        .map(|&stage| {
+            let label = match element(stage) {
+                _ if stage.is_empty() => "root".to_owned(),
+                Some((list, index)) => {
+                    let (path, name) = list.rsplit_once('.').map_or(("", list), |(p, n)| (p, n));
+                    let path = if path.is_empty() { String::new() } else { format!("{path}.") };
+                    let short = match name {
+                        "layers" => format!("{path}L{index}"),
+                        "blocks" => format!("{path}B{index}"),
+                        _ => format!("{path}{name}.{index}"),
+                    };
+                    match kind_of(stage, &lists[list]) {
+                        kind if kind.is_empty() => short,
+                        kind => format!("{short} {kind}"),
+                    }
+                }
+                None => stage.to_owned(),
+            };
+            (stage.to_owned(), label)
+        })
+        .collect()
+}
+
 /// How a detail step's stamps become spans. Group `g` lies between stamps `1 + g` and `2 + g`.
 struct DetailPlan {
     stages: Vec<StagePlan>,
-    /// At op detail, by node (= group); empty at layer detail.
-    nodes: Vec<(&'static Site, Tag)>,
+    /// At op detail, by node (= group): its site, op and scope; empty at layer detail.
+    nodes: Vec<(&'static Site, Tag, Tag)>,
 }
 
 /// A run of nodes with one stage: groups `groups.0 .. groups.1`.
 struct StagePlan {
     site: &'static Site,
+    /// The stage's own name.
+    stage: Tag,
     groups: (usize, usize),
 }
 
@@ -73,10 +200,10 @@ impl DetailPlan {
     fn new(graph: &Graph, detail: GpuDetail, tracer: &Tracer) -> Self {
         let nodes = graph.nodes();
         let starts: Vec<usize> = (0..nodes.len()).filter(|&i| i == 0 || nodes[i].stage != nodes[i - 1].stage).collect();
-        let stage_site = |stage: &str| {
-            let name = if stage.is_empty() { "root" } else { stage };
-            intern_site(&trace::GPU, name, &["step", "group"], SiteKind::Span)
-        };
+        let labels = stage_labels(graph);
+        let stage_site =
+            |stage: &str| intern_site(&trace::GPU, &labels[stage], &["step", "group", "stage"], SiteKind::Span);
+        let stage_tag = |stage: &str| tracer.tag(if stage.is_empty() { "root" } else { stage });
         let op = detail == GpuDetail::Op;
         let stages = starts
             .iter()
@@ -85,14 +212,20 @@ impl DetailPlan {
                 let end = starts.get(i + 1).copied().unwrap_or(nodes.len());
                 // at layer detail the groups are the stages themselves
                 let groups = if op { (start, end) } else { (i, i + 1) };
-                StagePlan { site: stage_site(&nodes[start].stage), groups }
+                StagePlan { site: stage_site(&nodes[start].stage), stage: stage_tag(&nodes[start].stage), groups }
             })
             .collect();
         let nodes = if op {
-            let op_site = |n: usize| {
-                intern_site(&trace::GPU, &graph.ops()[nodes[n].op].name, &["step", "node", "scope"], SiteKind::Span)
+            let node = |n: usize| {
+                let (node, op) = (&nodes[n], &graph.ops()[nodes[n].op].name);
+                let label = op_label(&node.scope, &node.stage, op);
+                (
+                    intern_site(&trace::GPU, &label, &["node", "op", "scope"], SiteKind::Span),
+                    tracer.tag(op),
+                    tracer.tag(&node.scope),
+                )
             };
-            (0..nodes.len()).map(|n| (op_site(n), tracer.tag(&nodes[n].scope))).collect()
+            (0..nodes.len()).map(node).collect()
         } else {
             Vec::new()
         };
@@ -123,6 +256,8 @@ pub struct ExecutorDevice {
     /// Step, or the layer / op detail prepared at startup.
     gpu_timing: GpuDetail,
     detail: Option<DetailPlan>,
+    /// `gpu.graph B=<b>` sites, by `b`.
+    graph_sites: Vec<Option<&'static Site>>,
 }
 
 /// A named output of the last device step, including any bucket padding.
@@ -175,6 +310,7 @@ impl ExecutorDevice {
             steps: 0,
             gpu_timing,
             detail,
+            graph_sites: Vec::new(),
         })
     }
 
@@ -346,7 +482,18 @@ impl Device for ExecutorDevice {
         if let (Some(clock), Some(stamps)) = (clock, out.stamps()) {
             let track = Track::Named(self.gpu_track);
             let detail = self.detail.as_ref().filter(|_| layout == Some(Stamps::Detail));
-            emit_gpu_step(&self.tracer, track, clock, stamps, detail, out.used_graph(), n, &step.bindings);
+            let b = usize::try_from(step.bindings.b.unwrap_or(0)).unwrap_or(0);
+            let shape = if out.used_graph() {
+                if self.graph_sites.len() <= b {
+                    self.graph_sites.resize(b + 1, None);
+                }
+                *self.graph_sites[b].get_or_insert_with(|| {
+                    intern_site(&trace::GPU, &format!("gpu.graph B={b}"), &["step", "t", "b"], SiteKind::Span)
+                })
+            } else {
+                &GPU_EAGER
+            };
+            emit_gpu_step(&self.tracer, track, clock, stamps, detail, shape, n, &step.bindings);
         }
         for (name, dtype) in &self.debug_outputs {
             let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostOutput {
@@ -373,8 +520,9 @@ impl Device for ExecutorDevice {
     }
 }
 
-/// Report a stamped step: the input copies, the graph (or the node launches) and the output
-/// copies, and with a detail plan the stages and nodes nested in the graph span, outer first.
+/// Report a stamped step: the input copies, the graph (or the node launches) at site `shape` and
+/// the output copies, and with a detail plan the stages and nodes nested in the graph span, outer
+/// first.
 /// Every span is the stamps' own difference added to one converted start, so neighbours abut and
 /// children end where their parents do, exactly.
 #[allow(clippy::too_many_arguments)]
@@ -384,7 +532,7 @@ fn emit_gpu_step(
     clock: GpuClock,
     stamps: &[u64],
     detail: Option<&DetailPlan>,
-    graph: bool,
+    shape: &'static Site,
     n: u64,
     bindings: &Bindings,
 ) {
@@ -398,15 +546,15 @@ fn emit_gpu_step(
     let last = stamps.len() - 2; // the stamp after the graph
     let step = n.into_arg();
     span(&GPU_H2D, 0, 1, &[step]);
-    let shape = [step, bindings.t.unwrap_or(0).into_arg(), bindings.b.unwrap_or(0).into_arg()];
-    span(if graph { &GPU_GRAPH } else { &GPU_EAGER }, 1, last, &shape);
+    let args = [step, bindings.t.unwrap_or(0).into_arg(), bindings.b.unwrap_or(0).into_arg()];
+    span(shape, 1, last, &args);
     if let Some(plan) = detail {
         for (g, stage) in plan.stages.iter().enumerate() {
             let (first, end) = stage.groups;
-            span(stage.site, 1 + first, 1 + end, &[step, g.into_arg()]);
+            span(stage.site, 1 + first, 1 + end, &[step, g.into_arg(), stage.stage.into_arg()]);
             // node spans exist at op detail only
-            for (node, &(site, scope)) in (first..).zip(plan.nodes.get(first..end).unwrap_or_default()) {
-                span(site, 1 + node, 2 + node, &[step, node.into_arg(), scope.into_arg()]);
+            for (node, &(site, op, scope)) in (first..).zip(plan.nodes.get(first..end).unwrap_or_default()) {
+                span(site, 1 + node, 2 + node, &[node.into_arg(), op.into_arg(), scope.into_arg()]);
             }
         }
     }

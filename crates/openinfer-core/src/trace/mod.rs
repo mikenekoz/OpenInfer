@@ -4,11 +4,12 @@
 //! - [`CaptureSpec`]: what `oi.Trace` describes; the same spec arms `oi.Engine` and `oi.serve`.
 //! - [`Capture`]: one armed capture. The engine drives its window (device steps, or seconds) and
 //!   a writer thread drains the tracer's rings into the file while it is open.
-//! - The file format is in `json.rs`.
+//! - The file format is in `json.rs`; [`summary`] reads it back into numbers.
 
 mod capture;
 mod json;
 mod spec;
+pub mod summary;
 
 pub use capture::{Capture, CaptureId, CaptureResult, CaptureState, CaptureStatus};
 pub use spec::{CaptureSpec, GpuDetail, Window, DEFAULT_MAX_BYTES, MIN_MAX_BYTES};
