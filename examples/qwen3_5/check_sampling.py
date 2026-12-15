@@ -37,7 +37,7 @@ def main():
     prompts = json.load(open(a.prompts))
     graph = model.trace(model.Config.from_checkpoint(a.checkpoint), max_blocks=64)
     engine = oi.Engine(graph, a.checkpoint, memory=24 << 30, max_seq_len=1024, max_tokens=1024, max_rows=8,
-                       state_units=32)
+                       kv=oi.KVManager(state_units=32)).start()
     p = prompts[0]
 
     seeded = dict(QWEN, seed=42)

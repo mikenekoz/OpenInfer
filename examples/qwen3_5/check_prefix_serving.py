@@ -1,5 +1,5 @@
 """Prefix-cache hits through the whole serving path: multi-turn chats over HTTP against a running
-`oi.serve` (one of the model entry files), greedy decoding.
+`Engine.serve()` server (one of the model entry files), greedy decoding.
 
     python check_prefix_serving.py first  [--url http://localhost:8000]   # right after a restart
     python check_prefix_serving.py second [--url ...]                    # after another restart

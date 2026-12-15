@@ -19,7 +19,8 @@ def main():
     a = ap.parse_args()
     cfg = model.Config.from_checkpoint(a.checkpoint)
     e = oi.Engine(model.trace(cfg, max_blocks=256), a.checkpoint, memory=int(a.memory_gb * (1 << 30)),
-                  max_seq_len=4096, max_tokens=2048, max_rows=64, state_units=a.state_units, prefix_cache=False)
+                  max_seq_len=4096, max_tokens=2048, max_rows=64,
+                  kv=oi.KVManager(state_units=a.state_units, index=oi.NoIndex())).start()
     prompts = [[1000 + 97 * i + 13 * j for j in range(16)] for i in range(64)]
     for b in (1, 16, 64):
         e.generate(prompts[:b], 8)  # warm up this bucket

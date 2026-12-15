@@ -236,9 +236,10 @@ def run_capture(a):
     cfg = model.Config.from_checkpoint(a.checkpoint)
     engine = oi.Engine(
         model.trace(cfg, max_blocks=256), a.checkpoint, memory=int(a.memory_gb * (1 << 30)),
-        max_seq_len=4096, max_tokens=2048, max_rows=8, state_units=a.state_units,
-        prefix_cache=False, trace=oi.Trace(a.out, steps=(a.skip, a.count), gpu=a.gpu),
-    )
+        max_seq_len=4096, max_tokens=2048, max_rows=8,
+        kv=oi.KVManager(state_units=a.state_units, index=oi.NoIndex()),
+        trace=oi.Trace(a.out, steps=(a.skip, a.count), gpu=a.gpu),
+    ).start()
     prompt = [1000 + 13 * j for j in range(16)]
     max_new_tokens = a.skip + 2 * a.count + 8
     req = engine.submit(prompt, max_new_tokens)

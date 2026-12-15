@@ -87,9 +87,10 @@ def main():
     if a.dump_moe and not cfg.experts:
         ap.error("--dump-moe requires a MoE checkpoint")
     graph = model.trace(cfg, max_blocks=64, debug=True)
-    kw = {"decode_buckets": []} if a.eager else {}
+    executor = oi.Serial(decode_buckets=[] if a.eager else None)
     engine = oi.Engine(graph, a.checkpoint, memory=int(a.memory_gb * (1 << 30)), max_seq_len=1024,
-                       max_tokens=1024, max_rows=8, state_units=a.state_units, prefix_cache=False, **kw)
+                       max_tokens=1024, max_rows=8, kv=oi.KVManager(state_units=a.state_units, index=oi.NoIndex()),
+                       executor=executor).start()
 
     prefixes = ("hidden.", "moe." if a.dump_moe else "moe.ids.")
     dump = {}
