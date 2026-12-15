@@ -1,7 +1,7 @@
 //! Op loader and registry tests with tiny CPU ops (tests/fixtures/ops/*.c, one op per file,
 //! built here with the system C compiler): loading, error paths, attrs packing, init /
 //! workspace / destroy. Ops run on host memory, so these tests pass with or without the
-//! `cuda` feature. Compiling real CUDA ops with nvcc is tested in example_kernels.rs.
+//! `cuda` feature. Compiling CUDA ops with nvcc is tested in framework_gpu.rs.
 
 use std::path::Path;
 use std::sync::Arc;

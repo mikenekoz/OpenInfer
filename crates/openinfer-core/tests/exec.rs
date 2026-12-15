@@ -1,5 +1,5 @@
 //! Executor tests with the CPU fixture ops on the fake (host-memory) device, so they run on
-//! any machine. On a GPU the executor is tested with real kernels in example_kernels.rs.
+//! any machine. On a GPU the executor is tested in framework_gpu.rs.
 #![cfg(not(feature = "cuda"))]
 
 mod common;

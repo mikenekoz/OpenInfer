@@ -51,7 +51,7 @@ cargo clippy --workspace --all-targets
 
 # Rust（不开 cuda feature 时用主机内存模拟设备，Mac 上也能编译测试）
 cargo test --workspace --exclude openinfer-python
-cargo test -p openinfer-core --features cuda   # 需要 CUDA：含示例算子经 nvcc 编译后的数值测试
+cargo test -p openinfer-core --features cuda   # 需要 CUDA：加上在真 GPU 上跑的框架测试
 
 # Python 包：uv 管理环境，maturin develop 编译扩展，然后跑 pytest
 scripts/test-python.sh
