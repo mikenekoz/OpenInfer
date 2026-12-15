@@ -87,57 +87,54 @@ def main():
     if a.dump_moe and not cfg.experts:
         ap.error("--dump-moe requires a MoE checkpoint")
     graph = model.trace(cfg, max_blocks=64, debug=True)
-    kv_kw = {"index": oi.NoIndex()}
-    if a.state_units is not None:
-        kv_kw["state_units"] = a.state_units
-    kw = {"executor": oi.Serial(decode_buckets=[])} if a.eager else {}
-    with oi.Engine(
-        graph, a.checkpoint, memory=int(a.memory_gb * (1 << 30)), max_seq_len=1024,
-        max_tokens=1024, max_rows=8, kv=oi.KVManager(**kv_kw), **kw,
-    ).start() as engine:
-        prefixes = ("hidden.", "moe." if a.dump_moe else "moe.ids.")
-        dump = {}
-        for i, prompt in enumerate(prompts):
-            p = f"p{i}"
-            greedy_ref = ref[f"{p}.greedy"].tolist()
-            tokens, prefill, logits = run_one(engine, prompt, len(greedy_ref), prefixes)
-            print(f"prompt {i} ({len(prompt)} tokens)")
-            errs = []
-            for l in range(cfg.layers):
-                got, want = prefill[f"hidden.{l}"], ref[f"{p}.hidden.{l}"]
-                errs.append((rel(got, want), cos(got, want)))
-            worst = max(range(cfg.layers), key=lambda l: errs[l][0])
-            print(f"  hidden: layer 0 rel {errs[0][0]:.2e}  last rel {errs[-1][0]:.2e} cos {errs[-1][1]:.6f}"
-                  f"  worst layer {worst} rel {errs[worst][0]:.2e}")
-            if len(errs) <= 8:
-                print("   ", " ".join(f"{e:.1e}" for e, _ in errs))
-            if cfg.experts:
-                report_routing(prefill, ref, p, cfg.layers)
-            if a.dump_moe:
-                dump.update({f"{p}.{k}": v for k, v in prefill.items() if k.startswith("moe.")})
-            got, want = logits, ref[f"{p}.logits"][-1]
-            print(f"  last logits: rel {rel(got, want):.2e} max abs {np.abs(got - want).max():.3f}"
-                  f" KL {kl(want, got):.2e} top1 {int(got.argmax())} vs {int(want.argmax())}")
-            same = next((k for k, (x, y) in enumerate(zip(tokens, greedy_ref)) if x != y), len(greedy_ref))
-            print(f"  greedy: {same}/{len(greedy_ref)} tokens equal" + ("" if same == len(greedy_ref) else
-                  f" (first difference at {same}: {tokens[same]} vs {greedy_ref[same]})"))
+    executor = oi.Serial(decode_buckets=[] if a.eager else None)
+    engine = oi.Engine(graph, a.checkpoint, memory=int(a.memory_gb * (1 << 30)), max_seq_len=1024,
+                       max_tokens=1024, max_rows=8, kv=oi.KVManager(state_units=a.state_units, index=oi.NoIndex()),
+                       executor=executor).start()
 
-            # teacher forcing along HF's continuation
-            forced = ref[f"{p}.forced"]
-            kls, flips = [], []
-            for k in range(len(greedy_ref)):
-                _, _, got = run_one(engine, prompt + greedy_ref[:k], 1, prefixes=())
-                want = forced[k]
-                kls.append(kl(want, got))
-                if got.argmax() != want.argmax():
-                    top2 = np.sort(want)[-2:]
-                    flips.append((k, float(top2[1] - top2[0])))
-            print(f"  forced: max KL {max(kls):.2e} mean KL {np.mean(kls):.2e}; top1 flips {flips or 'none'}"
-                  " (position, HF top1-top2 margin)")
+    prefixes = ("hidden.", "moe." if a.dump_moe else "moe.ids.")
+    dump = {}
+    for i, prompt in enumerate(prompts):
+        p = f"p{i}"
+        greedy_ref = ref[f"{p}.greedy"].tolist()
+        tokens, prefill, logits = run_one(engine, prompt, len(greedy_ref), prefixes)
+        print(f"prompt {i} ({len(prompt)} tokens)")
+        errs = []
+        for l in range(cfg.layers):
+            got, want = prefill[f"hidden.{l}"], ref[f"{p}.hidden.{l}"]
+            errs.append((rel(got, want), cos(got, want)))
+        worst = max(range(cfg.layers), key=lambda l: errs[l][0])
+        print(f"  hidden: layer 0 rel {errs[0][0]:.2e}  last rel {errs[-1][0]:.2e} cos {errs[-1][1]:.6f}"
+              f"  worst layer {worst} rel {errs[worst][0]:.2e}")
+        if len(errs) <= 8:
+            print("   ", " ".join(f"{e:.1e}" for e, _ in errs))
+        if cfg.experts:
+            report_routing(prefill, ref, p, cfg.layers)
         if a.dump_moe:
-            np.savez(a.dump_moe, **dump)
-            print(f"wrote {len(dump)} arrays to {a.dump_moe}")
-        info = engine.info()
+            dump.update({f"{p}.{k}": v for k, v in prefill.items() if k.startswith("moe.")})
+        got, want = logits, ref[f"{p}.logits"][-1]
+        print(f"  last logits: rel {rel(got, want):.2e} max abs {np.abs(got - want).max():.3f}"
+              f" KL {kl(want, got):.2e} top1 {int(got.argmax())} vs {int(want.argmax())}")
+        same = next((k for k, (x, y) in enumerate(zip(tokens, greedy_ref)) if x != y), len(greedy_ref))
+        print(f"  greedy: {same}/{len(greedy_ref)} tokens equal" + ("" if same == len(greedy_ref) else
+              f" (first difference at {same}: {tokens[same]} vs {greedy_ref[same]})"))
+
+        # teacher forcing along HF's continuation
+        forced = ref[f"{p}.forced"]
+        kls, flips = [], []
+        for k in range(len(greedy_ref)):
+            _, _, got = run_one(engine, prompt + greedy_ref[:k], 1, prefixes=())
+            want = forced[k]
+            kls.append(kl(want, got))
+            if got.argmax() != want.argmax():
+                top2 = np.sort(want)[-2:]
+                flips.append((k, float(top2[1] - top2[0])))
+        print(f"  forced: max KL {max(kls):.2e} mean KL {np.mean(kls):.2e}; top1 flips {flips or 'none'}"
+              " (position, HF top1-top2 margin)")
+    if a.dump_moe:
+        np.savez(a.dump_moe, **dump)
+        print(f"wrote {len(dump)} arrays to {a.dump_moe}")
+    info = engine.info()
     print(f"graph steps {info['graph_steps']}, eager steps {info['eager_steps']}")
 
 

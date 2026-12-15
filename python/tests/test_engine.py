@@ -12,10 +12,7 @@ from test_graph import has_gpu, load_example
 
 
 @pytest.fixture
-def empty_checkpoint(tmp_path, monkeypatch):
-    # An op-free graph only runs the compiler's --version probe.
-    monkeypatch.setenv("OPENINFER_NVCC", sys.executable)
-    monkeypatch.setenv("OPENINFER_CUDA_ARCH", "80")
+def empty_checkpoint(tmp_path):
     (tmp_path / "config.json").write_text('{"vocab_size": 64}')
     (tmp_path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
     return tmp_path
@@ -33,46 +30,40 @@ def test_checkpoint_hints_and_info(empty_checkpoint):
             return {"oi.next_ids": step.seq_lens, "slots": step.state(state).ckpt_slots}
 
     graph = oi.trace(Slots(), inputs=oi.StepInputs(max_blocks=0))
-    cfg = dict(
-        memory=1 << 16, max_seq_len=32, max_tokens=32, max_rows=1,
-        executor=oi.Serial(decode_buckets=[]),
-    )
-    with oi.Engine(graph, empty_checkpoint, **cfg, kv=oi.KVManager(state_units=8)).start() as engine:
-        req = engine.submit(list(range(14)), 2, checkpoint_hints=[5])
-        assert engine.step() == [(req, 14, None)]
-        slots = engine.last_outputs()["slots"].tolist()
-        assert [t for t, unit in enumerate(slots) if unit >= 0] == [3]
-        assert engine.step() == [(req, 15, "length")]
-        assert engine.last_outputs()["slots"].tolist() == [-1]
-        info = engine.info()
-        assert info["checkpoints_requested"] == info["checkpoints_reserved"] == 1
-        assert info["checkpoints_dropped"] == info["checkpoint_tokens_lost"] == 0
-        assert info["checkpoints_evicted_probation"] == info["checkpoints_evicted_protected"] == 0
+    cfg = dict(memory=1 << 16, max_seq_len=32, max_tokens=32, max_rows=1, executor=oi.Serial(decode_buckets=[]))
+
+    def start(**kv):
+        return oi.Engine(graph, empty_checkpoint, **cfg, kv=oi.KVManager(state_units=8, **kv)).start()
+
+    engine = start()
+    req = engine.submit(list(range(14)), 2, checkpoint_hints=[5])
+    assert engine.step() == [(req, 14, None)]
+    slots = engine.last_outputs()["slots"].tolist()
+    assert [t for t, unit in enumerate(slots) if unit >= 0] == [3]
+    assert engine.step() == [(req, 15, "length")]
+    assert engine.last_outputs()["slots"].tolist() == [-1]
+    info = engine.info()
+    assert info["checkpoints_requested"] == info["checkpoints_reserved"] == 1
+    assert info["checkpoints_dropped"] == info["checkpoint_tokens_lost"] == 0
+    assert info["checkpoints_evicted_probation"] == info["checkpoints_evicted_protected"] == 0
 
     # the placement limits come from the engine's options: none per request, nothing is written
-    with oi.Engine(
-        graph, empty_checkpoint, **cfg,
-        kv=oi.KVManager(state_units=8, checkpoints=oi.StateCheckpoints(per_request=0)),
-    ).start() as engine:
-        engine.submit(list(range(14)), 1, checkpoint_hints=[5])
-        engine.step()
-        assert all(unit < 0 for unit in engine.last_outputs()["slots"].tolist())
-        assert engine.info()["checkpoints_requested"] == 0
-
+    engine = start(checkpoints=oi.StateCheckpoints(per_request=0))
+    engine.submit(list(range(14)), 1, checkpoint_hints=[5])
+    engine.step()
+    assert all(unit < 0 for unit in engine.last_outputs()["slots"].tolist())
+    assert engine.info()["checkpoints_requested"] == 0
     # spacing: with 4 tokens apart, the hint (4) and the tail (12) are both written
-    with oi.Engine(
-        graph, empty_checkpoint, **cfg,
-        kv=oi.KVManager(state_units=8, checkpoints=oi.StateCheckpoints(spacing=4)),
-    ).start() as engine:
-        engine.submit(list(range(14)), 1, checkpoint_hints=[5])
-        engine.step()
-        assert [t for t, unit in enumerate(engine.last_outputs()["slots"].tolist()) if unit >= 0] == [3, 11]
+    engine = start(checkpoints=oi.StateCheckpoints(spacing=4))
+    engine.submit(list(range(14)), 1, checkpoint_hints=[5])
+    engine.step()
+    assert [t for t, unit in enumerate(engine.last_outputs()["slots"].tolist()) if unit >= 0] == [3, 11]
 
     ckpt = next(t for t in graph.data["tensors"] if t.get("name") == "oi.cache.state.ckpt_slots")
     for shape, dtype in [(["B"], "i32"), (["T"], "f32")]:
         ckpt.update(shape=shape, dtype=dtype)
         with pytest.raises(ValueError, match=r"ckpt_slots.*i32.*\[T\]"):
-            oi.Engine(graph, empty_checkpoint, **cfg, kv=oi.KVManager(state_units=8))
+            oi.Engine(graph, empty_checkpoint, **cfg)
 
 
 @pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
@@ -86,26 +77,25 @@ def test_sampler_events(empty_checkpoint):
                     "oi.top_logprobs.values": s.min_p.view(oi.B, 1), "seed": s.seed, "top_p": s.top_p}
 
     graph = oi.trace(Echo(), inputs=oi.StepInputs(max_blocks=0))
-    with oi.Engine(
-        graph, empty_checkpoint, memory=1 << 16, max_seq_len=8, max_tokens=8, max_rows=2,
-        executor=oi.Serial(decode_buckets=[]),
-    ).start() as engine:
-        def submit():
-            return engine.submit([2], 1, temperature=0.75, top_p=0.5, top_k=3, min_p=0.25,
-                                 seed=2**64 - 1, top_logprobs=1)
+    engine = oi.Engine(graph, empty_checkpoint, memory=1 << 16, max_seq_len=8, max_tokens=8, max_rows=2,
+                       executor=oi.Serial(decode_buckets=[])).start()
 
-        req = submit()
-        assert engine.generate([[1]], 1) == [[0]]
-        debug = engine.last_outputs()
-        assert set(debug) == {"seed", "top_p"}
-        assert debug["seed"].tolist() == [-1, 0]
-        assert debug["top_p"].tolist() == [0.5, 1.0]
-        assert engine.step_detailed() == [(req, 3, "length", (0.75, [(1, 0.25)]))]
-        req = submit()
-        assert engine.step() == [(req, 3, "length")]
-        invalid = engine.submit([2], 1, top_k=64)
-        req = submit()
-        assert engine.step_detailed() == [(invalid, None, "error", None), (req, 3, "length", (0.75, [(1, 0.25)]))]
+    def submit():
+        return engine.submit([2], 1, temperature=0.75, top_p=0.5, top_k=3, min_p=0.25,
+                             seed=2**64 - 1, top_logprobs=1)
+
+    req = submit()
+    assert engine.generate([[1]], 1) == [[0]]
+    debug = engine.last_outputs()
+    assert set(debug) == {"seed", "top_p"}
+    assert debug["seed"].tolist() == [-1, 0]
+    assert debug["top_p"].tolist() == [0.5, 1.0]
+    assert engine.step_detailed() == [(req, 3, "length", (0.75, [(1, 0.25)]))]
+    req = submit()
+    assert engine.step() == [(req, 3, "length")]
+    invalid = engine.submit([2], 1, top_k=64)
+    req = submit()
+    assert engine.step_detailed() == [(invalid, None, "error", None), (req, 3, "length", (0.75, [(1, 0.25)]))]
 
 
 @pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
@@ -115,28 +105,25 @@ def test_trace_capture(empty_checkpoint, tmp_path):
             return {"oi.next_ids": step.seq_lens}
 
     graph = oi.trace(Lengths(), inputs=oi.StepInputs(max_blocks=0))
-    cfg = dict(
-        memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2,
-        executor=oi.Serial(decode_buckets=[]),
-    )
+    cfg = dict(memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2, executor=oi.Serial(decode_buckets=[]))
     path = tmp_path / "trace.json"
-    with oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(1, 2))).start() as engine:
-        assert engine.trace_status() == {"path": str(path), "state": "armed"}
-        req = engine.submit([5, 6, 7], 4)
-        events = [engine.step() for _ in range(4)]
-        assert events[-1] == [(req, 6, "length")]
-        status = engine.trace_status()
-        assert status["state"] == "closed"
-        assert status["dropped"] == status["truncated"] == 0
-        assert status["bytes"] == path.stat().st_size
+    engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(1, 2))).start()
+    assert engine.trace_status() == {"path": str(path), "state": "armed"}
+    req = engine.submit([5, 6, 7], 4)
+    events = [engine.step() for _ in range(4)]
+    assert events[-1] == [(req, 6, "length")]
+    status = engine.trace_status()
+    assert status["state"] == "closed"
+    assert status["dropped"] == status["truncated"] == 0
+    assert status["bytes"] == path.stat().st_size
 
-        trace = json.loads(path.read_text())["traceEvents"]
-        # each round's span is named after what it ran
-        steps = [e for e in trace if e.get("cat") == "engine" and e["ph"] == "X"
-                 and (e["name"].startswith("decode B=") or e["name"] in ("prefill", "mixed", "idle"))]
-        assert [(e["name"], e["args"]["now"]) for e in steps] == [("decode B=1", 3), ("decode B=1", 4)]  # first skipped
-        assert status["events"] == sum(e["ph"] != "M" for e in trace)
-        engine.stop_trace()  # closed already: nothing to do
+    trace = json.loads(path.read_text())["traceEvents"]
+    # each round's span is named after what it ran
+    steps = [e for e in trace if e.get("cat") == "engine" and e["ph"] == "X"
+             and (e["name"].startswith("decode B=") or e["name"] in ("prefill", "mixed", "idle"))]
+    assert [(e["name"], e["args"]["now"]) for e in steps] == [("decode B=1", 3), ("decode B=1", 4)]  # first skipped
+    assert status["events"] == sum(e["ph"] != "M" for e in trace)
+    engine.stop_trace()  # closed already: nothing to do
 
     # GPU timing ("step" by default): one calibration before the window's first round, then the
     # input copies, the node launches (no graph buckets) and the output copies of each device step
@@ -159,14 +146,12 @@ def test_trace_capture(empty_checkpoint, tmp_path):
         assert d2h["ts"] + d2h["dur"] <= cpu["exec.wait"]["ts"] + cpu["exec.wait"]["dur"] + tol
 
     # a seconds window stays open until stopped; stopping completes the file
-    with oi.Engine(
-        graph, empty_checkpoint, **cfg,
-        trace=oi.Trace(path, seconds=(0, 3600), gpu="none", categories=["request"]),
-    ).start() as engine:
-        req = engine.submit([5, 6, 7], 1)
-        assert engine.step() == [(req, 3, "length")]
-        assert engine.trace_status()["state"] == "open"
-        engine.stop_trace()
+    engine = oi.Engine(graph, empty_checkpoint, **cfg,
+                       trace=oi.Trace(path, seconds=(0, 3600), gpu="none", categories=["request"])).start()
+    req = engine.submit([5, 6, 7], 1)
+    assert engine.step() == [(req, 3, "length")]
+    assert engine.trace_status()["state"] == "open"
+    engine.stop_trace()
     names = [(e["ph"], e["name"]) for e in json.loads(path.read_text())["traceEvents"] if e["ph"] != "M"]
     assert names == [("n", f"request #{req}"), ("b", "request"), ("n", "request.admitted"),
                      ("n", "request.first_token"), ("e", "request")]
@@ -178,22 +163,20 @@ def test_trace_capture(empty_checkpoint, tmp_path):
         with pytest.raises(ValueError, match=match):
             oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, **bad))
     # the startup capture's detail is what the engine prepares
-    with oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(0, 1), gpu="layer")).start() as engine:
-        assert engine.trace_status()["state"] == "open"
-    missing_desc = oi.Engine(
-        graph, empty_checkpoint, **cfg, trace=oi.Trace(tmp_path / "missing" / "t.json", steps=(0, 1))
-    )
+    engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(0, 1), gpu="layer")).start()
+    assert engine.trace_status()["state"] == "open"
+    unwritable = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(tmp_path / "missing" / "t.json", steps=(0, 1)))
     with pytest.raises(OSError):
-        missing_desc.start()
+        unwritable.start()
 
     # a file that cannot be written completely is an error when the capture is stopped
     if os.path.exists("/dev/full"):
-        with oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace("/dev/full", steps=(0, 100))).start() as engine:
-            engine.submit([5, 6, 7], 1)
-            engine.step()
-            with pytest.raises(OSError, match="No space left"):
-                engine.stop_trace()
-            assert "No space left" in engine.trace_status()["error"]
+        engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace("/dev/full", steps=(0, 100))).start()
+        engine.submit([5, 6, 7], 1)
+        engine.step()
+        with pytest.raises(OSError, match="No space left"):
+            engine.stop_trace()
+        assert "No space left" in engine.trace_status()["error"]
 
 
 @pytest.mark.skipif(not _core.CUDA or not has_gpu(), reason="needs the CUDA extension and a GPU")
@@ -208,17 +191,13 @@ def test_qwen_generate():
     graph = model.trace(model.Config(layers=4), max_blocks=4)
     prompts = [list(range(20)), list(range(37))]
 
-    def run(prefix_cache):
-        index = oi.HashIndex() if prefix_cache else oi.NoIndex()
-        desc = oi.Engine(
-            graph, checkpoint, memory=3 << 30, max_seq_len=64, max_tokens=64,
-            max_rows=2, kv=oi.KVManager(index=index),
-            executor=oi.Serial(decode_buckets=[1, 2]),
-        )
+    def run(index):
+        desc = oi.Engine(graph, checkpoint, memory=3 << 30, max_seq_len=64, max_tokens=64, max_rows=2,
+                         kv=oi.KVManager(index=index), executor=oi.Serial(decode_buckets=[1, 2]))
         with desc.start() as engine:
             tokens = engine.generate(prompts, max_new_tokens=8)
             assert [len(seq) for seq in tokens] == [8, 8]
             assert engine.info()["graph_steps"] > 0
             return tokens
 
-    assert run(True) == run(False)
+    assert run(oi.HashIndex()) == run(oi.NoIndex())

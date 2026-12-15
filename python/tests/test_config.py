@@ -15,9 +15,7 @@ from openinfer.config import _UNSET
 
 
 @pytest.fixture
-def empty_checkpoint(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENINFER_NVCC", sys.executable)
-    monkeypatch.setenv("OPENINFER_CUDA_ARCH", "80")
+def empty_checkpoint(tmp_path):
     (tmp_path / "config.json").write_text('{"vocab_size": 64}')
     (tmp_path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
     return tmp_path

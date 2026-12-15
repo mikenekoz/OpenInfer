@@ -234,27 +234,26 @@ def run_capture(a):
     import qwen3_5 as model
 
     cfg = model.Config.from_checkpoint(a.checkpoint)
-    desc = oi.Engine(
+    engine = oi.Engine(
         model.trace(cfg, max_blocks=256), a.checkpoint, memory=int(a.memory_gb * (1 << 30)),
         max_seq_len=4096, max_tokens=2048, max_rows=8,
         kv=oi.KVManager(state_units=a.state_units, index=oi.NoIndex()),
         trace=oi.Trace(a.out, steps=(a.skip, a.count), gpu=a.gpu),
-    )
+    ).start()
     prompt = [1000 + 13 * j for j in range(16)]
     max_new_tokens = a.skip + 2 * a.count + 8
-    step_ns, finish_reason = [], None
-    with desc.start() as engine:
-        req = engine.submit(prompt, max_new_tokens)
-        while finish_reason is None:
-            t0 = time.perf_counter_ns()
-            events = engine.step()
-            step_ns.append(time.perf_counter_ns() - t0)
-            for ev_req, _tok, reason in events:
-                if ev_req == req and reason is not None:
-                    finish_reason = reason
+    req = engine.submit(prompt, max_new_tokens)
 
-        engine.stop_trace()
-        status = engine.trace_status()
+    step_ns, finish_reason = [], None
+    while finish_reason is None:
+        t0 = time.perf_counter_ns()
+        events = engine.step()
+        step_ns.append(time.perf_counter_ns() - t0)
+        for ev_req, _tok, reason in events:
+            if ev_req == req and reason is not None:
+                finish_reason = reason
+
+    engine.stop_trace()
     if a.times:
         with open(a.times, "w", encoding="utf-8") as f:
             json.dump({
@@ -262,7 +261,7 @@ def run_capture(a):
                 "trace": a.out, "step_ns": step_ns,
             }, f, indent=2)
             f.write("\n")
-    print("engine.trace_status:", status)
+    print("engine.trace_status:", engine.trace_status())
     passed = check_trace(a.out)
     print_overhead(step_ns, a.skip, a.count, max_new_tokens, finish_reason)
     return passed

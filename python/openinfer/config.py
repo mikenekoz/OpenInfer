@@ -1,141 +1,123 @@
-"""Component nodes and parameter groups for `oi.Engine` descriptions."""
+"""The engine's config tree (docs/design.md 2.3): which components run it, and their parameters.
 
-import copy
-import math
+These classes only describe: each becomes a JSON node, and Rust fills in the defaults, checks the
+tree and builds it. A parameter left out takes Rust's default; `None` is passed on as null.
+"""
+
 import os
 
 
-class _UnsetType:
+class _Unset:
     def __repr__(self) -> str:
-        return "_UNSET"
+        return "<default>"
 
 
-_UNSET = _UnsetType()
+_UNSET = _Unset()
 
 
-def _to_json_value(param: str, value):
-    if value is None or isinstance(value, (bool, int, str)):
+def _to_json(name: str, value):
+    """`value` as JSON data; `name` is the parameter it belongs to, for errors."""
+    if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"parameter {param!r} must be finite, got {value!r}")
-        return value
-    if isinstance(value, (Component, StateCheckpoints)):
+    if isinstance(value, _Params):
         return value.to_dict()
     if isinstance(value, os.PathLike):
-        path = os.fspath(value)
-        if isinstance(path, str):
-            return path
-        raise TypeError(f"parameter {param!r} path must be str, got {type(path).__name__}")
+        return os.fspath(value)
     if isinstance(value, (list, tuple)):
-        return [_to_json_value(param, item) for item in value]
+        return [_to_json(name, v) for v in value]
     if isinstance(value, dict):
-        out = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(f"parameter {param!r} has non-string dict key ({type(k).__name__})")
-            if v is not _UNSET:
-                out[k] = _to_json_value(param, v)
-        return out
-    raise TypeError(f"parameter {param!r} is not JSON-serializable (got {type(value).__name__})")
+        return {k: _to_json(name, v) for k, v in value.items()}
+    raise TypeError(f"parameter {name!r} cannot be put in a config: {value!r}")
 
 
-class Component:
-    """A component selection and its parameters for an engine slot."""
+class _Params:
+    """Named parameters, without the ones left at `_UNSET`."""
+
+    def __init__(self, **params):
+        self.params = {k: v for k, v in params.items() if v is not _UNSET}
+        self._json = {k: _to_json(k, v) for k, v in self.params.items()}
+
+    def to_dict(self) -> dict:
+        return dict(self._json)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({', '.join(f'{k}={v!r}' for k, v in self.params.items())})"
+
+
+class Component(_Params):
+    """Any registered component by name, with its parameters: `oi.Component("my_radix", fanout=16)`.
+
+    A parameter can be another component, or a list of them. `oi.components()` lists what this
+    build has; components written in Rust need no Python class.
+    """
 
     def __init__(self, name: str, /, **params):
         if not isinstance(name, str) or not name:
-            raise ValueError("component name must be a non-empty str")
+            raise ValueError(f"a component name must be a non-empty string, got {name!r}")
         if "component" in params:
-            raise ValueError("parameter 'component' is reserved")
+            raise ValueError("a parameter cannot be called 'component': that key holds the name")
+        super().__init__(**params)
         self.name = name
-        self._raw_params = {k: v for k, v in params.items() if v is not _UNSET}
-        converted = {k: _to_json_value(k, v) for k, v in self._raw_params.items()}
-        self._dict = {"component": name, **converted}
 
     def to_dict(self) -> dict:
-        return copy.deepcopy(self._dict)
-
-    def __eq__(self, other) -> bool:
-        return isinstance(other, Component) and self._dict == other._dict
+        return {"component": self.name, **self._json}
 
     def __repr__(self) -> str:
-        formatted = [f"{k}={v!r}" for k, v in self._raw_params.items()]
-        if type(self) is Component:
-            args = ", ".join([repr(self.name), *formatted])
-            return f"Component({args})"
-        return f"{type(self).__name__}({', '.join(formatted)})"
-
-
-class StateCheckpoints:
-    """Placement limits for recurrent-state prefix checkpoints.
-
-    `per_request`: maximum checkpoints one request adds (default 2; 0 disables saving).
-    `spacing`: minimum token distance between checkpoints along a sequence (default 256).
-    """
-
-    def __init__(self, *, per_request=_UNSET, spacing=_UNSET):
-        raw = {}
-        if per_request is not _UNSET:
-            raw["per_request"] = per_request
-        if spacing is not _UNSET:
-            raw["spacing"] = spacing
-        self._raw_params = raw
-        self._dict = {k: _to_json_value(k, v) for k, v in raw.items()}
-
-    def to_dict(self) -> dict:
-        return copy.deepcopy(self._dict)
-
-    def __eq__(self, other) -> bool:
-        return isinstance(other, StateCheckpoints) and self._dict == other._dict
-
-    def __repr__(self) -> str:
-        args = ", ".join(f"{k}={v!r}" for k, v in self._raw_params.items())
-        return f"StateCheckpoints({args})"
+        if type(self) is not Component:
+            return super().__repr__()
+        return f"Component({', '.join([repr(self.name), *(f'{k}={v!r}' for k, v in self.params.items())])})"
 
 
 class SplitScheduler(Component):
-    """Prefill/decode split scheduler (`"split"`).
+    """Prefill and decode in separate steps. After `decode_streak` (8) decode steps in a row,
+    waiting requests get a prefill step."""
 
-    `decode_streak`: consecutive decode steps allowed while prefill work is waiting (default 8).
-    """
-
-    def __init__(self, *, decode_streak=_UNSET):
+    def __init__(self, *, decode_streak: int = _UNSET):
         super().__init__("split", decode_streak=decode_streak)
 
 
 class KVManager(Component):
-    """Paged KV and recurrent-state cache manager (`"kv_manager"`).
+    """The cache pools and prefix reuse.
 
-    `state_units`: pool size per recurrent-state group (default 4 * max_rows).
-    `index`: prefix-cache index component (`HashIndex()` by default, `NoIndex()` to disable).
-    `checkpoints`: `StateCheckpoints` limits for saving recurrent state along prefixes.
+    - `state_units`: units of each state group (default `None`: 4 * max_rows). Paged groups split
+      the memory that remains.
+    - `index`: how cached prefixes are found, `oi.HashIndex()` (default) or `oi.NoIndex()`.
+    - `checkpoints`: `oi.StateCheckpoints(...)`, for models with recurrent state.
     """
 
-    def __init__(self, *, state_units=_UNSET, index=_UNSET, checkpoints=_UNSET):
+    def __init__(self, *, state_units: int | None = _UNSET, index: Component = _UNSET,
+                 checkpoints: "StateCheckpoints" = _UNSET):
         super().__init__("kv_manager", state_units=state_units, index=index, checkpoints=checkpoints)
 
 
+class StateCheckpoints(_Params):
+    """Where requests save recurrent state for later requests (docs/state-checkpoints.md): each
+    adds at most `per_request` (2) checkpoints, at least `spacing` (256) tokens apart, counting the
+    one it resumed from. One checkpoint is a whole state unit, so these trade State-pool space for
+    how deep later requests resume."""
+
+    def __init__(self, *, per_request: int = _UNSET, spacing: int = _UNSET):
+        super().__init__(per_request=per_request, spacing=spacing)
+
+
 class HashIndex(Component):
-    """Hash-table prefix-cache index (`"hash"`, the default)."""
+    """Prefix caching by chained block keys."""
 
     def __init__(self):
         super().__init__("hash")
 
 
 class NoIndex(Component):
-    """Disabled prefix-cache index (`"none"`)."""
+    """No prefix caching."""
 
     def __init__(self):
         super().__init__("none")
 
 
 class Serial(Component):
-    """Single-stream step executor (`"serial"`).
+    """One step in flight. Decode steps replay CUDA Graphs captured at startup for the batch sizes
+    in `decode_buckets` (default `None`: powers of two through 64 that fit max_rows and max_tokens;
+    `[]`: no graphs, eager execution)."""
 
-    `decode_buckets`: batch sizes captured as CUDA Graphs for decode (default: powers of two
-    through 64 that fit `max_rows` and `max_tokens`; `[]` for eager execution only).
-    """
-
-    def __init__(self, *, decode_buckets=_UNSET):
+    def __init__(self, *, decode_buckets: list[int] | None = _UNSET):
         super().__init__("serial", decode_buckets=decode_buckets)

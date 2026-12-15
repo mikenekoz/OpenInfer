@@ -1,269 +1,147 @@
-"""Engine descriptions (`Engine`) and in-process execution (`LocalEngine`)."""
+"""`oi.Engine`: the description of an engine, and the ways to run it (docs/design.md 2.3)."""
 
+import copy
 import json
 import os
 import warnings
 from collections.abc import Sequence
 
 from . import _core
+from ._serve import run_worker
 from .cache import CacheSpec
-from .config import _UNSET, _to_json_value
+from .config import _UNSET, Component, _to_json
 from .graph import Graph
 from .timeline import Trace
 
-_DESCRIPTION_ERROR = (
-    "oi.Engine is a description; call engine.start() for an in-process engine "
-    "or engine.serve() for an HTTP server"
-)
-
 
 class Engine:
-    """Validated description of a model and its runtime composition (no GPU resources allocated).
+    """A model (a traced graph and its checkpoint) and the components that run it.
 
-    `memory` (arena size in bytes) and `max_seq_len` are required; all other parameters and
-    component slots (`max_tokens`, `max_rows`, `scheduler`, `kv`, `executor`) default in Rust
-    and are stored resolved in `to_dict()`.
+    This is only a description: creating one checks everything that needs neither the GPU nor the
+    checkpoint's files, and never touches the GPU. Run it with `start()` (in this process), or
+    `serve()` (an HTTP server in a worker process); keep it with `save()`.
 
-    Call `start(device=...)` to build an in-process `LocalEngine` on the calling thread,
-    `serve(...)` to run the OpenAI-compatible HTTP server in a worker process, or `save(...)`
-    / `Engine.load(...)` to persist the archive as JSON.
+    - `memory`: bytes of device memory for everything: weights, activations, then the caches.
+    - `max_seq_len`: the longest request, prompt and output.
+    - `max_tokens` (2048), `max_rows` (64): the most tokens and sequences in one step.
+    - `scheduler` (`oi.SplitScheduler()`), `kv` (`oi.KVManager()`), `executor` (`oi.Serial()`): the
+      components; `oi.Component(name, ...)` selects any registered one.
+    - `trace`: an `oi.Trace`, armed when the engine is ready (building it is not traced).
     """
 
-    def __init__(
-        self,
-        graph: Graph,
-        checkpoint,
-        *,
-        memory: int,
-        max_seq_len: int,
-        max_tokens=_UNSET,
-        max_rows=_UNSET,
-        scheduler=_UNSET,
-        kv=_UNSET,
-        executor=_UNSET,
-        trace: Trace | None = None,
-    ):
+    def __init__(self, graph: Graph, checkpoint, *, memory: int, max_seq_len: int, max_tokens: int = _UNSET,
+                 max_rows: int = _UNSET, scheduler: Component = _UNSET, kv: Component = _UNSET,
+                 executor: Component = _UNSET, trace: Trace | None = None):
         cache = graph.cache if graph.cache is not None else CacheSpec.build([])
-        engine_cfg = {
-            "memory": _to_json_value("memory", memory),
-            "max_seq_len": _to_json_value("max_seq_len", max_seq_len),
-        }
-        for key, val in (
-            ("max_tokens", max_tokens),
-            ("max_rows", max_rows),
-            ("scheduler", scheduler),
-            ("kv", kv),
-            ("executor", executor),
-        ):
-            if val is not _UNSET:
-                engine_cfg[key] = _to_json_value(key, val)
-        if trace is None:
-            trace_cfg = None
-        elif isinstance(trace, Trace):
-            trace_cfg = _to_json_value("trace", trace.to_dict())
-        else:
-            trace_cfg = _to_json_value("trace", trace)
-        raw_archive = {
+        engine = dict(memory=memory, max_seq_len=max_seq_len, max_tokens=max_tokens, max_rows=max_rows,
+                      scheduler=scheduler, kv=kv, executor=executor)
+        self._archive = _resolve({
             "version": _core.ARCHIVE_VERSION,
-            "openinfer_version": _core.__version__,
             "model": {
                 "graph": graph.data,
                 "cache": json.loads(cache.to_json()),
                 "manifest": json.loads(graph.weights.to_json()),
                 "checkpoint": os.path.abspath(os.fspath(checkpoint)),
             },
-            "engine": engine_cfg,
-            "trace": trace_cfg,
-            "serve": None,
-        }
-        resolved_json = _core.resolve_config(json.dumps(raw_archive))
-        self._archive_json = resolved_json
-        self._archive = json.loads(resolved_json)
+            "engine": {k: _to_json(k, v) for k, v in engine.items() if v is not _UNSET},
+            "trace": None if trace is None else trace.to_dict(),
+        })
 
     @classmethod
-    def _from_resolved(cls, resolved_json: str) -> "Engine":
-        inst = cls.__new__(cls)
-        inst._archive_json = resolved_json
-        inst._archive = json.loads(resolved_json)
-        return inst
+    def load(cls, path) -> "Engine":
+        """The engine `save()` wrote to `path`, checked again. The graph, the components and their
+        parameters come from the file; the op sources and the checkpoint are read from where they
+        were."""
+        with open(path) as f:
+            archive = json.load(f)
+        engine = cls._from(archive)
+        saved_by = archive.get("openinfer_version")
+        if saved_by not in (None, _core.__version__):
+            warnings.warn(f"{os.fspath(path)} was saved by openinfer {saved_by}; this is {_core.__version__}",
+                          stacklevel=2)
+        return engine
 
-    def _merged_archive_json(
-        self,
-        *,
-        host=_UNSET,
-        port=_UNSET,
-        served_model_name=_UNSET,
-        sampling_defaults=_UNSET,
-        max_pending=_UNSET,
-        timeout=_UNSET,
-        no_trace: bool = False,
-    ) -> str:
-        overrides = {}
-        for key, param, val in (
-            ("host", "host", host),
-            ("port", "port", port),
-            ("model", "served_model_name", served_model_name),
-            ("sampling_defaults", "sampling_defaults", sampling_defaults),
-            ("max_pending", "max_pending", max_pending),
-            ("timeout", "timeout", timeout),
-        ):
-            if val is not _UNSET:
-                overrides[key] = _to_json_value(param, val)
-        if not overrides and not no_trace:
-            return self._archive_json
-        archive = self.to_dict()
-        if no_trace:
-            archive["trace"] = None
-        if overrides:
-            base_serve = archive["serve"] or {}
-            archive["serve"] = {**base_serve, **overrides}
-        return _core.resolve_config(json.dumps(archive))
+    @classmethod
+    def _from(cls, archive: dict) -> "Engine":
+        engine = cls.__new__(cls)
+        engine._archive = _resolve(archive)
+        return engine
 
     def to_dict(self) -> dict:
-        """Deep copy of the resolved archive dict."""
-        return json.loads(self._archive_json)
+        """The whole archive, every default filled in."""
+        return copy.deepcopy(self._archive)
 
-    def save(
-        self,
-        path: str | os.PathLike,
-        *,
-        host=_UNSET,
-        port=_UNSET,
-        served_model_name=_UNSET,
-        sampling_defaults=_UNSET,
-        max_pending=_UNSET,
-        timeout=_UNSET,
-    ) -> None:
-        """Write the resolved archive to `path`, merging any given `serve` settings."""
-        archive_json = self._merged_archive_json(
-            host=host,
-            port=port,
-            served_model_name=served_model_name,
-            sampling_defaults=sampling_defaults,
-            max_pending=max_pending,
-            timeout=timeout,
-        )
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(json.loads(archive_json), f, indent=1)
-            f.write("\n")
-
-    @classmethod
-    def load(cls, path: str | os.PathLike) -> "Engine":
-        """Load an archive from `path`, warn on version mismatch, and re-resolve it."""
-        import openinfer
-
-        with open(path, encoding="utf-8") as f:
-            raw_text = f.read()
-        try:
-            raw = json.loads(raw_text)
-        except json.JSONDecodeError:
-            raw = None
-        if (
-            isinstance(raw, dict)
-            and isinstance(raw.get("openinfer_version"), str)
-            and raw["openinfer_version"] != openinfer.__version__
-        ):
-            warnings.warn(
-                f"archive {os.fspath(path)!r} was saved with openinfer {raw['openinfer_version']}, "
-                f"loading with {openinfer.__version__}",
-                stacklevel=2,
-            )
-        return cls._from_resolved(_core.resolve_config(raw_text))
+    def save(self, path, **serve) -> None:
+        """Write the engine to `path` as JSON, for `oi.Engine.load` or `python -m openinfer serve`.
+        `serve`: settings of `serve()` to keep with it."""
+        archive = self._with_serve(serve)._archive
+        with open(path, "w") as f:
+            json.dump(archive, f, indent=1)
 
     def start(self, *, device: int = 0) -> "LocalEngine":
-        """Build and return an in-process `LocalEngine` on `device`."""
-        return LocalEngine(self._archive_json, device=device)
+        """Build the engine in this process, on this thread and GPU `device`."""
+        return LocalEngine(json.dumps(self._archive), device=device)
 
-    def serve(
-        self,
-        *,
-        host=_UNSET,
-        port=_UNSET,
-        served_model_name=_UNSET,
-        sampling_defaults=_UNSET,
-        max_pending=_UNSET,
-        timeout=_UNSET,
-        device: int = 0,
-    ) -> int:
-        """Run the HTTP serving worker until Ctrl-C / SIGTERM and return its exit code."""
-        from .serve import _run_serve_worker
+    def serve(self, *, host: str = _UNSET, port: int = _UNSET, served_model_name: str | None = _UNSET,
+              sampling_defaults: dict = _UNSET, max_pending: int = _UNSET, timeout: float = _UNSET,
+              device: int = 0) -> int:
+        """Serve an OpenAI-compatible HTTP API from a worker process on GPU `device` until Ctrl-C /
+        SIGTERM; returns the worker's exit code. Settings not given come from the file this engine
+        was loaded from, else from the defaults.
 
-        archive_json = self._merged_archive_json(
-            host=host,
-            port=port,
-            served_model_name=served_model_name,
-            sampling_defaults=sampling_defaults,
-            max_pending=max_pending,
-            timeout=timeout,
-        )
-        return _run_serve_worker(archive_json, device=device)
+        - `host` (0.0.0.0), `port` (8000).
+        - `served_model_name`: the `model` clients use (default: the checkpoint directory's name).
+        - `sampling_defaults`: `temperature`, `top_p`, `top_k`, `min_p` used when a request does not
+          give them; over the checkpoint's `generation_config.json`, over OpenAI's defaults. A graph
+          without a sampler serves greedy decoding only.
+        - `max_pending` (256): requests in flight at once (more get HTTP 503); `timeout` (600):
+          seconds per request.
+
+        A trace's seconds window closes on time even when the server is idle; any open window closes
+        when the server stops.
+        """
+        given = dict(host=host, port=port, served_model_name=served_model_name, sampling_defaults=sampling_defaults,
+                     max_pending=max_pending, timeout=timeout)
+        return run_worker(json.dumps(self._with_serve(given)._archive), device)
+
+    def _with_serve(self, settings: dict) -> "Engine":
+        given = {"model" if k == "served_model_name" else k: _to_json(k, v)
+                 for k, v in settings.items() if v is not _UNSET}
+        if not given:
+            return self
+        return self._from({**self._archive, "serve": {**(self._archive["serve"] or {}), **given}})
 
     def __repr__(self) -> str:
-        ckpt = self._archive["model"]["checkpoint"]
-        eng = self._archive["engine"]
-        sched = eng["scheduler"]["component"]
-        kv = eng["kv"]["component"]
-        exec_name = eng["executor"]["component"]
-        return (
-            f"<Engine: checkpoint={ckpt!r}, memory={eng['memory']}, "
-            f"max_seq_len={eng['max_seq_len']}, max_rows={eng['max_rows']}, "
-            f"scheduler={sched!r}, kv={kv!r}, executor={exec_name!r}>"
-        )
+        return f"<oi.Engine {self._archive['model']['checkpoint']}: {json.dumps(self._archive['engine'])}>"
 
-    def submit(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
+    def _not_running(self, *args, **kwargs):
+        raise TypeError("oi.Engine is a description; call engine.start() for an in-process engine "
+                        "or engine.serve() for an HTTP server")
 
-    def step(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
+    submit = step = step_detailed = generate = cancel = pending = _not_running
+    info = last_outputs = trace_status = stop_trace = _not_running
 
-    def step_detailed(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
 
-    def generate(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
-
-    def cancel(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
-
-    def pending(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
-
-    def info(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
-
-    def last_outputs(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
-
-    def trace_status(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
-
-    def stop_trace(self, *args, **kwargs):
-        raise TypeError(_DESCRIPTION_ERROR)
+def _resolve(archive: dict) -> dict:
+    return json.loads(_core.resolve_config(json.dumps(archive)))
 
 
 class LocalEngine:
-    """In-process engine running on the calling thread; returned by `Engine.start()`.
+    """An engine running in this process, from `oi.Engine.start()`. It stays on the thread that
+    started it. Use it as a context manager, or `close()` it, to free its GPU memory."""
 
-    Use as a context manager (`with engine.start() as e:`) or call `close()` to release
-    device memory deterministically.
-    """
-
-    def __init__(self, archive_json: str, *, device: int = 0):
+    def __init__(self, archive_json: str, *, device: int):
         self._engine = _core.LocalEngine(archive_json, device=device)
         self._deferred = []
-        self._closed = False
 
     def close(self) -> None:
-        """Free the engine and its device arena now. Calling `close()` more than once is a no-op."""
-        if not self._closed:
-            self._closed = True
-            self._deferred.clear()
-            self._engine.close()
+        """Free the engine and its memory now. Any other call fails from here on."""
+        self._engine.close()
 
     def __enter__(self) -> "LocalEngine":
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, *exc) -> None:
         self.close()
 
     def submit(self, prompt: list[int], max_new_tokens: int, stop=(), priority: int = 0, *,
@@ -340,8 +218,6 @@ class LocalEngine:
 
     def generate(self, prompts: list[list[int]], max_new_tokens: int, stop=()) -> list[list[int]]:
         """Generate in prompt order. Both step methods can retrieve events for other requests."""
-        if self._closed:
-            raise RuntimeError("engine is closed")
         tokens = []
         active = {}
         deferred = []

@@ -32,7 +32,7 @@ from .types import (
 
 
 def components() -> list[dict]:
-    """Registered components across all engine slots, sorted by slot then name."""
+    """Every component of this build: dicts with slot, name, doc, defaults, extensible and crate."""
     return _core.list_components()
 
 
