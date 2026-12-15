@@ -696,6 +696,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "my-index"
+version = "0.1.0"
+dependencies = [
+ "openinfer-api",
+ "openinfer-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

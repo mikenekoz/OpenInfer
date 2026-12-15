@@ -1,0 +1,21 @@
+# A distribution: OpenInfer's Python extension with the example component compiled in. It is its
+# own workspace because it turns off openinfer-python's `pymodule` feature.
+[package]
+name = "my-openinfer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+openinfer-python = { path = "../../../crates/openinfer-python", default-features = false }
+my-index = { path = ".." }
+pyo3 = "0.29"
+
+[features]
+cuda = ["openinfer-python/cuda"]
+
+[workspace]

@@ -6,6 +6,7 @@ members = [
     "crates/openinfer-core",
     "crates/openinfer-python",
     "crates/openinfer-server",
+    "examples/third_party_component",
 ]
 
 [workspace.package]

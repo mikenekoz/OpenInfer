@@ -1,0 +1,15 @@
+[package]
+name = "my-index"
+description = "Example: a third-party component for OpenInfer (a prefix index)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+openinfer-api.workspace = true
+openinfer-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

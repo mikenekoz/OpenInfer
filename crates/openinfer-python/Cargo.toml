@@ -6,9 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+# The cdylib is the wheel's `openinfer._core`. The rlib is for distributions that add their own
+# components (docs/design.md 4; examples/third_party_component).
 [lib]
-name = "_core"
-crate-type = ["cdylib"]
+name = "openinfer_python"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 openinfer-core.workspace = true
@@ -21,4 +23,8 @@ serde_json.workspace = true
 libc = "0.2"
 
 [features]
+default = ["pymodule"]
+# Define the module entry point (`PyInit__core`). A distribution turns it off and defines its own
+# around `init_module`: two in one library do not link.
+pymodule = []
 cuda = ["openinfer-core/cuda"]

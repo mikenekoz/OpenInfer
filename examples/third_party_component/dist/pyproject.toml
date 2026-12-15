@@ -1,0 +1,13 @@
+# Built by build.sh: an `openinfer` wheel that also has the component `hash_min`.
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "openinfer"
+requires-python = ">=3.10"
+dynamic = ["version"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "openinfer._core"

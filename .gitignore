@@ -7,3 +7,5 @@ __pycache__/
 .venv/
 .DS_Store
 .pytest_cache/
+examples/third_party_component/dist/target/
+examples/third_party_component/dist/Cargo.lock
