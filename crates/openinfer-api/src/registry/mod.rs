@@ -82,10 +82,13 @@
 //! `None` means "auto": it stays `null` in the resolved tree.
 
 use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fmt;
-use std::marker::PhantomData;
+use std::sync::OnceLock;
 
 use serde::de::DeserializeOwned;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -282,8 +285,15 @@ impl<S: SlotKind> Slot<S> {
     /// Run the component's factory. An error is prefixed with the slot and component:
     /// `prefix_index "my_radix": <message>`, keeping its kind.
     pub fn build(self, ctx: &mut S::Ctx<'_>) -> Result<S::Output, BuildError> {
-        let _ = ctx;
-        todo!()
+        let slot = S::NAME;
+        let name = self.node.component();
+        self.node.build(ctx).map_err(|err| {
+            let prefix = format!("{slot} {name:?}: ");
+            match err {
+                BuildError::Config(msg) => BuildError::Config(format!("{prefix}{msg}")),
+                BuildError::Device(msg) => BuildError::Device(format!("{prefix}{msg}")),
+            }
+        })
     }
 }
 
@@ -297,43 +307,73 @@ impl<S: SlotKind> Node for Slot<S> {
     }
 
     fn validate(&self, env: &Env<'_>) -> Result<(), String> {
-        let _ = env;
-        todo!()
+        self.node.validate(env)
     }
 
     fn needs(&self) -> Vec<&'static str> {
-        todo!()
+        self.node.needs()
     }
 
     fn provides(&self) -> Vec<&'static str> {
-        todo!()
+        self.node.provides()
     }
 
     fn children(&self, visit: &mut dyn FnMut(&str, &dyn Node)) {
-        let _ = visit;
-        todo!()
+        self.node.children(visit);
     }
 }
 
 impl<S: SlotKind> fmt::Debug for Slot<S> {
     /// `kv_manager {"state_units":48,...}`: the component and its parameters as JSON.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = f;
-        todo!()
+        let name = self.node.component();
+        match self.node.params().and_then(|p| serde_json::to_string(&p).map_err(|e| e.to_string())) {
+            Ok(json) => write!(f, "{name} {json}"),
+            Err(err) => write!(f, "{name} <{err}>"),
+        }
     }
 }
 
 impl<S: SlotKind> Serialize for Slot<S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        let _ = serializer;
-        todo!()
+        let params = self.node.params().map_err(serde::ser::Error::custom)?;
+        let mut map = serializer.serialize_map(Some(1 + params.len()))?;
+        map.serialize_entry("component", self.node.component())?;
+        for (key, value) in &params {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
     }
 }
 
 impl<'de, S: SlotKind> Deserialize<'de> for Slot<S> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let _ = deserializer;
-        todo!()
+        let value = Value::deserialize(deserializer)?;
+        let Value::Object(mut map) = value else {
+            let slot = S::NAME;
+            return Err(report_slot_error(ConfigError {
+                path: String::new(),
+                message: format!("expected a {slot} node: an object with a \"component\" key"),
+            }));
+        };
+        let Some(comp) = map.remove("component") else {
+            let slot = S::NAME;
+            return Err(report_slot_error(ConfigError {
+                path: String::new(),
+                message: format!("missing \"component\" (the registered name of a {slot} component)"),
+            }));
+        };
+        let Value::String(name) = comp else {
+            return Err(report_slot_error(ConfigError {
+                path: String::new(),
+                message: "\"component\" must be a string".to_owned(),
+            }));
+        };
+        let reg = lookup_registration::<S>(&name)
+            .map_err(|message| report_slot_error::<D::Error>(ConfigError { path: String::new(), message }))?;
+        let boxed = (reg.parse)(map).map_err(report_slot_error::<D::Error>)?;
+        let node = *boxed.downcast::<Box<dyn Configured<S>>>().expect("registration slot TypeId matched S");
+        Ok(Slot { node })
     }
 }
 
@@ -360,7 +400,17 @@ impl<C: Component> Configured<C::Slot> for Typed<C> {
     }
 
     fn params(&self) -> Result<Map<String, Value>, String> {
-        todo!()
+        let value = serde_json::to_value(&self.cfg).map_err(|e| e.to_string())?;
+        match value {
+            Value::Object(map) if !map.contains_key("component") => Ok(map),
+            Value::Null => Ok(Map::new()),
+            _ => {
+                let name = C::NAME;
+                Err(format!(
+                    "config of component {name:?} must serialize to a JSON object without a \"component\" key"
+                ))
+            }
+        }
     }
 
     fn validate(&self, env: &Env<'_>) -> Result<(), String> {
@@ -398,6 +448,7 @@ pub struct Registration {
     /// Deserialize the parameters (without `"component"`) into the config and box the node; the
     /// `Any` is a `Box<dyn Configured<C::Slot>>`. The error's path is relative to the node.
     parse: fn(Map<String, Value>) -> Result<Box<dyn Any + Send + Sync>, ConfigError>,
+    defaults: fn() -> Option<Map<String, Value>>,
 }
 
 impl Registration {
@@ -411,6 +462,7 @@ impl Registration {
             doc: C::DOC,
             krate,
             parse: parse_node::<C>,
+            defaults: default_params::<C>,
         }
     }
 }
@@ -418,8 +470,14 @@ impl Registration {
 inventory::collect!(Registration);
 
 fn parse_node<C: Component>(params: Map<String, Value>) -> Result<Box<dyn Any + Send + Sync>, ConfigError> {
-    let _ = params;
-    todo!()
+    let cfg: C::Config = deserialize_with_path(Value::Object(params))?;
+    let node: Box<dyn Configured<C::Slot>> = Box::new(Typed::<C> { cfg });
+    Ok(Box::new(node))
+}
+
+fn default_params<C: Component>() -> Option<Map<String, Value>> {
+    let cfg: C::Config = serde_json::from_value(Value::Object(Map::new())).ok()?;
+    Typed::<C> { cfg }.params().ok()
 }
 
 /// Register a component (a type implementing [`Component`]) so configs can name it:
@@ -448,19 +506,56 @@ impl Registry {
     /// Every component registered with [`register_component!`] in the binary, collected and
     /// checked for duplicates on first use (the result, error included, is kept).
     pub fn global() -> Result<&'static Registry, RegistryError> {
-        todo!()
+        static GLOBAL: OnceLock<Result<Registry, RegistryError>> = OnceLock::new();
+        GLOBAL
+            .get_or_init(|| {
+                let mut registry = Registry::new();
+                for entry in inventory::iter::<Registration> {
+                    registry.insert(*entry)?;
+                }
+                Ok(registry)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Add `C` (for tests and explicit registration). Fails if its slot already has a component
     /// with its name.
     pub fn register<C: Component>(&mut self) -> Result<(), RegistryError> {
-        let _ = PhantomData::<C>;
-        todo!()
+        self.insert(Registration::of::<C>(env!("CARGO_PKG_NAME")))
     }
 
     /// Every component, sorted by slot name then component name.
     pub fn components(&self) -> Vec<ComponentInfo> {
-        todo!()
+        let mut list: Vec<ComponentInfo> = self
+            .entries
+            .iter()
+            .map(|entry| ComponentInfo {
+                slot: entry.slot_name,
+                extensible: entry.extensible,
+                name: entry.name,
+                doc: entry.doc,
+                krate: entry.krate,
+                defaults: (entry.defaults)(),
+            })
+            .collect();
+        list.sort_by_key(|info| (info.slot, info.name));
+        list
+    }
+
+    fn insert(&mut self, entry: Registration) -> Result<(), RegistryError> {
+        let slot_id = (entry.slot)();
+        let dup = self.entries.iter().find(|other| (other.slot)() == slot_id && other.name == entry.name);
+        if let Some(existing) = dup {
+            return Err(RegistryError {
+                slot: entry.slot_name,
+                name: entry.name,
+                first: existing.krate,
+                second: entry.krate,
+            });
+        }
+        self.entries.push(entry);
+        Ok(())
     }
 }
 
@@ -482,14 +577,17 @@ pub struct ComponentInfo {
 /// path from the root of `T`, joined across nested nodes: `engine.kv.index.fanout`,
 /// `tiers[1].size`.
 pub fn parse_str<T: DeserializeOwned>(registry: &Registry, text: &str) -> Result<T, ConfigError> {
-    let _ = (registry, text);
-    todo!()
+    let _guard = RegistryGuard::enter(registry);
+    let mut de = serde_json::Deserializer::from_str(text);
+    let value = deserialize_with_path(&mut de)?;
+    de.end().map_err(|e| ConfigError { path: String::new(), message: e.to_string() })?;
+    Ok(value)
 }
 
 /// [`parse_str`] from a JSON value.
 pub fn parse_value<T: DeserializeOwned>(registry: &Registry, value: Value) -> Result<T, ConfigError> {
-    let _ = (registry, value);
-    todo!()
+    let _guard = RegistryGuard::enter(registry);
+    deserialize_with_path(value)
 }
 
 /// Check a parsed tree. `roots` are its top-level nodes with their paths (a root struct that is
@@ -499,6 +597,207 @@ pub fn parse_value<T: DeserializeOwned>(registry: &Registry, value: Value) -> Re
 /// provides (the first missing one: `<path>: <component> needs capability "x"; available: [..]`,
 /// sorted).
 pub fn check(roots: &[(&str, &dyn Node)], env: &Env<'_>, provided: &[&str]) -> Result<(), ConfigError> {
-    let _ = (roots, env, provided);
-    todo!()
+    visit_nodes(roots, &mut |path, node| {
+        node.validate(env).map_err(|message| ConfigError { path: path.to_owned(), message })
+    })?;
+
+    let mut available: BTreeSet<&str> = provided.iter().copied().collect();
+    visit_nodes(roots, &mut |_, node| {
+        for cap in node.provides() {
+            available.insert(cap);
+        }
+        Ok(())
+    })?;
+
+    visit_nodes(roots, &mut |path, node| {
+        for cap in node.needs() {
+            if !available.contains(cap) {
+                let comp = node.component();
+                let list = available.iter().copied().collect::<Vec<_>>().join(", ");
+                return Err(ConfigError {
+                    path: path.to_owned(),
+                    message: format!("{comp} needs capability {cap:?}; available: [{list}]"),
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
+type RecordedSlotError = (String, ConfigError);
+
+thread_local! {
+    static CURRENT_REGISTRY: RefCell<Option<Registry>> = const { RefCell::new(None) };
+    static SLOT_ERRORS: RefCell<Vec<Option<RecordedSlotError>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct RegistryGuard {
+    prev: Option<Registry>,
+}
+
+impl RegistryGuard {
+    fn enter(registry: &Registry) -> Self {
+        let prev = CURRENT_REGISTRY.with(|cell| cell.borrow_mut().replace(registry.clone()));
+        Self { prev }
+    }
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        CURRENT_REGISTRY.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Per-level frame on `SLOT_ERRORS` so nested `Slot::deserialize` calls pass structured
+/// `ConfigError`s up to their enclosing `deserialize_with_path` without embedding markers in
+/// serde error strings.
+struct SlotErrorFrameGuard;
+
+impl SlotErrorFrameGuard {
+    fn enter() -> Self {
+        SLOT_ERRORS.with(|stack| stack.borrow_mut().push(None));
+        Self
+    }
+
+    fn take(&self) -> Option<RecordedSlotError> {
+        SLOT_ERRORS.with(|stack| stack.borrow_mut().last_mut().and_then(Option::take))
+    }
+}
+
+impl Drop for SlotErrorFrameGuard {
+    fn drop(&mut self) {
+        SLOT_ERRORS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn with_current_registry<R>(f: impl FnOnce(&Registry) -> R) -> Result<R, RegistryError> {
+    CURRENT_REGISTRY.with(|cell| {
+        let guard = cell.borrow();
+        match guard.as_ref() {
+            Some(reg) => Ok(f(reg)),
+            None => Registry::global().map(f),
+        }
+    })
+}
+
+fn lookup_registration<S: SlotKind>(name: &str) -> Result<Registration, String> {
+    with_current_registry(|registry| {
+        let slot_id = TypeId::of::<S>();
+        let mut names = Vec::new();
+        for entry in &registry.entries {
+            if (entry.slot)() == slot_id {
+                if entry.name == name {
+                    return Ok(*entry);
+                }
+                names.push(entry.name);
+            }
+        }
+        let slot = S::NAME;
+        if names.is_empty() {
+            Err(format!("no component is registered for slot {slot}"))
+        } else {
+            names.sort_unstable();
+            let registered = names.join(", ");
+            Err(format!("unknown component {name:?} for slot {slot}; registered: {registered}"))
+        }
+    })
+    .map_err(|e| e.to_string())?
+}
+
+fn report_slot_error<E: serde::de::Error>(err: ConfigError) -> E {
+    let display = err.to_string();
+    SLOT_ERRORS.with(|stack| {
+        if let Some(frame) = stack.borrow_mut().last_mut() {
+            *frame = Some((display.clone(), err));
+        }
+    });
+    E::custom(display)
+}
+
+/// Run `serde_path_to_error` on one deserialization level and splice any structured error
+/// recorded by a nested `Slot::deserialize` onto this level's path.
+fn deserialize_with_path<'de, D, T>(deserializer: D) -> Result<T, ConfigError>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let frame = SlotErrorFrameGuard::enter();
+    serde_path_to_error::deserialize(deserializer).map_err(|err| {
+        let outer_path = format_serde_path(err.path());
+        let inner_msg = err.inner().to_string();
+        match frame.take() {
+            Some((recorded_display, recorded_err)) if matches_recorded(&inner_msg, &recorded_display) => ConfigError {
+                path: join_path(&outer_path, &recorded_err.path),
+                message: recorded_err.message,
+            },
+            _ => ConfigError { path: outer_path, message: inner_msg },
+        }
+    })
+}
+
+fn format_serde_path(path: &serde_path_to_error::Path) -> String {
+    if path.iter().next().is_none() { String::new() } else { path.to_string() }
+}
+
+fn matches_recorded(inner_msg: &str, recorded_display: &str) -> bool {
+    let Some(rest) = inner_msg.strip_prefix(recorded_display) else {
+        return false;
+    };
+    rest.is_empty() || is_serde_json_location_suffix(rest)
+}
+
+fn is_serde_json_location_suffix(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix(" at line ") else {
+        return false;
+    };
+    let Some((line, col)) = rest.split_once(" column ") else {
+        return false;
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    digits(line) && digits(col)
+}
+
+fn join_path(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        child.to_owned()
+    } else if child.is_empty() {
+        parent.to_owned()
+    } else if child.starts_with('[') {
+        format!("{parent}{child}")
+    } else {
+        format!("{parent}.{child}")
+    }
+}
+
+fn visit_nodes(
+    roots: &[(&str, &dyn Node)],
+    f: &mut dyn FnMut(&str, &dyn Node) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    fn walk(
+        path: &str,
+        node: &dyn Node,
+        f: &mut dyn FnMut(&str, &dyn Node) -> Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
+        f(path, node)?;
+        let mut err = None;
+        node.children(&mut |key, child| {
+            if err.is_some() {
+                return;
+            }
+            let child_path = join_path(path, key);
+            err = walk(&child_path, child, f).err();
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(())
+    }
+    for &(path, node) in roots {
+        walk(path, node, f)?;
+    }
+    Ok(())
 }
