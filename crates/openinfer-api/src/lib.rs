@@ -43,7 +43,7 @@ pub mod graph;
 /// Unified timeline tracing: categories, sites, the per-engine tracer and its macros.
 pub mod trace;
 
-/// Composition: registry and config-tree-to-object-tree construction.
-pub mod registry {}
+/// Composition: slots, components, the registry, and config-tree-to-object-tree construction.
+pub mod registry;
 
 pub use dtype::{DType, Element};

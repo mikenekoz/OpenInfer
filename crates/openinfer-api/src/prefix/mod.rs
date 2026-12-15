@@ -14,6 +14,8 @@ pub mod key;
 
 pub use key::{NamespaceKey, RequestPath};
 
+use crate::registry::{BuildEnv, SlotKind};
+
 /// A position on a path, in tokens: the number of tokens before it.
 pub type Pos = u32;
 
@@ -122,4 +124,15 @@ pub trait PrefixIndex: Send {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// The `prefix_index` slot (`engine.kv.index`): builds the KV manager's [`PrefixIndex`].
+/// Built-in components: `none` (no prefix caching) and `hash` (chained block keys).
+pub struct PrefixIndexSlot;
+
+impl SlotKind for PrefixIndexSlot {
+    const NAME: &'static str = "prefix_index";
+    const EXTENSIBLE: bool = true;
+    type Output = Box<dyn PrefixIndex>;
+    type Ctx<'a> = BuildEnv<'a>;
 }
