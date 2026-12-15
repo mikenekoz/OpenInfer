@@ -42,7 +42,7 @@ fn graph(weights: &[(&str, Vec<i64>, &str)]) -> Graph {
         .enumerate()
         .map(|(id, (n, s, d))| json!({"kind": "weight", "id": id, "name": n, "shape": s, "dtype": d}))
         .collect();
-    Graph::from_json(&json!({"version": 1, "ops": [], "tensors": tensors, "nodes": [], "outputs": {}}).to_string())
+    Graph::from_json(&json!({"version": 2, "ops": [], "tensors": tensors, "nodes": [], "outputs": {}}).to_string())
         .unwrap()
 }
 

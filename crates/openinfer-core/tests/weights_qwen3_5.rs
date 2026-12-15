@@ -64,7 +64,7 @@ fn qwen3_5_recipes_load_exactly() {
         .enumerate()
         .map(|(id, t)| serde_json::json!({"kind": "weight", "id": id, "name": t.name, "shape": t.shape, "dtype": t.dtype.name()}))
         .collect();
-    let g = serde_json::json!({"version": 1, "ops": [], "tensors": tensors, "nodes": [], "outputs": {}});
+    let g = serde_json::json!({"version": 2, "ops": [], "tensors": tensors, "nodes": [], "outputs": {}});
     let graph = Graph::from_json(&g.to_string()).unwrap();
 
     let arena = DeviceArena::with_capacity(0, 512 << 20).unwrap();

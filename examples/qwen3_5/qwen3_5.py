@@ -375,10 +375,12 @@ class LocalDispatcher(oi.Module):
 
     def dispatch(self, x, ids):
         """-> rows grouped by expert, where each (token, slot) went, the experts' row offsets."""
-        return moe_dispatch(x, ids, num_experts=self.experts)
+        with oi.scope(self):
+            return moe_dispatch(x, ids, num_experts=self.experts)
 
     def combine(self, y, inv, weights):
-        return moe_combine(y, inv, weights)
+        with oi.scope(self):
+            return moe_combine(y, inv, weights)
 
 
 class GroupedExperts(oi.Module):
@@ -470,14 +472,18 @@ class Qwen3_5(oi.Module):
         self.final_norm = RMSNorm(cfg.hidden, f"{HF}.norm.weight", cfg.eps)
 
     def forward(self, step: oi.Step):
-        h = embedding(step.token_ids, self.embed_tokens)
+        with oi.scope("embed"):
+            h = embedding(step.token_ids, self.embed_tokens)
         hidden, moe = {}, {}
         for i, layer in enumerate(self.layers):
             h = layer(h, step, moe if self.debug else None)
             hidden[f"hidden.{i}"] = h
         # the head only on each sequence's sampling row
-        logits = linear_f32(self.final_norm(gather_rows(h, step.sample_indices)), self.lm_head)
-        out = sample_tokens(logits, step)
+        h = self.final_norm(gather_rows(h, step.sample_indices))
+        with oi.scope("lm_head"):
+            logits = linear_f32(h, self.lm_head)
+        with oi.scope("sample"):
+            out = sample_tokens(logits, step)
         if self.debug:
             out.update(hidden, **moe, logits=logits)
         return out

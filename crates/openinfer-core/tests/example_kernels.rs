@@ -183,7 +183,7 @@ fn model_graph() -> openinfer_api::graph::Graph {
     let norm_attrs = serde_json::json!([["eps", "f32"], ["weight_offset_one", "i32"]]);
     let norm = serde_json::json!({"eps": 1e-6, "weight_offset_one": 1});
     let g = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "ops": [
             {"name": "embedding_f32", "source": src("embedding.cu"), "inputs": ["i32", "f32"], "outputs": ["f32"], "attrs": []},
             {"name": "rmsnorm_f32", "source": src("rmsnorm.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": norm_attrs},
@@ -253,7 +253,12 @@ fn executor_runs_a_model() {
     let graph = model_graph();
     let mut gpu = Gpu::new();
     let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
-    let cfg = ExecConfig { max: Bindings { t: Some(64), ..Default::default() }, input_slots: 2, graph_buckets: vec![] };
+    let cfg = ExecConfig {
+        max: Bindings { t: Some(64), ..Default::default() },
+        input_slots: 2,
+        graph_buckets: vec![],
+        detail_groups: None,
+    };
     let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
     // both adds write over the residual stream
     assert_eq!(exec.plan().inplace.len(), 2);
@@ -317,7 +322,7 @@ fn executor_drops_with_steps_in_flight() {
 
     let n = 1 << 22; // 4M f32 per add: long enough to still run when the executor is dropped
     let g = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "ops": [{"name": "add_f32", "source": format!("{KERNELS}/add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []}],
         "tensors": [
             {"kind": "input", "id": 0, "name": "x", "shape": [n], "dtype": "f32"},
@@ -344,7 +349,7 @@ fn executor_drops_with_steps_in_flight() {
         ops,
         &dev,
         &host,
-        ExecConfig { max: Bindings::default(), input_slots: 2, graph_buckets: vec![] },
+        ExecConfig { max: Bindings::default(), input_slots: 2, graph_buckets: vec![], detail_groups: None },
     )
     .unwrap();
     drop((dev, host)); // the executor's regions now hold the last handles
@@ -371,7 +376,7 @@ fn graphs_match_eager_steps() {
     let graph = model_graph();
     let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
     let make = |buckets: Vec<Bindings>| {
-        let cfg = ExecConfig { max: t(64), input_slots: 2, graph_buckets: buckets };
+        let cfg = ExecConfig { max: t(64), input_slots: 2, graph_buckets: buckets, detail_groups: None };
         let exec = Executor::new(graph.clone(), ops.clone(), &gpu.dev, &gpu.host, cfg).unwrap();
         fill_weights(&gpu, &exec);
         exec
@@ -412,12 +417,13 @@ fn graphs_match_eager_steps() {
 }
 
 /// GPU timestamps around a step (tracing): stamped steps give the same bytes as plain ones,
-/// graph and node by node; the stamps are ordered, and a calibration maps them into the CPU
-/// interval the step ran in.
+/// graph and node by node, with step stamps and with a stamp before every node (op detail: the
+/// bucket replays a second graph with the stamps in it); the stamps are ordered, and a
+/// calibration maps them into the CPU interval the step ran in.
 #[test]
 fn stamped_steps_match_plain_ones() {
     use openinfer_api::graph::Bindings;
-    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::exec::{ExecConfig, Executor, Stamps};
     use openinfer_core::graph::resolve_ops;
     use std::time::Instant;
 
@@ -425,7 +431,9 @@ fn stamped_steps_match_plain_ones() {
     let mut gpu = Gpu::new();
     let graph = model_graph();
     let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
-    let cfg = ExecConfig { max: t(64), input_slots: 2, graph_buckets: vec![t(4)] };
+    let nodes = graph.nodes().len();
+    let cfg =
+        ExecConfig { max: t(64), input_slots: 2, graph_buckets: vec![t(4)], detail_groups: Some((0..nodes).collect()) };
     let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
     fill_weights(&gpu, &exec);
     let origin = Instant::now();
@@ -435,24 +443,29 @@ fn stamped_steps_match_plain_ones() {
 
     for ids in [vec![3, 999, 0, 42], vec![7, 500, 1, 2, 9]] {
         let mut outputs = Vec::new();
-        for stamped in [false, true] {
+        for kind in [None, Some(Stamps::Step), Some(Stamps::Detail)] {
             let before = now();
             let mut step = exec.begin(t(ids.len() as i64)).unwrap();
             step.set("ids", &ids).unwrap();
-            let ticket = if stamped { step.submit_stamped() } else { step.submit() }.unwrap();
+            let ticket = match kind {
+                Some(k) => step.submit_stamped(k),
+                None => step.submit(),
+            }
+            .unwrap();
             let out = exec.finish(ticket).unwrap();
             let after = now();
             assert_eq!(out.used_graph(), ids.len() == 4);
             outputs.push(["hidden", "mlp", "next"].map(|name| out.bytes(name).unwrap().to_vec()));
             let Some(stamps) = out.stamps() else { continue };
+            assert_eq!(stamps.len(), if kind == Some(Stamps::Step) { 4 } else { nodes + 3 });
             assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stamps:?}");
-            for s in stamps {
+            for &s in stamps {
                 let cpu = (i128::from(s) - i128::from(clock.offset_ns())) as u64;
                 let slack = clock.half_width_ns + 2_000;
                 assert!(cpu + slack >= before && cpu <= after + slack, "{cpu} not in {before}..{after} ({clock:?})");
             }
         }
-        assert_eq!(outputs[0], outputs[1]);
+        assert!(outputs.iter().all(|o| *o == outputs[0]));
     }
 }
 
@@ -482,7 +495,7 @@ OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi
     )
     .unwrap();
     let g = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "ops": [{"name": "bad_sync", "source": source, "inputs": ["f32"], "outputs": ["f32"], "attrs": []}],
         "tensors": [
             {"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "f32"},
@@ -496,12 +509,12 @@ OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi
     let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
     let t = |t: i64| Bindings { t: Some(t), ..Default::default() };
 
-    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![t(2)] };
+    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![t(2)], detail_groups: None };
     let err = Executor::new(graph.clone(), ops.clone(), &gpu.dev, &gpu.host, cfg).err().unwrap().to_string();
     assert!(err.contains("node 0 (bad_sync)") && err.contains("cannot be captured"), "{err}");
 
     // the failed capture left nothing behind: the same op runs fine without a graph
-    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![] };
+    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![], detail_groups: None };
     let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
     let mut step = exec.begin(t(3)).unwrap();
     step.set("x", &[1.0f32, 2.0, 3.0]).unwrap();
@@ -659,7 +672,7 @@ fn paged_kv_through_the_executor() {
     const M: usize = 4; // block table width
     let src = |f: &str| format!("{KERNELS}/{f}");
     let g = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "ops": [
             {"name": "kv_write", "source": src("kv_write.cu"), "inputs": ["f32", "f32", "i32"], "outputs": ["f32", "f32"], "attrs": []},
             {"name": "paged_attention", "source": src("paged_attention.cu"),
@@ -692,8 +705,12 @@ fn paged_kv_through_the_executor() {
     let pools = CachePools::carve(&gpu.dev, CacheSpec::from_json(&spec.to_string()).unwrap(), &[9]).unwrap();
     let mut store = pools.pool(0).store();
     let decode = Bindings { t: Some(4), b: Some(4), p: None };
-    let cfg =
-        ExecConfig { max: Bindings { t: Some(16), b: Some(4), p: None }, input_slots: 2, graph_buckets: vec![decode] };
+    let cfg = ExecConfig {
+        max: Bindings { t: Some(16), b: Some(4), p: None },
+        input_slots: 2,
+        graph_buckets: vec![decode],
+        detail_groups: None,
+    };
     let mut exec = Executor::with_caches(graph, ops, &gpu.dev, &gpu.host, cfg, Some(Arc::new(pools))).unwrap();
 
     /// A sequence's units and every K / V row it has (the CPU reference keeps them).
@@ -812,7 +829,7 @@ fn engine_batches_and_caches_like_single_requests() {
     const M: usize = 16; // 64 tokens
     let src = |f: &str| format!("{KERNELS}/{f}");
     let g = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "ops": [
             {"name": "embedding", "source": src("embedding.cu"), "inputs": ["i32", "f32"], "outputs": ["f32"], "attrs": []},
             {"name": "kv_write", "source": src("kv_write.cu"), "inputs": ["f32", "f32", "i32"], "outputs": ["f32", "f32"], "attrs": []},
@@ -863,7 +880,7 @@ fn engine_batches_and_caches_like_single_requests() {
         let pools = Arc::new(pools);
         let graph_buckets = buckets.iter().map(|&n| Bindings { t: Some(n), b: Some(n), p: None }).collect();
         let max = Bindings { t: Some(256), b: Some(8), p: None };
-        let cfg = ExecConfig { max, input_slots: 1, graph_buckets };
+        let cfg = ExecConfig { max, input_slots: 1, graph_buckets, detail_groups: None };
         let exec =
             Executor::with_caches(graph.clone(), ops.clone(), &gpu.dev, &gpu.host, cfg, Some(pools.clone())).unwrap();
         let w = exec.weight("embed").unwrap();
@@ -879,7 +896,13 @@ fn engine_batches_and_caches_like_single_requests() {
             checkpoints: CheckpointPolicy::default(),
         };
         let tracer = openinfer_api::trace::Tracer::new();
-        Engine::new(cfg, kv, ExecutorDevice::new(exec, tracer.clone()).unwrap(), tracer).unwrap()
+        Engine::new(
+            cfg,
+            kv,
+            ExecutorDevice::new(exec, tracer.clone(), openinfer_core::trace::GpuDetail::Step).unwrap(),
+            tracer,
+        )
+        .unwrap()
     };
     let generate = |e: &mut Engine<ExecutorDevice>, prompts: &[Vec<u32>]| -> Vec<Vec<u32>> {
         let ids: Vec<u64> = prompts

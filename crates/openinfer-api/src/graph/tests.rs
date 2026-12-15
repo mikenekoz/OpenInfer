@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 /// embedding -> rmsnorm -> argmax over a view of the normed rows, with a QKV-like strided view.
 fn tiny() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "ops": [
             {"name": "embedding_bf16", "source": "/ops/k.cu", "inputs": ["i32", "bf16"], "outputs": ["bf16"], "attrs": []},
             {"name": "rmsnorm_bf16", "source": "/ops/k.cu", "inputs": ["bf16", "bf16"], "outputs": ["bf16"],
@@ -103,7 +103,7 @@ type Mutation = Box<dyn Fn(&mut Value)>;
 #[test]
 fn structural_errors() {
     let cases: Vec<(Mutation, &str)> = vec![
-        (Box::new(|v| v["version"] = json!(2)), "version 2"),
+        (Box::new(|v| v["version"] = json!(3)), "version 3"),
         (Box::new(|v| v["tensors"][3]["id"] = json!(9)), "in order"),
         (Box::new(|v| v["tensors"][0]["shape"] = json!(["X"])), "unknown symbol \"X\""),
         (Box::new(|v| v["tensors"][2]["name"] = json!("embed.weight")), "used twice"),
@@ -154,7 +154,7 @@ fn views_cannot_be_written() {
 /// x -> kv_write(x) into a KV cache part -> attend(x, cache) -> y. Tensor 3 is the cache.
 fn with_cache() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "ops": [
             {"name": "kv_write", "source": "/k/w.cu", "inputs": ["bf16"], "outputs": ["bf16"], "attrs": []},
             {"name": "attend", "source": "/k/a.cu", "inputs": ["bf16", "bf16"], "outputs": ["bf16"], "attrs": []}
@@ -251,4 +251,32 @@ fn cache_structural_errors() {
         let e = err_of(&v);
         assert!(e.contains(want), "expected {want:?} in: {e}");
     }
+}
+
+#[test]
+fn nodes_carry_scope_and_stage() {
+    let mut v = tiny();
+    v["nodes"][1]["scope"] = json!("layers.0.norm");
+    v["nodes"][1]["stage"] = json!("layers.0");
+    let g = Graph::from_json(&v.to_string()).unwrap();
+    // optional: a node without them is at the root
+    assert_eq!((g.nodes()[0].scope.as_str(), g.nodes()[0].stage.as_str()), ("", ""));
+    assert_eq!((g.nodes()[1].scope.as_str(), g.nodes()[1].stage.as_str()), ("layers.0.norm", "layers.0"));
+    let op = |n: usize| g.ops()[g.nodes()[n].op].name.clone();
+    assert_eq!(g.describe_node(1), format!("node 1 ({} at layers.0.norm)", op(1)));
+    assert_eq!(g.describe_node(0), format!("node 0 ({})", op(0)));
+    // validation errors name the scope too
+    v["nodes"][1]["inputs"] = json!([3]);
+    let e = Graph::from_json(&v.to_string()).unwrap_err().to_string();
+    assert!(e.contains("at layers.0.norm): 1 inputs"), "{e}");
+}
+
+#[test]
+fn other_versions_are_reported_before_their_fields() {
+    // a version-1 graph whose nodes would also fail to parse as version 2
+    let mut v = tiny();
+    v["version"] = json!(1);
+    v["nodes"][0]["legacy"] = json!(true);
+    let e = Graph::from_json(&v.to_string()).unwrap_err().to_string();
+    assert!(e.contains("version 1 is not supported") && e.contains("trace the model again"), "{e}");
 }

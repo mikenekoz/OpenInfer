@@ -15,8 +15,9 @@ use openinfer_core::engine::{
     lower::{HostInput, Lowered},
     Device, DeviceCapabilities, EngineError,
 };
-use openinfer_core::exec::{ExecConfig, ExecError, Executor};
+use openinfer_core::exec::{ExecConfig, ExecError, Executor, Stamps};
 use openinfer_core::ops::OpRegistry;
+use openinfer_core::trace::GpuDetail;
 use serde_json::{json, Value};
 
 use common::{fixture, source};
@@ -25,7 +26,7 @@ use common::{fixture, source};
 fn graph(outputs: Value) -> Graph {
     let affine_attrs = json!([["use_bias", "bool"], ["scale", "f64"], ["offsets", ["i32", 3]], ["bias", "f32"]]);
     let g = json!({
-        "version": 1,
+        "version": 2,
         "ops": [
             {"name": "add", "source": source("add"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": [], "inplace": [[0, 0]]},
             {"name": "affine", "source": source("affine"), "inputs": ["f32"], "outputs": ["f32"], "attrs": affine_attrs},
@@ -64,7 +65,12 @@ fn executor_with_buckets(graph: Graph, slots: usize, graph_buckets: Vec<Bindings
         .collect();
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let host = HostArena::reserve(1 << 20).unwrap();
-    let cfg = ExecConfig { max: Bindings { t: Some(8), ..Default::default() }, input_slots: slots, graph_buckets };
+    let cfg = ExecConfig {
+        max: Bindings { t: Some(8), ..Default::default() },
+        input_slots: slots,
+        graph_buckets,
+        detail_groups: None,
+    };
     let exec = Executor::new(graph, ops, &arena, &host, cfg).unwrap();
     let w: Vec<f32> = (10..18).map(|v| v as f32).collect();
     let region = exec.weight("w").unwrap();
@@ -101,7 +107,7 @@ fn state_spec(w: usize) -> CacheSpec {
 /// state_accum over the step's sequences; y is the output.
 fn state_graph() -> Graph {
     let g = json!({
-        "version": 1,
+        "version": 2,
         "ops": [{"name": "state_accum", "source": source("state_accum"),
                  "inputs": ["f32", "i32", "i32", "i32"], "outputs": ["f32", "f32"], "attrs": []}],
         "tensors": [
@@ -120,7 +126,12 @@ fn state_graph() -> Graph {
 
 fn state_cfg() -> ExecConfig {
     let bucket = Bindings { t: Some(2), b: Some(2), p: None };
-    ExecConfig { max: Bindings { t: Some(8), b: Some(4), p: None }, input_slots: 2, graph_buckets: vec![bucket] }
+    ExecConfig {
+        max: Bindings { t: Some(8), b: Some(4), p: None },
+        input_slots: 2,
+        graph_buckets: vec![bucket],
+        detail_groups: None,
+    }
 }
 
 /// Run one step: `seqs` are (tokens, in slot, out slot); returns y.
@@ -217,7 +228,7 @@ fn executor_device_keeps_extra_outputs_from_the_last_step() {
     use openinfer_api::dtype::DType;
 
     let g = json!({
-        "version": 1, "ops": [], "nodes": [],
+        "version": 2, "ops": [], "nodes": [],
         "tensors": [
             {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
             {"kind": "input", "id": 1, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}
@@ -252,8 +263,13 @@ fn executor_device_traced(g: Value, tracer: openinfer_api::trace::Tracer) -> Res
     let graph = Graph::from_json(&g.to_string()).unwrap();
     let arena = DeviceArena::with_capacity(0, 16384).unwrap();
     let host = HostArena::reserve(16384).unwrap();
-    let cfg = ExecConfig { max: Bindings { t: Some(4), b: Some(4), p: None }, input_slots: 1, graph_buckets: vec![] };
-    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), tracer)
+    let cfg = ExecConfig {
+        max: Bindings { t: Some(4), b: Some(4), p: None },
+        input_slots: 1,
+        graph_buckets: vec![],
+        detail_groups: None,
+    };
+    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), tracer, GpuDetail::Step)
 }
 
 #[test]
@@ -271,7 +287,7 @@ fn stamped_steps_carry_gpu_times() {
     let submit = |exec: &mut Executor, x: &[f32], stamped: bool| {
         let mut step = exec.begin(t(x.len() as i64)).unwrap();
         step.set("x", x).unwrap();
-        if stamped { step.submit_stamped() } else { step.submit() }.unwrap()
+        if stamped { step.submit_stamped(Stamps::Step) } else { step.submit() }.unwrap()
     };
     // a stamped and a plain step in flight together, in both slots (the slot stride keeps the
     // outputs and the stamp areas apart and aligned)
@@ -286,7 +302,7 @@ fn stamped_steps_carry_gpu_times() {
     assert!(out.used_graph());
     let stamps = out.stamps().unwrap();
     assert!(stamps.windows(2).all(|w| w[0] <= w[1]), "{stamps:?}");
-    for s in stamps {
+    for &s in stamps {
         let cpu = (i128::from(s) - i128::from(clock.offset_ns())) as u64;
         assert!(
             cpu + clock.half_width_ns >= before && cpu <= after + clock.half_width_ns,
@@ -310,7 +326,7 @@ fn executor_device_stamps_steps_in_calibrated_windows() {
     use openinfer_core::engine::Device;
 
     let g = json!({
-        "version": 1, "ops": [], "nodes": [],
+        "version": 2, "ops": [], "nodes": [],
         "tensors": [
             {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
             {"kind": "input", "id": 1, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}
@@ -383,7 +399,7 @@ fn executor_device_stamps_steps_in_calibrated_windows() {
 /// Echo the inputs to exercise the sampler ABI without a sampling kernel.
 fn sampler_graph() -> Value {
     json!({
-        "version": 1, "ops": [], "nodes": [],
+        "version": 2, "ops": [], "nodes": [],
         "tensors": [
             {"kind": "input", "id": 0, "name": "oi.sample.temperature", "shape": ["B"], "dtype": "f32"},
             {"kind": "input", "id": 1, "name": "oi.sample.top_p", "shape": ["B"], "dtype": "f32"},
@@ -434,7 +450,7 @@ fn executor_device_accepts_independent_packs_and_zero_top_width() {
     );
 
     let logprobs_only = json!({
-        "version": 1, "ops": [], "nodes": [],
+        "version": 2, "ops": [], "nodes": [],
         "tensors": [
             {"kind": "input", "id": 0, "name": "oi.sample.top_logprobs", "shape": ["B"], "dtype": "i32"},
             {"kind": "weight", "id": 1, "name": "scores", "shape": [4], "dtype": "f32"},
@@ -554,7 +570,7 @@ fn ops_must_match_the_graph() {
     let affine = reg.register_library(g.ops()[1].clone(), &fixture("affine", None)).unwrap();
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let host = HostArena::reserve(1 << 20).unwrap();
-    let cfg = || ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![] };
+    let cfg = || ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![], detail_groups: None };
     let err = Executor::new(g.clone(), vec![affine, add], &arena, &host, cfg()).err().unwrap();
     assert!(err.to_string().contains("do not match"), "{err}");
     let err =
@@ -576,7 +592,7 @@ fn dropping_with_steps_in_flight() {
 /// x [2, T-1, 4] -> y = x + x: empty when T = 1, with a zero in the middle of the shape
 fn empty_graph() -> Graph {
     let g = json!({
-        "version": 1,
+        "version": 2,
         "ops": [{"name": "add", "source": source("add"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []}],
         "tensors": [
             {"kind": "input", "id": 0, "name": "x", "shape": [2, "T-1", 4], "dtype": "f32"},
@@ -593,8 +609,14 @@ fn empty_executor(t_max: i64) -> Executor {
     let ops = vec![OpRegistry::new().register_library(graph.ops()[0].clone(), &fixture("add", None)).unwrap()];
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let host = HostArena::reserve(1 << 20).unwrap();
-    Executor::new(graph, ops, &arena, &host, ExecConfig { max: t(t_max), input_slots: 1, graph_buckets: vec![] })
-        .unwrap()
+    Executor::new(
+        graph,
+        ops,
+        &arena,
+        &host,
+        ExecConfig { max: t(t_max), input_slots: 1, graph_buckets: vec![], detail_groups: None },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -658,7 +680,7 @@ fn buckets_must_be_in_range() {
         .collect();
     let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
     let host = HostArena::reserve(1 << 20).unwrap();
-    let cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![t(16)] };
+    let cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![t(16)], detail_groups: None };
     let err = Executor::new(g, ops, &arena, &host, cfg).err().unwrap();
     assert!(matches!(err, ExecError::OutOfRange { sym: "T", value: Some(16), max: 8 }), "{err}");
 }
@@ -684,7 +706,7 @@ fn executors_share_weights_activations_and_a_stream() {
                 reg.register_library(d.clone(), &fixture(&name, None)).unwrap()
             })
             .collect();
-        let cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![] };
+        let cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![], detail_groups: None };
         ExecPlan::new(g, ops, 0, cfg, None).unwrap()
     };
     // two graphs reading the same weight `w`
@@ -721,4 +743,237 @@ fn executors_share_weights_activations_and_a_stream() {
         let ticket = step.submit().unwrap();
         assert_eq!(exec.finish(ticket).unwrap().get::<f32>("y").unwrap(), expected(&x).0);
     }
+}
+
+fn executor_with_groups(
+    graph: Graph,
+    max: Bindings,
+    buckets: Vec<Bindings>,
+    groups: Option<Vec<usize>>,
+) -> Result<Executor, ExecError> {
+    let mut reg = OpRegistry::new();
+    let ops = graph
+        .ops()
+        .iter()
+        .map(|d| {
+            reg.register_library(d.clone(), &fixture(d.source.file_stem().unwrap().to_str().unwrap(), None)).unwrap()
+        })
+        .collect();
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let cfg = ExecConfig { max, input_slots: 2, graph_buckets: buckets, detail_groups: groups };
+    let exec = Executor::new(graph, ops, &arena, &host, cfg)?;
+    if let Some(w) = exec.weight("w") {
+        let values: Vec<f32> = (10..18).map(|v| v as f32).collect();
+        unsafe { backend::memcpy(w.ptr(), values.as_ptr() as u64, 32).unwrap() };
+    }
+    Ok(exec)
+}
+
+#[test]
+fn detail_stamps_bound_every_group() {
+    // two nodes, a group each: one inner boundary, so 5 stamps
+    let mut exec = executor_with_groups(graph(outputs()), t(8), vec![t(4)], Some(vec![0, 1])).unwrap();
+    assert_eq!(exec.detail_groups(), Some(&[0, 1][..]));
+    for (x, graph_step) in [(vec![1.0f32, 2.0, 3.0, 4.0], true), (vec![5.0, 6.0, 7.0], false)] {
+        let mut outputs = Vec::new();
+        for stamps in [None, Some(Stamps::Step), Some(Stamps::Detail)] {
+            let mut step = exec.begin(t(x.len() as i64)).unwrap();
+            step.set("x", &x).unwrap();
+            let ticket = match stamps {
+                Some(s) => step.submit_stamped(s),
+                None => step.submit(),
+            }
+            .unwrap();
+            let out = exec.finish(ticket).unwrap();
+            assert_eq!(out.used_graph(), graph_step);
+            let want = match stamps {
+                None => 0,
+                Some(Stamps::Step) => 4,
+                Some(Stamps::Detail) => 5,
+            };
+            let got = out.stamps().unwrap_or_default();
+            assert_eq!(got.len(), want);
+            assert!(got.windows(2).all(|w| w[0] <= w[1]), "{got:?}");
+            outputs.push((out.get::<f32>("y").unwrap().to_vec(), out.get::<f32>("z").unwrap().to_vec()));
+        }
+        assert!(outputs.iter().all(|o| *o == outputs[0]));
+        assert_eq!(outputs[0], expected(&x));
+    }
+    // one group (the whole graph): detail stamps are the step stamps, and no second graph is needed
+    let mut exec = executor_with_groups(graph(outputs()), t(8), vec![t(4)], Some(vec![0])).unwrap();
+    let mut step = exec.begin(t(4)).unwrap();
+    step.set("x", &[1.0f32; 4]).unwrap();
+    let ticket = step.submit_stamped(Stamps::Detail).unwrap();
+    assert_eq!(exec.finish(ticket).unwrap().stamps().unwrap().len(), 4);
+}
+
+#[test]
+fn detail_groups_are_checked() {
+    for bad in [vec![1], vec![0, 0], vec![0, 2], vec![]] {
+        let err = executor_with_groups(graph(outputs()), t(8), vec![], Some(bad.clone())).err().unwrap().to_string();
+        assert!(err.contains("detail_groups"), "{bad:?}: {err}");
+    }
+    // a graph without nodes has no groups
+    let nodeless = json!({
+        "version": 2, "ops": [], "nodes": [],
+        "tensors": [{"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "f32"}],
+        "outputs": {"y": 0}
+    });
+    let nodeless = Graph::from_json(&nodeless.to_string()).unwrap();
+    let mut exec = executor_with_groups(nodeless, t(8), vec![], Some(vec![])).unwrap();
+    let mut step = exec.begin(t(2)).unwrap();
+    step.set("x", &[1.0f32, 2.0]).unwrap();
+    let ticket = step.submit_stamped(Stamps::Detail).unwrap();
+    assert_eq!(exec.finish(ticket).unwrap().stamps().unwrap().len(), 4);
+    // without groups, detail stamps are refused before anything is launched; the executor goes on
+    let mut exec = executor(graph(outputs()), 1);
+    let mut step = exec.begin(t(2)).unwrap();
+    step.set("x", &[1.0f32, 2.0]).unwrap();
+    let err = step.submit_stamped(Stamps::Detail).unwrap_err().to_string();
+    assert!(err.contains("detail_groups"), "{err}");
+    let mut step = exec.begin(t(2)).unwrap();
+    step.set("x", &[1.0f32, 2.0]).unwrap();
+    let ticket = step.submit().unwrap();
+    assert_eq!(exec.finish(ticket).unwrap().get::<f32>("y").unwrap(), expected(&[1.0, 2.0]).0);
+}
+
+/// oi.next_ids passes oi.seq_lens through; two adds on oi.x, in stages `stages`.
+fn staged_graph(stages: [&str; 2]) -> Graph {
+    let g = json!({
+        "version": 2,
+        "ops": [{"name": "add", "source": source("add"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": [], "inplace": [[0, 0]]}],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 1, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+            {"kind": "input", "id": 2, "name": "oi.x", "shape": ["T"], "dtype": "f32"},
+            {"kind": "weight", "id": 3, "name": "w", "shape": [8], "dtype": "f32"},
+            {"kind": "activation", "id": 4, "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 5, "shape": ["T"], "dtype": "f32"}
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [2, 3], "outputs": [4], "scope": "a.first", "stage": stages[0]},
+            {"op": 0, "inputs": [4, 3], "outputs": [5], "scope": "b", "stage": stages[1]}
+        ],
+        "outputs": {"oi.next_ids": 1, "z": 5}
+    });
+    Graph::from_json(&g.to_string()).unwrap()
+}
+
+/// An executor of `graph` with the detail groups of `groups_of`, and a device reporting `detail`.
+fn staged_device_with(
+    graph: Graph,
+    tracer: openinfer_api::trace::Tracer,
+    groups_of: GpuDetail,
+    detail: GpuDetail,
+) -> Result<ExecutorDevice, EngineError> {
+    let groups = openinfer_core::engine::device::detail_groups(&graph, groups_of);
+    let exec = executor_with_groups(graph, Bindings { t: Some(4), b: Some(4), p: None }, vec![], groups).unwrap();
+    ExecutorDevice::new(exec, tracer, detail)
+}
+
+fn staged_device(tracer: openinfer_api::trace::Tracer, detail: GpuDetail) -> ExecutorDevice {
+    staged_device_with(staged_graph(["a", "b"]), tracer, detail, detail).unwrap()
+}
+
+#[test]
+fn executor_device_reports_stages_and_nodes() {
+    use openinfer_api::trace::{self, Arg, Tracer};
+    use openinfer_core::engine::Device;
+
+    let step = Lowered {
+        bindings: Bindings { t: Some(2), b: Some(1), p: None },
+        inputs: vec![
+            ("oi.token_ids".into(), HostInput::I32(vec![7, 8])),
+            ("oi.seq_lens".into(), HostInput::I32(vec![2])),
+            ("oi.x".into(), HostInput::F32(vec![1.0, 2.0])),
+        ],
+    };
+    // (name, args) of the GPU spans of one device step, in the order written
+    let gpu_spans = |detail: GpuDetail, mask: u64| {
+        let tracer = Tracer::new();
+        let mut device = staged_device(tracer.clone(), detail);
+        assert_eq!(device.gpu_timing(), detail);
+        tracer.set_mask(mask);
+        device.prepare_trace().unwrap();
+        device.run(&step).unwrap();
+        let mut spans = Vec::new();
+        tracer.drain(|_, r| {
+            if r.site.category.name() == "gpu" && r.site.name != "gpu.calibrate" && r.site.name != "gpu.clock" {
+                let args: Vec<_> = r
+                    .args()
+                    .filter(|(k, _)| *k != "step" && *k != "t" && *k != "b")
+                    .map(|(k, v)| match v {
+                        Arg::U64(v) => format!("{k}={v}"),
+                        Arg::Tag(t) => format!("{k}={}", tracer.tag_name(t).unwrap()),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect();
+                spans.push((r.site.name, args.join(","), r.ts, r.dur));
+            }
+        });
+        spans
+    };
+    let names =
+        |spans: &[(&'static str, String, u64, u64)]| spans.iter().map(|s| (s.0, s.1.clone())).collect::<Vec<_>>();
+    let s = |name: &'static str, args: &str| (name, args.to_owned());
+    let on = trace::GPU.mask() | trace::GPU_DETAIL.mask();
+
+    let layer = gpu_spans(GpuDetail::Layer, on);
+    assert_eq!(
+        names(&layer),
+        [s("gpu.h2d", ""), s("gpu.eager", ""), s("a", "group=0"), s("b", "group=1"), s("gpu.d2h", "")]
+    );
+    let op = gpu_spans(GpuDetail::Op, on);
+    assert_eq!(
+        names(&op),
+        [
+            s("gpu.h2d", ""),
+            s("gpu.eager", ""),
+            s("a", "group=0"),
+            s("add", "node=0,scope=a.first"),
+            s("b", "group=1"),
+            s("add", "node=1,scope=b"),
+            s("gpu.d2h", "")
+        ]
+    );
+    // nesting: children tile their parents exactly, and the stages tile the graph span
+    let end = |x: &(&'static str, String, u64, u64)| x.2 + x.3;
+    assert_eq!((op[2].2, end(&op[3])), (op[3].2, end(&op[2])));
+    assert_eq!((op[1].2, end(&op[1])), (op[2].2, end(&op[4])));
+    assert_eq!(end(&op[2]), op[4].2);
+    // a capture asking for step detail only: the plain three spans
+    let step_only = gpu_spans(GpuDetail::Op, trace::GPU.mask());
+    assert_eq!(names(&step_only), [s("gpu.h2d", ""), s("gpu.eager", ""), s("gpu.d2h", "")]);
+
+    // one stage is one group: as many stamps as step detail, still reported per stage
+    let tracer = Tracer::new();
+    let mut device =
+        staged_device_with(staged_graph(["a", "a"]), tracer.clone(), GpuDetail::Layer, GpuDetail::Layer).unwrap();
+    tracer.set_mask(on);
+    device.prepare_trace().unwrap();
+    device.run(&step).unwrap();
+    let mut stages = Vec::new();
+    tracer.drain(|_, r| {
+        if r.args().any(|(k, _)| k == "group") {
+            stages.push(r.site.name);
+        }
+    });
+    assert_eq!(stages, ["a"]);
+}
+
+#[test]
+fn executor_device_needs_its_details_groups() {
+    use openinfer_api::trace::Tracer;
+
+    // the stamps are read by group: groups of another detail would be misread (one stage of two
+    // nodes: one group at layer detail, two at op detail)
+    for (groups_of, detail) in
+        [(GpuDetail::Layer, GpuDetail::Op), (GpuDetail::Op, GpuDetail::Layer), (GpuDetail::Step, GpuDetail::Layer)]
+    {
+        let err = staged_device_with(staged_graph(["a", "a"]), Tracer::new(), groups_of, detail).err().unwrap();
+        assert!(err.to_string().contains("detail_groups"), "{groups_of:?} for {detail:?}: {err}");
+    }
+    // groups are not needed below layer detail
+    assert!(staged_device_with(staged_graph(["a", "b"]), Tracer::new(), GpuDetail::Layer, GpuDetail::Step).is_ok());
 }

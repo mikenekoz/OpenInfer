@@ -156,9 +156,12 @@ def test_trace_capture(empty_checkpoint, tmp_path):
     for bad, match in [(dict(), "steps|seconds"), (dict(steps=(0, 1), seconds=(0, 1)), "steps|seconds"),
                        (dict(steps=(0, 0)), "count"), (dict(steps=(0, 1), categories=["kvv"]), "kvv"),
                        (dict(steps=(0, 1), categories=["gpu"]), "gpu"),
-                       (dict(steps=(0, 1), gpu="layer"), "not prepared")]:
+                       (dict(steps=(0, 1), gpu="layers"), "gpu")]:
         with pytest.raises(ValueError, match=match):
             oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, **bad))
+    # the startup capture's detail is what the engine prepares
+    engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(0, 1), gpu="layer"))
+    assert engine.trace_status()["state"] == "open"
     with pytest.raises(OSError):
         oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(tmp_path / "missing" / "t.json", steps=(0, 1)))
 

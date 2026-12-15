@@ -6,17 +6,23 @@
 //! calibration (`gpu.calibrate` on this thread, then a `gpu.clock` instant) runs before the first
 //! round of each window and again each second while the window is on; a step whose window has
 //! no calibration yet (a window that opened during the round) is not stamped.
+//!
+//! With layer or op detail prepared at startup ([`detail_groups`]) and `gpu_detail` on, the graph
+//! span also holds one span per stage (named after the stage, `root` for the unscoped root
+//! level; args step and group, its position) and, at op detail, inside each stage one span per
+//! node (named after the op; args step, node and scope). Spans are written outer first, so a
+//! stage of one node, whose span coincides with its node's, still nests.
 
 use std::collections::BTreeMap;
 
 use openinfer_api::dtype::DType;
 use openinfer_api::graph::{Bindings, Expr, Graph, Sym, TensorId};
-use openinfer_api::trace::{self, IntoArg, Site, SiteKind, Tag, Tracer, Track};
+use openinfer_api::trace::{self, intern_site, IntoArg, Site, SiteKind, Tag, Tracer, Track};
 use openinfer_api::{trace_instant, trace_span};
 
 use super::core::{Device, DeviceCapabilities, EngineError, StepResult, TopLogprobs};
 use super::lower::{cache_input, HostInput, Lowered, MIN_P, NEXT_IDS, SEED, TEMPERATURE, TOP_K, TOP_LOGPROBS, TOP_P};
-use crate::exec::{Executor, STEP_STAMPS};
+use crate::exec::{Executor, Stamps};
 use crate::trace::GpuDetail;
 
 const LOGPROBS: &str = "oi.logprobs";
@@ -35,6 +41,64 @@ static GPU_H2D: Site = Site::new(&trace::GPU, "gpu.h2d", &["step"], SiteKind::Sp
 static GPU_GRAPH: Site = Site::new(&trace::GPU, "gpu.graph", &["step", "t", "b"], SiteKind::Span);
 static GPU_EAGER: Site = Site::new(&trace::GPU, "gpu.eager", &["step", "t", "b"], SiteKind::Span);
 static GPU_D2H: Site = Site::new(&trace::GPU, "gpu.d2h", &["step"], SiteKind::Span);
+
+/// Where GPU timing groups start, for `ExecConfig::detail_groups`: at layer detail, where the
+/// node's stage changes (each run of equal stages is one group); at op detail, every node; none
+/// below layer detail.
+pub fn detail_groups(graph: &Graph, detail: GpuDetail) -> Option<Vec<usize>> {
+    let nodes = graph.nodes();
+    match detail {
+        GpuDetail::None | GpuDetail::Step => None,
+        GpuDetail::Layer => {
+            Some((0..nodes.len()).filter(|&i| i == 0 || nodes[i].stage != nodes[i - 1].stage).collect())
+        }
+        GpuDetail::Op => Some((0..nodes.len()).collect()),
+    }
+}
+
+/// How a detail step's stamps become spans. Group `g` lies between stamps `1 + g` and `2 + g`.
+struct DetailPlan {
+    stages: Vec<StagePlan>,
+    /// At op detail, by node (= group); empty at layer detail.
+    nodes: Vec<(&'static Site, Tag)>,
+}
+
+/// A run of nodes with one stage: groups `groups.0 .. groups.1`.
+struct StagePlan {
+    site: &'static Site,
+    groups: (usize, usize),
+}
+
+impl DetailPlan {
+    fn new(graph: &Graph, detail: GpuDetail, tracer: &Tracer) -> Self {
+        let nodes = graph.nodes();
+        let starts: Vec<usize> = (0..nodes.len()).filter(|&i| i == 0 || nodes[i].stage != nodes[i - 1].stage).collect();
+        let stage_site = |stage: &str| {
+            let name = if stage.is_empty() { "root" } else { stage };
+            intern_site(&trace::GPU, name, &["step", "group"], SiteKind::Span)
+        };
+        let op = detail == GpuDetail::Op;
+        let stages = starts
+            .iter()
+            .enumerate()
+            .map(|(i, &start)| {
+                let end = starts.get(i + 1).copied().unwrap_or(nodes.len());
+                // at layer detail the groups are the stages themselves
+                let groups = if op { (start, end) } else { (i, i + 1) };
+                StagePlan { site: stage_site(&nodes[start].stage), groups }
+            })
+            .collect();
+        let nodes = if op {
+            let op_site = |n: usize| {
+                intern_site(&trace::GPU, &graph.ops()[nodes[n].op].name, &["step", "node", "scope"], SiteKind::Span)
+            };
+            (0..nodes.len()).map(|n| (op_site(n), tracer.tag(&nodes[n].scope))).collect()
+        } else {
+            Vec::new()
+        };
+        Self { stages, nodes }
+    }
+}
 
 /// The last calibration: GPU timer minus the tracer's clock, in the window it was made for.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +120,9 @@ pub struct ExecutorDevice {
     clock: Option<GpuClock>,
     /// Device steps run, numbering `exec.submit` and the GPU spans so the two can be matched.
     steps: u64,
+    /// Step, or the layer / op detail prepared at startup.
+    gpu_timing: GpuDetail,
+    detail: Option<DetailPlan>,
 }
 
 /// A named output of the last device step, including any bucket padding.
@@ -67,9 +134,18 @@ pub struct HostOutput {
 
 impl ExecutorDevice {
     /// `exec`'s graph must output `oi.next_ids` and take only framework-defined inputs. `tracer`
-    /// is the engine's.
-    pub fn new(exec: Executor, tracer: Tracer) -> Result<Self, EngineError> {
+    /// is the engine's. `gpu_timing` is the GPU detail prepared (at least `Step`); layer or op
+    /// detail needs `exec` built with the matching [`detail_groups`].
+    pub fn new(exec: Executor, tracer: Tracer, gpu_timing: GpuDetail) -> Result<Self, EngineError> {
         let graph = exec.graph();
+        let gpu_timing = gpu_timing.max(GpuDetail::Step);
+        // the stamps are read by group, so the executor's groups must be exactly this detail's
+        if gpu_timing >= GpuDetail::Layer && exec.detail_groups() != detail_groups(graph, gpu_timing).as_deref() {
+            return Err(EngineError::Config(format!(
+                "GPU detail {gpu_timing:?} needs an executor built with its detail_groups"
+            )));
+        }
+        let detail = (gpu_timing >= GpuDetail::Layer).then(|| DetailPlan::new(graph, gpu_timing, &tracer));
         let capabilities = sampler_capabilities(graph)?;
         for (name, id) in graph.inputs() {
             if name.starts_with("oi.cache.") && name.ends_with(".ckpt_slots") {
@@ -97,6 +173,8 @@ impl ExecutorDevice {
             gpu_track,
             clock: None,
             steps: 0,
+            gpu_timing,
+            detail,
         })
     }
 
@@ -191,7 +269,7 @@ impl Device for ExecutorDevice {
     }
 
     fn gpu_timing(&self) -> GpuDetail {
-        GpuDetail::Step
+        self.gpu_timing
     }
 
     fn prepare_trace(&mut self) -> Result<(), EngineError> {
@@ -226,8 +304,13 @@ impl Device for ExecutorDevice {
         let mut requested = -1;
         self.steps += 1;
         let n = self.steps;
-        // stamp only with a calibration made for the window that is on
+        // stamp only with a calibration made for the window that is on; the layout chosen here is
+        // also the one reported
         let clock = self.clock.filter(|c| self.tracer.enabled(&trace::GPU) && c.window == self.tracer.window());
+        let layout = clock.map(|_| match self.detail {
+            Some(_) if self.tracer.enabled(&trace::GPU_DETAIL) => Stamps::Detail,
+            _ => Stamps::Step,
+        });
         let stage = trace_span!(self.tracer, trace::EXEC, "exec.stage");
         let mut inputs = self.exec.begin(step.bindings).map_err(err)?;
         for name in &self.input_names {
@@ -250,7 +333,11 @@ impl Device for ExecutorDevice {
         drop(stage);
         let ticket = {
             let _s = trace_span!(self.tracer, trace::EXEC, "exec.submit", step = n);
-            if clock.is_some() { inputs.submit_stamped() } else { inputs.submit() }.map_err(launch_err)?
+            match layout {
+                Some(layout) => inputs.submit_stamped(layout),
+                None => inputs.submit(),
+            }
+            .map_err(launch_err)?
         };
         let wait = trace_span!(self.tracer, trace::EXEC, "exec.wait");
         let out = self.exec.finish(ticket).map_err(launch_err)?;
@@ -258,7 +345,8 @@ impl Device for ExecutorDevice {
         let _s = trace_span!(self.tracer, trace::EXEC, "exec.read");
         if let (Some(clock), Some(stamps)) = (clock, out.stamps()) {
             let track = Track::Named(self.gpu_track);
-            emit_gpu_step(&self.tracer, track, clock, stamps, out.used_graph(), n, &step.bindings);
+            let detail = self.detail.as_ref().filter(|_| layout == Some(Stamps::Detail));
+            emit_gpu_step(&self.tracer, track, clock, stamps, detail, out.used_graph(), n, &step.bindings);
         }
         for (name, dtype) in &self.debug_outputs {
             let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostOutput {
@@ -285,25 +373,42 @@ impl Device for ExecutorDevice {
     }
 }
 
-/// Report a stamped step as three abutting spans: the input copies, the graph (or the node
-/// launches) and the output copies. Durations come straight from the raw stamps, so the spans
-/// abut exactly whatever the conversion; only the start is converted.
+/// Report a stamped step: the input copies, the graph (or the node launches) and the output
+/// copies, and with a detail plan the stages and nodes nested in the graph span, outer first.
+/// Every span is the stamps' own difference added to one converted start, so neighbours abut and
+/// children end where their parents do, exactly.
+#[allow(clippy::too_many_arguments)]
 fn emit_gpu_step(
     tracer: &Tracer,
     track: Track,
     clock: GpuClock,
-    stamps: [u64; STEP_STAMPS],
+    stamps: &[u64],
+    detail: Option<&DetailPlan>,
     graph: bool,
     n: u64,
     bindings: &Bindings,
 ) {
-    let [s0, s1, s2, s3] = stamps;
     // GPU timer to tracer clock; a stamp a little before the tracer's origin (within the
     // calibration error) is clamped to it
-    let start = (i128::from(s0) - i128::from(clock.offset_ns)).max(0) as u64;
-    let (h2d, run, d2h) = (s1.saturating_sub(s0), s2.saturating_sub(s1), s3.saturating_sub(s2));
-    let shape = [n.into_arg(), bindings.t.unwrap_or(0).into_arg(), bindings.b.unwrap_or(0).into_arg()];
-    tracer.emit_at(&GPU_H2D, track, start, h2d, &shape[..1]);
-    tracer.emit_at(if graph { &GPU_GRAPH } else { &GPU_EAGER }, track, start + h2d, run, &shape);
-    tracer.emit_at(&GPU_D2H, track, start + h2d + run, d2h, &shape[..1]);
+    let start = (i128::from(stamps[0]) - i128::from(clock.offset_ns)).max(0) as u64;
+    let at = |k: usize| start + stamps[k].saturating_sub(stamps[0]);
+    let span = |site: &'static Site, a: usize, b: usize, args: &[trace::Arg]| {
+        tracer.emit_at(site, track, at(a), at(b).saturating_sub(at(a)), args)
+    };
+    let last = stamps.len() - 2; // the stamp after the graph
+    let step = n.into_arg();
+    span(&GPU_H2D, 0, 1, &[step]);
+    let shape = [step, bindings.t.unwrap_or(0).into_arg(), bindings.b.unwrap_or(0).into_arg()];
+    span(if graph { &GPU_GRAPH } else { &GPU_EAGER }, 1, last, &shape);
+    if let Some(plan) = detail {
+        for (g, stage) in plan.stages.iter().enumerate() {
+            let (first, end) = stage.groups;
+            span(stage.site, 1 + first, 1 + end, &[step, g.into_arg()]);
+            // node spans exist at op detail only
+            for (node, &(site, scope)) in (first..).zip(plan.nodes.get(first..end).unwrap_or_default()) {
+                span(site, 1 + node, 2 + node, &[step, node.into_arg(), scope.into_arg()]);
+            }
+        }
+    }
+    span(&GPU_D2H, last, last + 1, &[step]);
 }

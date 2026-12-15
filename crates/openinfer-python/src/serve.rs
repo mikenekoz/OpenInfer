@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use openinfer_core::engine::build::{build_engine, BuildConfig};
 use openinfer_core::engine::CheckpointPolicy;
-use openinfer_core::trace::CaptureSpec;
+use openinfer_core::trace::{CaptureSpec, GpuDetail};
 use openinfer_server::http::{serve, ServeConfig};
 use openinfer_server::protocol::SamplingDefaults;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -78,6 +78,8 @@ pub fn serve_worker(py: Python<'_>, config: &str) -> PyResult<()> {
             min_spacing: e.checkpoint_spacing,
         },
         device: e.device,
+        // the startup capture's detail is prepared; step always is
+        gpu_timing: cfg.trace.as_ref().map_or(GpuDetail::Step, |t| t.gpu.max(GpuDetail::Step)),
     };
     let trace = cfg.trace;
     let s = cfg.serve;

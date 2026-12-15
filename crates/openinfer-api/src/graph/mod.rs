@@ -15,7 +15,12 @@
 //!   nodes may read or write it, in node order: as a node input it is read-only, as a node
 //!   output it may be read and written. It is never a view's base nor a graph output.
 //!
-//! The JSON format (version 1) is produced by `openinfer.trace` and can be saved to a file
+//! Each node carries its `scope` (the module path it was traced in, e.g. `layers.3.mlp.experts`)
+//! and its `stage` (the layer group, e.g. `layers.3`), filled by the Python tracer: nodes are
+//! named by scope in errors and traces, and consecutive nodes with equal stage form one group for
+//! layer-level GPU timing. Neither string is ever parsed here.
+//!
+//! The JSON format (version 2) is produced by `openinfer.trace` and can be saved to a file
 //! to reproduce an experiment.
 
 mod expr;
@@ -31,7 +36,7 @@ use crate::ops::{AttrScalar, AttrSchema, AttrType, AttrValue, OpDecl};
 
 pub use expr::{BinOp, Bindings, Expr, ExprError, Sym};
 
-pub const GRAPH_VERSION: u32 = 1;
+pub const GRAPH_VERSION: u32 = 2;
 
 pub type TensorId = usize;
 
@@ -39,7 +44,7 @@ pub type TensorId = usize;
 pub enum GraphError {
     #[error("invalid graph JSON: {0}")]
     Json(String),
-    #[error("graph version {0} is not supported (expected {GRAPH_VERSION})")]
+    #[error("graph version {0} is not supported (this OpenInfer reads version {GRAPH_VERSION}): trace the model again with this version")]
     Version(u32),
     #[error("op {index}: {message}")]
     Op { index: usize, message: String },
@@ -93,6 +98,10 @@ pub struct Node {
     pub inputs: Vec<TensorId>,
     pub outputs: Vec<TensorId>,
     pub attrs: Vec<(String, AttrValue)>,
+    /// The module path the node was traced in; empty at the model's root.
+    pub scope: String,
+    /// The layer group; consecutive nodes with equal stage are one group.
+    pub stage: String,
 }
 
 /// A validated graph.
@@ -105,10 +114,25 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Parse and validate a version-1 graph.
+    /// Parse and validate a graph of the current version. The version is read first, so a graph
+    /// from another version is reported as such rather than as missing or unknown fields.
     pub fn from_json(text: &str) -> Result<Graph, GraphError> {
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        let Version { version } = serde_json::from_str(text).map_err(|e| GraphError::Json(e.to_string()))?;
+        if version != GRAPH_VERSION {
+            return Err(GraphError::Version(version));
+        }
         let raw: RawGraph = serde_json::from_str(text).map_err(|e| GraphError::Json(e.to_string()))?;
         build(raw)
+    }
+
+    /// `node 12 (linear_bf16 at layers.3.mlp.experts)`, for messages about node `n`.
+    pub fn describe_node(&self, n: usize) -> String {
+        let node = &self.nodes[n];
+        format!("node {n} ({})", node_label(&self.ops[node.op].name, &node.scope))
     }
 
     pub fn ops(&self) -> &[OpDecl] {
@@ -284,6 +308,7 @@ fn numel(shape: &[i64]) -> Option<i64> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGraph {
+    #[allow(dead_code)] // checked before parsing, by Graph::from_json
     version: u32,
     ops: Vec<RawOp>,
     tensors: Vec<RawTensor>,
@@ -340,6 +365,20 @@ struct RawNode {
     outputs: Vec<TensorId>,
     #[serde(default)]
     attrs: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    stage: String,
+}
+
+/// An op name and where it was traced: `linear_bf16 at layers.3.mlp.experts` (just the op name
+/// at the root).
+fn node_label(op: &str, scope: &str) -> String {
+    if scope.is_empty() {
+        op.to_owned()
+    } else {
+        format!("{op} at {scope}")
+    }
 }
 
 fn parse_dim(d: &RawDim) -> Result<Expr, ExprError> {
@@ -375,10 +414,6 @@ fn attr_value(v: &serde_json::Value) -> Option<AttrValue> {
 }
 
 fn build(raw: RawGraph) -> Result<Graph, GraphError> {
-    if raw.version != GRAPH_VERSION {
-        return Err(GraphError::Version(raw.version));
-    }
-
     // ops
     let mut ops = Vec::with_capacity(raw.ops.len());
     for (index, op) in raw.ops.into_iter().enumerate() {
@@ -509,7 +544,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             op: format!("#{}", n.op),
             message: format!("op index {} out of range ({} ops)", n.op, ops.len()),
         })?;
-        let err = |message: String| GraphError::Node { index, op: decl.name.clone(), message };
+        let err = |message: String| GraphError::Node { index, op: node_label(&decl.name, &n.scope), message };
         for (what, ids, declared) in [("input", &n.inputs, &decl.inputs), ("output", &n.outputs, &decl.outputs)] {
             if ids.len() != declared.len() {
                 return Err(err(format!("{} {what}s, the op declares {}", ids.len(), declared.len())));
@@ -556,7 +591,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             })
             .collect::<Result<_, _>>()?;
         decl.attrs.pack(attrs.iter().cloned()).map_err(|e| err(e.to_string()))?;
-        nodes.push(Node { op: n.op, inputs: n.inputs, outputs: n.outputs, attrs });
+        nodes.push(Node { op: n.op, inputs: n.inputs, outputs: n.outputs, attrs, scope: n.scope, stage: n.stage });
     }
 
     for (id, t) in tensors.iter().enumerate() {

@@ -76,22 +76,24 @@ impl CaptureSpec {
         self.validated_mask().map(|_| ()).map_err(TraceError::Spec)
     }
 
-    /// The bits of the categories to turn on: the named ones (every bit but GPU's for `None`),
-    /// plus [`trace::GPU`] when `gpu` asks for GPU timing.
+    /// The bits of the categories to turn on: the named ones (every bit but the GPU ones for
+    /// `None`), plus [`trace::GPU`] when `gpu` asks for GPU timing and [`trace::GPU_DETAIL`] when it
+    /// asks for layer or op detail.
     pub fn mask(&self) -> Result<u64, TraceError> {
         self.category_bits().map_err(TraceError::Spec)
     }
 
     fn category_bits(&self) -> Result<u64, String> {
         let named = match &self.categories {
-            None => !trace::GPU.mask(),
+            None => !(trace::GPU.mask() | trace::GPU_DETAIL.mask()),
             Some(names) => names.iter().try_fold(0, |mask, name| {
                 let bit = category_mask(name).map_err(|e| format!("categories: {name:?}: {e}"))?;
                 Ok::<_, String>(mask | bit)
             })?,
         };
         let gpu = if self.gpu >= GpuDetail::Step { trace::GPU.mask() } else { 0 };
-        Ok(named | gpu)
+        let detail = if self.gpu >= GpuDetail::Layer { trace::GPU_DETAIL.mask() } else { 0 };
+        Ok(named | gpu | detail)
     }
 
     pub(super) fn validated_mask(&self) -> Result<u64, String> {

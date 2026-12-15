@@ -183,7 +183,7 @@ fn capture_prepares_each_node_before_launching_the_bucket() {
     }
     let graph = Graph::from_json(
         &json!({
-            "version": 1,
+            "version": 2,
             "ops": [{"name": "counter", "source": source("counter"), "inputs": ["i32"], "outputs": ["i32"],
                      "attrs": [["start", "i32"]]}],
             "tensors": [
@@ -210,7 +210,7 @@ fn capture_prepares_each_node_before_launching_the_bucket() {
     let host = HostArena::reserve(1 << 16).unwrap();
     let t = |n| Bindings { t: Some(n), ..Default::default() };
     let build = |graph_buckets| {
-        let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets };
+        let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets, detail_groups: None };
         Executor::new(graph.clone(), vec![op.clone()], &dev, &host, cfg)
     };
     let mut exec = build(vec![t(1), t(2)]).unwrap();

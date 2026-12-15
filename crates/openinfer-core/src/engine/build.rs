@@ -13,7 +13,7 @@ use openinfer_api::prefix::{NamespaceKey, PrefixIndex};
 use openinfer_api::trace::Tracer;
 use openinfer_api::weights::WeightManifest;
 
-use super::device::ExecutorDevice;
+use super::device::{detail_groups, ExecutorDevice};
 use super::lower::NEXT_IDS;
 use super::sched::{CheckpointPolicy, Limits};
 use super::{Engine, EngineConfig};
@@ -25,6 +25,7 @@ use crate::device::{self, DeviceArena, HostArena, Stream};
 use crate::exec::{ExecConfig, ExecError, ExecPlan, Executor, Shared};
 use crate::graph::resolve_ops;
 use crate::ops::{Compiler, OpDef, OpError, OpRegistry};
+use crate::trace::GpuDetail;
 use crate::weights::{load, Checkpoint, LoadConfig, LoadReport, WeightError, WeightStore};
 
 /// Everything needed to build an engine on the calling thread (which becomes its device thread).
@@ -45,6 +46,9 @@ pub struct BuildConfig {
     pub prefix_cache: bool,
     pub checkpoint_policy: CheckpointPolicy,
     pub device: u32,
+    /// GPU timing detail to prepare (docs/design.md 7.8): `Step` always comes for free; `Layer`
+    /// or `Op` (from the startup capture spec) also captures a stamped graph per bucket.
+    pub gpu_timing: GpuDetail,
 }
 
 /// What was built (for `info()` and logs).
@@ -110,6 +114,7 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         prefix_cache,
         checkpoint_policy,
         device,
+        gpu_timing,
     } = cfg;
     let vocab_size = vocab_size(&graph, &checkpoint)?;
     let checkpoint = Checkpoint::open(&checkpoint).map_err(config_err)?;
@@ -121,7 +126,8 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         [1, 2, 4, 8, 16, 32, 64].into_iter().filter(|&n| n <= i64::from(max_rows.min(max_tokens))).collect()
     });
     let graph_buckets = buckets.into_iter().map(|n| Bindings { t: Some(n), b: Some(n), p: None }).collect();
-    let cfg = ExecConfig { max, input_slots: 1, graph_buckets };
+    let detail_groups = detail_groups(&graph, gpu_timing);
+    let cfg = ExecConfig { max, input_slots: 1, graph_buckets, detail_groups };
     let ops = compile_ops(&graph).map_err(device_err)?;
     device::select(device).map_err(device_err)?;
     let plan = ExecPlan::new(graph, ops, device, cfg, Some(&spec)).map_err(exec_err)?;
@@ -159,7 +165,7 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         checkpoints: checkpoint_policy,
     };
     let tracer = Tracer::new();
-    let device = ExecutorDevice::new(exec, tracer.clone()).map_err(config_err)?;
+    let device = ExecutorDevice::new(exec, tracer.clone(), gpu_timing).map_err(config_err)?;
     let engine = Engine::new(config, kv, device, tracer).map_err(config_err)?;
     let exec = engine.device().executor();
     let cache_groups = pools
@@ -306,7 +312,7 @@ mod tests {
     #[test]
     fn vocab_bound_comes_from_the_logits_used_to_sample() {
         let graph = json!({
-            "version": 1,
+            "version": 2,
             "ops": [{"name": "argmax_f32", "source": "argmax.cu", "inputs": ["f32"], "outputs": ["i32"], "attrs": []}],
             "tensors": [
                 {"id": 0, "kind": "input", "name": "scores", "dtype": "f32", "shape": ["B", 17]},

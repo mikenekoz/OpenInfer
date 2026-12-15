@@ -19,7 +19,7 @@ from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
 from .types import Attrs, ScalarType, check_dtype, f32, i32, i64
 from .weights import WeightExpr, WeightManifest, weight_manifest
 
-GRAPH_VERSION = 1
+GRAPH_VERSION = 2
 
 _state = threading.local()
 
@@ -306,7 +306,14 @@ class Module:
         raise NotImplementedError(f"{type(self).__name__}.forward")
 
     def __call__(self, *args, **kwargs):
-        return self.forward(*args, **kwargs)
+        b = _current()
+        if b is None:
+            return self.forward(*args, **kwargs)
+        b.scopes.append(b.module_path(self))
+        try:
+            return self.forward(*args, **kwargs)
+        finally:
+            b.scopes.pop()
 
     def named_parameters(self, prefix: str = ""):
         """(name, parameter) for every parameter in the tree, each once, in definition order."""
@@ -341,6 +348,71 @@ class ModuleList(Module):
         if not isinstance(m, Module):
             raise TypeError(f"ModuleList holds modules, got {m!r}")
         self._items.append(m)
+
+
+class _Scope:
+    __slots__ = ("_target", "_builder")
+
+    def __init__(self, target: str | Module):
+        self._target = target
+        self._builder: _Builder | None = None
+
+    def __enter__(self):
+        b = _current()
+        if b is not None:
+            if isinstance(self._target, Module):
+                path = b.module_path(self._target)
+            else:
+                cur = b.scopes[-1]
+                path = f"{cur}.{self._target}" if cur else self._target
+            b.scopes.append(path)
+            self._builder = b
+
+    def __exit__(self, *exc):
+        if self._builder is not None:
+            self._builder.scopes.pop()
+            self._builder = None
+
+
+def scope(x: str | Module):
+    """Push a trace scope: a relative name (`"embed"`) or a `Module` (for methods that do not
+    go through `__call__`). Does nothing outside `oi.trace`."""
+    if isinstance(x, str):
+        if not x or "" in x.split("."):
+            raise ValueError(f"scope name {x!r} must be non-empty with no leading, trailing, or empty segments")
+    elif not isinstance(x, Module):
+        raise TypeError(f"scope expects a str or Module, got {x!r}")
+    return _Scope(x)
+
+
+def _module_tree(root: Module) -> tuple[dict[int, set[str]], set[str], set[str]]:
+    """Index every Module under `root`: `id -> {paths}`, container paths, and ModuleList paths.
+    A container is the root or any module whose subtree contains a `ModuleList`."""
+    paths: dict[int, set[str]] = {}
+    containers: set[str] = {""}
+    module_lists: set[str] = set()
+
+    def visit(m: Module, path: str, on_path: set[int]) -> bool:
+        if id(m) in on_path:
+            return False
+        paths.setdefault(id(m), set()).add(path)
+        is_list = isinstance(m, ModuleList)
+        if is_list:
+            module_lists.add(path)
+        has_list = is_list
+        next_on_path = on_path | {id(m)}
+        items = enumerate(m._items) if is_list else vars(m).items()
+        for key, v in items:
+            if isinstance(v, Module):
+                child = f"{path}.{key}" if path else str(key)
+                if visit(v, child, next_on_path):
+                    has_list = True
+        if has_list:
+            containers.add(path)
+        return has_list
+
+    visit(root, "", set())
+    return paths, containers, module_lists
 
 
 def _param_names(root: Module) -> dict[int, str]:
@@ -396,17 +468,57 @@ def _walk(module: Module, prefix: str, seen: set[int], kind, path: tuple[int, ..
 
 
 class _Builder:
-    def __init__(self, param_names: dict[int, str], entry_names: dict[int, str]):
+    def __init__(
+        self,
+        param_names: dict[int, str],
+        entry_names: dict[int, str],
+        module_paths: dict[int, set[str]],
+        containers: set[str],
+        module_lists: set[str],
+        traced: Module,
+    ):
         self.ops: list[Op] = []
         self.op_index: dict[tuple, int] = {}
         self.tensors: list[dict] = []
         self.nodes: list[dict] = []
         self.param_names = param_names
         self.entry_names = entry_names
+        self.module_paths = module_paths
+        self.containers = containers
+        self.module_lists = module_lists
+        self.scopes: list[str] = [self.module_path(traced)]
+        self.stage_cache: dict[str, str] = {}
         self.params: dict[int, Tensor] = {}
         self.used: dict[str, Parameter] = {}
         self.inputs: dict[str, Tensor] = {}
         self.caches: dict[int, Tensor] = {}
+
+    def module_path(self, m: Module) -> str:
+        ps = self.module_paths.get(id(m))
+        if ps is None:
+            raise ValueError(f"module {m!r} is not part of the traced module")
+        if len(ps) > 1:
+            raise ValueError(f"module {m!r} is reachable by several paths: {sorted(ps)}")
+        return next(iter(ps))
+
+    def stage_of(self, path: str) -> str:
+        stage = self.stage_cache.get(path)
+        if stage is not None:
+            return stage
+        stage = self._compute_stage(path)
+        self.stage_cache[path] = stage
+        return stage
+
+    def _compute_stage(self, path: str) -> str:
+        if not path:
+            return ""
+        cur = ""
+        for seg in path.split("."):
+            nxt = f"{cur}.{seg}" if cur else seg
+            if cur in self.module_lists or nxt not in self.containers:
+                return nxt
+            cur = nxt
+        return cur
 
     def new_tensor(self, kind, shape, dtype, **extra) -> Tensor:
         t = Tensor(self, len(self.tensors), shape, dtype)
@@ -458,7 +570,14 @@ class _Builder:
             self.ops.append(op)
         elif self.ops[idx] is not op and self.ops[idx].decl_json() != op.decl_json():
             raise ValueError(f"op {op.name!r} from {op.source} is registered twice with different signatures")
-        node = {"op": idx, "inputs": [t.id for t in inputs], "outputs": [t.id for t in outputs]}
+        sc = self.scopes[-1]
+        node = {
+            "op": idx,
+            "inputs": [t.id for t in inputs],
+            "outputs": [t.id for t in outputs],
+            "scope": sc,
+            "stage": self.stage_of(sc),
+        }
         if attrs:
             node["attrs"] = attrs
         self.nodes.append(node)
@@ -602,7 +721,8 @@ def trace(
     entries = list(whole.named_cache_entries())
     cache = CacheSpec.build(entries, base_block_size) if entries else None
     names = _param_names(whole)
-    b = _Builder(names, {id(e): n for n, e in entries})
+    module_paths, containers, module_lists = _module_tree(whole)
+    b = _Builder(names, {id(e): n for n, e in entries}, module_paths, containers, module_lists, module)
     _state.builder = b
     try:
         if isinstance(inputs, StepInputs):

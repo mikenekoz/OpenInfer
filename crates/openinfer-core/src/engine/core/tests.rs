@@ -65,9 +65,14 @@ struct RefDevice {
     /// Tokens computed, padding excluded.
     tokens: usize,
     steps: usize,
+    gpu: GpuDetail,
 }
 
 impl Device for RefDevice {
+    fn gpu_timing(&self) -> GpuDetail {
+        self.gpu
+    }
+
     fn capabilities(&self) -> DeviceCapabilities {
         self.caps
     }
@@ -250,6 +255,7 @@ fn test_engine(
         tokens: 0,
         steps: 0,
         fail_after_writes: false,
+        gpu: GpuDetail::None,
     };
     Engine::new(cfg, kv, device, Tracer::new()).unwrap()
 }
@@ -1122,6 +1128,24 @@ fn captures_are_checked_against_the_engine() {
     let second = e.arm(&spec).unwrap();
     assert_eq!(second, first + 1);
     e.disarm(second).unwrap();
+    // layer and op detail: only the one prepared; an op engine does not answer layer captures
+    for (prepared, ok) in [
+        (GpuDetail::Step, [true, true, false, false]),
+        (GpuDetail::Layer, [true, true, true, false]),
+        (GpuDetail::Op, [true, true, false, true]),
+    ] {
+        e.device.gpu = prepared;
+        for (gpu, ok) in [GpuDetail::None, GpuDetail::Step, GpuDetail::Layer, GpuDetail::Op].into_iter().zip(ok) {
+            spec.gpu = gpu;
+            match e.arm(&spec) {
+                Ok(id) => {
+                    assert!(ok, "{gpu:?} on {prepared:?}");
+                    e.disarm(id).unwrap();
+                }
+                Err(err) => assert!(!ok && err.to_string().contains("not prepared"), "{gpu:?} on {prepared:?}: {err}"),
+            }
+        }
+    }
     std::fs::remove_file(&spec.path).unwrap();
     spec.path = std::env::temp_dir().join("openinfer-no-such-dir").join("t.json");
     assert!(matches!(e.arm(&spec), Err(EngineError::Trace(TraceError::Io { .. }))));

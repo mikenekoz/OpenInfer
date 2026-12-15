@@ -7,7 +7,7 @@ use openinfer_core::engine::{
     build_engine, BuildConfig, BuildError, BuildReport, CheckpointPolicy, Engine as CoreEngine, EngineError, Finish,
     NewRequest, Output, ReqId, Sampling,
 };
-use openinfer_core::trace::{CaptureSpec, CaptureState, TraceError};
+use openinfer_core::trace::{CaptureSpec, CaptureState, GpuDetail, TraceError};
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -114,6 +114,8 @@ impl Engine {
                 min_spacing: checkpoint_spacing,
             },
             device,
+            // the startup capture's detail is prepared; step always is
+            gpu_timing: trace.as_ref().map_or(GpuDetail::Step, |t| t.gpu.max(GpuDetail::Step)),
         };
         // detach runs on this same thread; only the Python handle leaves the closure.
         py.detach(move || {

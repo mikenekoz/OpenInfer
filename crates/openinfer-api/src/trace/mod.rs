@@ -115,6 +115,9 @@ pub static REQUEST: Category = Category::builtin("request", 5);
 /// GPU timing (stamps around device steps, clock calibrations). Not named in a capture's
 /// categories: the capture's GPU detail turns it on, since the device must prepare for it.
 pub static GPU: Category = Category::builtin("gpu", 6);
+/// GPU timing at the prepared layer or op detail (on with [`GPU`]). Like [`GPU`], turned on by
+/// the capture's `gpu` detail only; no site records under it.
+pub static GPU_DETAIL: Category = Category::builtin("gpu_detail", 7);
 
 /// Every built-in category a capture can name, in bit order ([`GPU`] is not one of them).
 pub static BUILTIN: [&Category; 6] = [&SERVER, &ENGINE, &SCHED, &KV, &EXEC, &REQUEST];
@@ -132,7 +135,7 @@ pub fn category_mask(name: &str) -> Result<u64, String> {
     if let Some(c) = BUILTIN.iter().find(|c| c.name == name) {
         return Ok(c.mask.load(Ordering::Relaxed));
     }
-    if name == GPU.name {
+    if name == GPU.name || name == GPU_DETAIL.name {
         return Err("GPU timing is chosen with the capture's `gpu` detail, not in categories".into());
     }
     if !name.contains('.') {
@@ -156,7 +159,7 @@ pub fn category_mask(name: &str) -> Result<u64, String> {
 
 /// The name of the category whose bit is `mask`, if one has it.
 pub fn category_name(mask: u64) -> Option<&'static str> {
-    if let Some(c) = BUILTIN.iter().chain([&&GPU]).find(|c| c.mask.load(Ordering::Relaxed) == mask) {
+    if let Some(c) = BUILTIN.iter().chain([&&GPU, &&GPU_DETAIL]).find(|c| c.mask.load(Ordering::Relaxed) == mask) {
         return Some(c.name);
     }
     let bit = mask.trailing_zeros();
@@ -191,6 +194,26 @@ pub struct Site {
     /// Argument names, in order.
     pub args: &'static [&'static str],
     pub kind: SiteKind,
+}
+
+/// A site whose name is known only at run time (a GPU span named after a layer or an op): one
+/// `static` site per distinct (category, name, argument names, kind) in the process, made on
+/// first use and never freed, so the number of distinct names bounds the memory. For setup, not
+/// for hot paths (it takes a lock).
+pub fn intern_site(
+    category: &'static Category,
+    name: &str,
+    args: &'static [&'static str],
+    kind: SiteKind,
+) -> &'static Site {
+    type Key = (&'static str, String, &'static [&'static str], u8);
+    static SITES: Mutex<Option<HashMap<Key, &'static Site>>> = Mutex::new(None);
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (category.name, name.to_owned(), args, kind as u8);
+    sites.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| {
+        let name: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        Box::leak(Box::new(Site::new(category, name, args, kind)))
+    })
 }
 
 impl Site {

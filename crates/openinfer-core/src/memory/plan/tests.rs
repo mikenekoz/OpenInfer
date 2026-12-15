@@ -54,7 +54,7 @@ impl G {
             {"name": "add_copy", "source": "/k/add.cu", "inputs": ["bf16", "bf16"], "outputs": ["bf16"], "attrs": []},
         ]);
         let g =
-            json!({"version": 1, "ops": ops, "tensors": self.tensors, "nodes": self.nodes, "outputs": self.outputs});
+            json!({"version": 2, "ops": ops, "tensors": self.tensors, "nodes": self.nodes, "outputs": self.outputs});
         Graph::from_json(&g.to_string()).unwrap()
     }
 }

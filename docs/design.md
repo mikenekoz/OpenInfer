@@ -762,8 +762,8 @@ oi.serve(graph, checkpoint, ..., trace=trace)
 |---|---|---|
 | `none` | 只有 CPU 时间线 | 0 |
 | `step` | 每步的 H2D、图、D2H 三段 | 图不变，图外多 4 个时间戳与一次 32 字节拷贝：实测每步 +21 μs（35B decode 上约 0.2%） |
-| `layer` | 图内每层（`stage`） | 噪声内（−0.5% ～ +0.3%） |
-| `op` | 图内每个节点 | decode B=1 +3.4%，B=16 +1.9%，B=64 +2.4%；2048 token prefill +0.3% |
+| `layer` | 图内每层（`stage`） | 35B decode B=1 每步 +38 μs（+0.38%） |
+| `op` | 图内每个节点 | 35B decode B=1 每步 +814 μs（+7.9%）；4B 原型 B=1 +3.4%，B=16 +1.9%，B=64 +2.4%，2048 token prefill +0.3% |
 
 - 输出：Chrome trace JSON（ui.perfetto.dev 打开），另有离线汇总（见下文“输出与汇总”）。
 - 保证：关闭的打点只做一次原子读与一次分支，参数不求值；trace 里没有 prompt、没有 token id；超过 `max_bytes` 时截断收尾，文件仍合法；缓冲满了丢弃并计数，不阻塞引擎。
@@ -803,7 +803,13 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - **`step`**：图外 4 个时间戳——H2D 前、H2D 后、图（或逐个发射）后、输出 D2H 后——随后把 32 字节的时间戳也拷进这个 slot 的锁页区。图本身不动，不打时间戳的步与现在逐字节相同。执行器接口：`StepInputs::submit_stamped()`（`submit()` 不变），`InFlight` 记下是否打了时间戳、走的是图还是逐个发射，`StepOutputs::stamps() -> Option<[u64; 4]>` 与 `used_graph()`；执行器不持有 `Tracer`。
 - **何时打**：内置类别 `gpu`（第 6 位），只由规格的 `gpu` 字段打开（`gpu >= step` 时采集打开这一位），不能写进 `categories`。`ExecutorDevice` 每步提交前读一次这一位，决定走 `submit_stamped` 还是 `submit`。`step` 级只要 32 字节、图不变，所以 `ExecutorDevice` 总是具备（`gpu_timing() = Step`），`oi.Trace` 的 `gpu` 默认为 `"step"`。
 - **事件**：命名轨道 `gpu stream 0` 上三段区间 `gpu.h2d`、`gpu.graph`（逐个发射的步叫 `gpu.eager`，区间含 CPU 的发射间隙）、`gpu.d2h`，参数 `step`（`ExecutorDevice` 自己的步号，也标在 `exec.submit` 上，用来对上 CPU 与 GPU）、`t`、`b`。时长直接用原始时间戳相减，三段首尾严格相接。在 `exec.read` 区间里写出。不画 flow 箭头（引擎只有一个在飞的步，GPU 区间就在 `exec.wait` 下方）。
-- **`layer` / `op`**：N 组节点用 N+1 个时间戳；`layer` 在相邻节点的 `stage` 变化处插入。启动时规格要求这两档，才为每个桶多录一张带时间戳的图；逐个发射的步按同样的分组插入。每一步用哪张图在 `submit` 时按窗口状态选定，记在 `InFlight` 上（窗口 id、粒度、时间戳布局），只在窗口边界切换。
+- `layer` / `op` 档在 `gpu.graph` 里嵌套：每层一个区间，名字是 `stage`（空的显示为 `root`），参数 `step`、`group`（组序号，汇总按执行顺序排，不解析名字）；`op` 档在层区间里再嵌套每个节点一个区间，名字是算子名，参数 `step`、`node`、`scope`（登记成标签）。按先外后内的顺序写出：只有一个节点的层，层区间与算子区间起止完全相同，查看器靠写出顺序定包含关系。各区间都从同一个起点加原始时间戳之差得出，首尾严格相接。区间名在启动时登记成 `static Site`，层与算子各一张表（参数格式不同），进程内按名字只登记一次。35B 的 `op` 档每步约 1070 个事件，录 100 步约 18 MB；每线程 16384 条的环足够。
+- **`layer` / `op`**（第 ④ 步，2026-12-15 与 Gemini Neon、Carbon 讨论后定）：一步的节点分成 N 组连续的节点，共 N + 3 个时间戳：H2D 前、N + 1 个组边界（第一个在 H2D 后、最后一个在 D2H 前）、D2H 后；`step` 级就是 N = 1（整张图一组），三档走同一条代码路径。没有节点的图仍是 4 个时间戳。
+  - 执行器不懂层与追踪：`ExecConfig::detail_groups` 给出每组起始的节点号（`layer` 由 `stage` 分段得出，`op` 是每个节点一组），`ExecPlan::new` 校验（从 0 开始、严格递增、不越界）。时间戳区按最多的个数分配（35B 的 `op` 档 1029 个，约 8 KiB，仍在计算 KV 池之前切出），每步只拷用到的那几个。
+  - 每个桶在录完普通图之后、同一轮里紧接着再录一张带内部 N − 1 个时间戳的图（`prepare` 只做一次）；首尾两个边界仍在图外。内部时间戳为 0 个时不另录。逐个发射的步、以及假后端手动重放图时，用同一个函数在节点之间插时间戳。
+  - 接口：`Stamps::{Step, Detail}` 与 `StepInputs::submit_stamped(stamps)`，没配置分组却要 `Detail` 时在发射前报错；`InFlight` 记下用的布局；`StepOutputs::stamps() -> Option<&[u64]>`。
+  - 启动能力：`BuildConfig::gpu_timing` 取启动时采集规格的 `gpu`（至少 `step`），`oi.Engine` / `oi.serve` 传入；`layer` / `op` 才计算分组、多录图。`Engine::arm` 只接受 `none`、`step` 与启动时准备的那一档：准备了 `op` 的引擎不回答 `layer`，因为 op 图里每层多出几十个时间戳，测出的层时间会偏大 3–7%。
+  - 每步选择：采集在 `gpu >= layer` 时另开内置位 `gpu_detail`（第 7 位，不能写进 `categories`）；`ExecutorDevice` 提交前同时读这一位与校准，决定 `Step` 还是 `Detail`，写出时用同一个决定。只在窗口边界切换。
 - **显存**：时间戳区接在设备输入区末尾（输入区本来就在计算 KV 池大小之前切出；只有一条 stream，设备上一份就够），设备输入区加 256 字节；主机侧每个 slot 的输出区也加 256 字节，保持 256 字节对齐。主机输入槽不变（不能把时间戳加在 `input_slot_bytes` 上：主机输入槽也按它切）。主机锁页区的总量改由 `ExecPlan::host_bytes()` 给出，`build.rs` 不再自己重算。
 - **发布原始区间**：图里两个相邻时间戳之间什么都不夹时约 0.67–0.70 μs（逐个发射时 2.1 μs），不减去这个常数——B=16 时 535 × 0.67 μs 已超过实际观测到的变慢幅度，减了反而失真。这些区间是 stream 上的区间，包含发射间隙与打点本身；拷贝与图在同一条 stream 上串行。
 - `finish` 等到这一步完成后，`ExecutorDevice` 读出这个 slot 的时间戳、换算、写进录制器，之后 slot 才能复用。当前引擎 `submit` 之后紧接着 `finish`，等待时间与 GPU 时间不能相加。
@@ -831,9 +837,11 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - 离线汇总：Rust 实现、Python 暴露，自己读 JSON，不依赖 trace_processor（它要在运行时下载一个约 20 MB 的二进制，在 CI、Colab 上不稳；用户仍可自行用它查询）。内容：步耗时 p50 / p99，CPU 各阶段，GPU stream 覆盖率（区间并集；不叫“利用率”），每层 / 每类算子的 GPU 时间，两种口径的 TTFT，TPOT，丢弃计数，校准误差；跨窗口边界的请求标为不完整。
 
 **图格式 v2**
-- 每个节点加 `scope`（从整个模型的根算起的模块路径，如 `layers.3.linear_attn.in_proj`）与 `stage`（层分组，如 `embed`、`layers.3`、`lm_head`），由 Python 的 tracer 填写；不经过 `Module.__call__` 的函数式调用（如 `dispatcher.dispatch`）与根参数（`lm_head`）显式标注；层与层之间的根级节点自成一组。
-- Rust 只在 `stage` 变化处插时间戳，不解析名字；执行报错时给出 `scope`。
-- `GRAPH_VERSION` 升到 2；读取时先只读版本号，旧图提示“请用当前版本重新 trace”（现在是先反序列化、后查版本，旧图会先因缺字段报错）。
+- 每个节点加 `scope`（从整个模型的根算起的模块路径，如 `layers.3.mlp.experts`）与 `stage`（层分组，如 `embed`、`layers.3`、`lm_head`），由 Python 的 tracer 填写。JSON 里两个字段可选（默认空串），手写的测试图只需改版本号。
+- `scope`：`Module.__call__` 把模块的路径压进 tracer 的作用域栈；不经过 `__call__` 的代码用 `with oi.scope(...)`：给字符串是相对当前作用域加一段，给模块是切到该模块的路径（`LocalDispatcher.dispatch` / `combine` 在方法里写 `with oi.scope(self):`，调用方不用改）。一个模块能从多条路径访问到、或不在模型树里却被调用时，进入时报错（与参数的规则一致）。
+- `stage`：从根往下走，只穿过“容器”（根，以及子树里含 ModuleList 的模块）；走进 ModuleList 的元素、普通子模块或 `oi.scope` 的那一段就停，停下的路径就是 `stage`；直接写在容器 `forward` 里、没标作用域的算子归容器自己（根为空串）。Qwen3.5 上得到 `embed`、`layers.0` … `layers.39`、`final_norm`、`lm_head`、`sample`（模型给 embedding、lm_head、采样各包一个 `oi.scope`）；视觉塔加文本塔的模型得到 `vision.patch_embed`、`vision.blocks.5`、`vision.merger`、`text.layers.3` 等；嵌套的 ModuleList（如专家列表）停在最外层的元素。
+- Rust 只按 `stage` 连续相等的段分组，不解析名字；报错统一写成 `node 12 (linear_bf16 at layers.3.mlp.experts)`（作用域为空时省掉 `at ...`），覆盖创建算子实例、绑定时的 workspace 检查、捕获与逐个发射。
+- `GRAPH_VERSION` 升到 2；读取时先只读版本号，旧图提示“请用当前版本重新 trace”（以前是先反序列化、后查版本，旧图会先因缺字段报错）。
 
 **验收与实施顺序**
 - 验收（2026-12-14 改用 Qwen3.5-35B-A3B：decode B=1 约 8.8 ms 一步，1% 即约 88 μs）：`examples/qwen3_5/trace_round.py` 跑预热后的 B=1 decode（普通 CUDA Graph），`steps=(16, 8)`、`gpu="step"`，对每个被录下的 `engine.step` 检查：
@@ -852,6 +860,12 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - 验收通过：100 轮的结构与时钟对齐检查全部通过；未解释时间中位 47.1 μs（0.46%），最大 0.56%，没有超过 1% 的轮；发射间隙中位 5.5 μs，唤醒间隙中位 8.9 μs；时钟误差 ±4.1 μs，窗口内两次校准（相隔约 1 s）的偏移只差 1.8 μs。
 - 开销：同一步交替打与不打时间戳（小模型，CUDA Graph 桶）各 2800 次，每步 23.6 → 44.7 μs，即 +21 μs（4 个图外时间戳 kernel 与一次 32 字节拷贝串在 stream 上）；35B 上约 0.2%。若要再省，可让时间戳 kernel 直接写进锁页的主机槽，省掉那次拷贝。
 - 时间线上看到的：`gpu.graph` 随上下文每个 token 增长约 11.4 μs（第 151 步 8.93 ms，第 250 步 10.07 ms），疑为 `paged_attention`（每（行，头）一个 block，B=1 时只有 16 个 block）；每步 H2D 30–37 μs（每个输入单独一次拷贝），D2H 约 13 μs。
+
+**第 ④ 步实测**（2026-12-15，RTX PRO 6000，Qwen3.5-35B-A3B，B=1 greedy decode，`steps=(150, 100)`，三档各跑一次，greedy 确定所以按步号对比，上下文长度一致）：
+- 三档的验收都通过：结构与时钟对齐 100/100，未解释时间中位 0.46%（step）、0.47%（layer）、0.44%（op），时钟误差 ±4.1 μs；层区间拼起来与 `gpu.graph` 的差中位为 0。
+- 开销：layer 档每步 +38 μs（+0.38%，图内 +29 μs，约 44 个时间戳 × 0.66 μs），op 档 +814 μs（+7.9%，图内 +612 μs；其余是每步写出约 1070 个事件的 CPU 时间）。每张带时间戳的图第一次重放多约 0.5 ms（图在首次发射时上传），只影响窗口里的第一步。
+- 每步 GPU 时间（第 151–250 步，中位 9.59 ms）：30 个 GDN 层合计 4.90 ms（每层约 163 μs，不随上下文变），10 个全注意力层 3.94 ms（每层约 394 μs，合计每多一个 token +11.6 μs），lm_head 0.68 ms（7.1%），采样 37 μs，embedding、gather、final_norm 合计约 11 μs。
+- 按算子：`linear_bf16` 29%（320 个），`paged_attention_bf16` 24.8%（10 个，每个约 252 μs，每 token +1.16 μs），`moe_gemm` 16%（80 个），lm_head 的 `linear_bf16_f32` 6.7%，`gated_delta_rule_bf16` 5.5%，其余每类不到 3.1%。第 ③ 步看到的图时间随上下文增长全部来自 `paged_attention`：它每（行，头）一个 block，B=1 时只有 16 个 block 串行扫完整个上下文，是下一步优化的首要目标（拆分上下文并行，即 flash-decoding 式的 split-K）。
 
 **原型实测**（2026-12-13，脚本原型：每个节点之后插一个时间戳 kernel，框架未改；正式实现完成后复测）：
 - decode B=1：linear（GEMV）占 GPU 时间 82%，带宽 1.2–1.4 TB/s，lm_head（248320×2560）单个 0.88 ms；主要受权重带宽限制，不是每个 kernel 的延迟。
@@ -1042,6 +1056,8 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 统一时间线追踪进入 M0 | 很多结论只能从时间线上读出来 |
 | GPU 计时用单线程 `%globaltimer` 时间戳 kernel，不用 CUDA event、不用 CUPTI | 图里每个 event 节点 +3 μs 且区间被放大 3 μs；时间戳 kernel 每个 +0.6 μs，逐层打点在噪声内；Colab 没有 CUDA 13 的 CUPTI |
 | GPU 时钟由设备线程在每个窗口开头与之后每秒校准一次，只用偏移换算；不做窗口首尾两点拟合 | 窗口由写出线程开关，设备线程看不到边界；在另一条 stream 上校准会排在正跑的步后面，误差到毫秒级；1 秒内漂移约 6.7 μs，与夹逼误差（±4 μs）同一量级 |
+| 节点作用域由 `Module.__call__` 压栈加显式 `oi.scope(...)` 记录，不沿 Python 调用栈推断 | 沿调用栈找 `self` 与显式标注配不到一起，只认 `self` 这个名字也脆弱；不经过 `__call__` 的方法在方法里写 `with oi.scope(self):` 即可 |
+| 准备了 `op` 档的引擎不回答 `layer` 档的采集 | op 图里每层多出几十个时间戳，测出的层时间偏大 3–7%，`layer` 档“开销在噪声内”的承诺就不成立；只准备一档也让每步的选择只需一个位 |
 | 追踪全程运行时开关，不做编译期去除 | 只发一个 wheel；关闭的打点 ≤ 2–3 ns，由基准守住 |
 | 每个引擎一个 `Tracer`，打点位置在调用处静态声明 | 并行测试、一个进程多个引擎时时间线互不混；组件不必另写打点清单 |
 | M0 输出 Chrome JSON，汇总自己读，采集只在启动时配置，不做 `/metrics` | 窗口有界，JSON 够用、测试里可直接读；不依赖 trace_processor 二进制；服务默认监听 0.0.0.0，运行中触发与指标都要先想清楚暴露面与契约 |

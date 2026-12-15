@@ -433,3 +433,280 @@ def test_example_memory_plan_uses_inplace_adds():
     d = mod.trace(mod.Config(layers=4), debug=True)
     outs = set(d.data["outputs"].values())
     assert not [i for _, _, i in d.memory_plan(T=64, B=4).inplace if i in outs]
+
+
+def test_node_scopes_and_stages_tiny():
+    g = tiny_graph()
+    assert g.data["version"] == 2
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
+        ("", ""),
+        ("layers.0", "layers.0"),
+        ("layers.1", "layers.1"),
+        ("", ""),
+    ]
+    g.validate()
+
+
+def test_scope_context_manager():
+    class Helper(oi.Module):
+        def __init__(self):
+            self.w = oi.Parameter([64], oi.bf16)
+
+        def run(self, x):
+            with oi.scope(self):
+                return rmsnorm(x, self.w, eps=1e-6, weight_offset_one=1)
+
+    class Block(oi.Module):
+        def __init__(self):
+            self.helper = Helper()
+            self.w = oi.Parameter([64], oi.bf16)
+
+        def forward(self, x):
+            with oi.scope("pre"):
+                x = rmsnorm(x, self.w, eps=1e-6, weight_offset_one=1)
+                with oi.scope("inner.step"):
+                    x = rmsnorm(x, self.w, eps=1e-6, weight_offset_one=1)
+            return self.helper.run(x)
+
+    class M(oi.Module):
+        def __init__(self):
+            self.layers = oi.ModuleList([Block()])
+
+        def forward(self, x):
+            with oi.scope("head"):
+                x = self.layers[0](x)
+                return argmax(x)
+
+    g = oi.trace(M(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    g.validate()
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
+        ("layers.0.pre", "layers.0"),
+        ("layers.0.pre.inner.step", "layers.0"),
+        ("layers.0.helper", "layers.0"),
+        ("head", "head"),
+    ]
+
+    class Plain(oi.Module):
+        def forward(self, x):
+            with oi.scope("a"):
+                with oi.scope(self):
+                    return x + 1
+
+    assert Plain()(2) == 3
+
+    for bad in ("", ".", ".a", "a.", "a..b"):
+        with pytest.raises(ValueError):
+            with oi.scope(bad):
+                pass
+    with pytest.raises(TypeError):
+        with oi.scope(123):
+            pass
+
+
+def test_stage_containers():
+    class Inner(oi.Module):
+        def __init__(self):
+            self.n = Norm(64)
+
+        def forward(self, x):
+            return self.n(x)
+
+    class PlainRoot(oi.Module):
+        def __init__(self):
+            self.a = Inner()
+            self.b = Norm(64)
+
+        def forward(self, x):
+            return argmax(self.b(self.a(x)))
+
+    g = oi.trace(PlainRoot(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    g.validate()
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
+        ("a.n", "a"),
+        ("b", "b"),
+        ("", ""),
+    ]
+
+    class MoE(oi.Module):
+        def __init__(self):
+            self.experts = oi.ModuleList([Norm(64), Norm(64)])
+
+        def forward(self, x):
+            for e in self.experts:
+                x = e(x)
+            return x
+
+    class OuterLayer(oi.Module):
+        def __init__(self):
+            self.mlp = MoE()
+
+        def forward(self, x):
+            return self.mlp(x)
+
+    class Nested(oi.Module):
+        def __init__(self):
+            self.layers = oi.ModuleList([OuterLayer(), OuterLayer()])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return argmax(x)
+
+    g = oi.trace(Nested(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    g.validate()
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
+        ("layers.0.mlp.experts.0", "layers.0"),
+        ("layers.0.mlp.experts.1", "layers.0"),
+        ("layers.1.mlp.experts.0", "layers.1"),
+        ("layers.1.mlp.experts.1", "layers.1"),
+        ("", ""),
+    ]
+
+    class Vision(oi.Module):
+        def __init__(self):
+            self.patch_embed = Norm(64)
+            self.blocks = oi.ModuleList([Norm(64), Norm(64)])
+            self.merger = Norm(64)
+            self.w = oi.Parameter([64], oi.bf16)
+
+        def forward(self, x):
+            x = self.patch_embed(x)
+            x = rmsnorm(x, self.w, eps=1e-6, weight_offset_one=1)
+            for b in self.blocks:
+                x = b(x)
+            return self.merger(x)
+
+    class Text(oi.Module):
+        def __init__(self):
+            self.layers = oi.ModuleList([Norm(64), Norm(64)])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    class TwoTower(oi.Module):
+        def __init__(self):
+            self.vision = Vision()
+            self.text = Text()
+
+        def forward(self, x):
+            return argmax(self.text(self.vision(x)))
+
+    g = oi.trace(TwoTower(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    g.validate()
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
+        ("vision.patch_embed", "vision.patch_embed"),
+        ("vision", "vision"),
+        ("vision.blocks.0", "vision.blocks.0"),
+        ("vision.blocks.1", "vision.blocks.1"),
+        ("vision.merger", "vision.merger"),
+        ("text.layers.0", "text.layers.0"),
+        ("text.layers.1", "text.layers.1"),
+        ("", ""),
+    ]
+
+
+def test_scope_errors_and_root_tracing():
+    class Shared(oi.Module):
+        def forward(self, x):
+            return argmax(x)
+
+    class TwoPaths(oi.Module):
+        def __init__(self, call_shared: bool):
+            self.a = self.b = Shared()
+            self.call_shared = call_shared
+
+        def forward(self, x):
+            return self.a(x) if self.call_shared else argmax(x)
+
+    g = oi.trace(TwoPaths(False), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [("", "")]
+
+    with pytest.raises(ValueError, match="several paths"):
+        oi.trace(TwoPaths(True), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+
+    stray = Shared()
+
+    class CallsStray(oi.Module):
+        def forward(self, x):
+            return stray(x)
+
+    with pytest.raises(ValueError, match="not part of"):
+        oi.trace(CallsStray(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+
+    class ScopesStray(oi.Module):
+        def forward(self, x):
+            with oi.scope(stray):
+                return argmax(x)
+
+    with pytest.raises(ValueError, match="not part of"):
+        oi.trace(ScopesStray(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+
+    class Sub(oi.Module):
+        def __init__(self):
+            self.norm = Norm(64)
+
+        def forward(self, x):
+            h = self.norm(x)
+            with oi.scope("extra"):
+                return argmax(h)
+
+    class Whole(oi.Module):
+        def __init__(self):
+            self.layers = oi.ModuleList([Sub(), Sub()])
+
+    w = Whole()
+    g = oi.trace(w.layers[1], inputs={"x": oi.Input([oi.T, 64], oi.bf16)}, root=w)
+    g.validate()
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
+        ("layers.1.norm", "layers.1"),
+        ("layers.1.extra", "layers.1"),
+    ]
+
+    with pytest.raises(ValueError, match="not part of"):
+        oi.trace(Norm(64), inputs={"x": oi.Input([oi.T, 64], oi.bf16)}, root=w)
+
+    class Cyclic(oi.Module):
+        def __init__(self):
+            self.norm = Norm(64)
+            self.norm.parent = self
+
+        def forward(self, x):
+            return argmax(self.norm(x))
+
+    g = oi.trace(Cyclic(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
+        ("norm", "norm"),
+        ("", ""),
+    ]
+
+
+def test_example_stages():
+    mod = load_example()
+    g = mod.trace(mod.Config(layers=4))
+    g.validate()
+    stages = [n["stage"] for n in g.data["nodes"]]
+    runs = [s for i, s in enumerate(stages) if i == 0 or s != stages[i - 1]]
+    assert runs == ["embed", "layers.0", "layers.1", "layers.2", "layers.3", "", "final_norm", "lm_head", "sample"]
+    unscoped_ops = [g.data["ops"][n["op"]]["name"] for n in g.data["nodes"] if n["stage"] == ""]
+    assert unscoped_ops == ["gather_rows_bf16"]
+
+    class DispatchTest(oi.Module):
+        def __init__(self):
+            self.dispatcher = mod.LocalDispatcher(4)
+
+        def forward(self, x, ids, weights):
+            rows, inv, offsets = self.dispatcher.dispatch(x, ids)
+            return {"out": self.dispatcher.combine(rows, inv, weights), "offsets": offsets}
+
+    dg = oi.trace(DispatchTest(), inputs={
+        "x": oi.Input([oi.T, 64], oi.bf16),
+        "ids": oi.Input([oi.T, 2], oi.i32),
+        "weights": oi.Input([oi.T, 2], oi.f32),
+    })
+    dg.validate()
+    assert [(n["scope"], n["stage"]) for n in dg.data["nodes"]] == [
+        ("dispatcher", "dispatcher"),
+        ("dispatcher", "dispatcher"),
+    ]

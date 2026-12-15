@@ -425,14 +425,16 @@ impl<D: Device> Engine<D> {
         &self.tracer
     }
 
-    /// Arm a capture. Fails while the last one is armed or open, or if `spec` asks for more GPU
-    /// detail than the device prepared at startup.
+    /// Arm a capture. Fails while the last one is armed or open, or if `spec` asks for layer or op
+    /// GPU detail other than the one the device prepared at startup (an engine prepared for op
+    /// detail does not answer layer captures: its stamps would inflate the layer times).
     pub fn arm(&mut self, spec: &CaptureSpec) -> Result<CaptureId, EngineError> {
         if let Some(c) = self.capture.as_ref().filter(|c| c.state() != CaptureState::Closed) {
             return Err(TraceError::Unavailable(format!("capture {} is {:?}", c.id(), c.state())).into());
         }
         let prepared = self.device.gpu_timing();
-        if spec.gpu > prepared {
+        let step = spec.gpu == GpuDetail::Step && prepared >= GpuDetail::Step;
+        if !(spec.gpu == GpuDetail::None || step || spec.gpu == prepared) {
             return Err(TraceError::Unavailable(format!(
                 "GPU detail {:?} was not prepared at startup (this engine has {prepared:?})",
                 spec.gpu

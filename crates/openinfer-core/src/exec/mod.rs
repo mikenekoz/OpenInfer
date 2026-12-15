@@ -21,12 +21,16 @@
 //! with one launch; any other step launches node by node. Padding a batch up to a bucket is
 //! the caller's job ([`Executor::bucket_for`]): only it knows what a filler request is.
 //!
-//! GPU timestamps (tracing, docs/design.md 7.8): [`StepInputs::submit_stamped`] brackets the
-//! input copies, the graph (or the node launches) and the output copies with writes of the GPU's
-//! nanosecond timer, and copies the [`STEP_STAMPS`] raw values into the step's host output slot
-//! ([`StepOutputs::stamps`]). The stamp area sits after the device input slot and after every host
-//! output slot, so it is planned with them. [`Executor::calibrate`] relates the GPU timer to a CPU
-//! clock. The executor holds no tracer: what to stamp and how to report it is the caller's.
+//! GPU timestamps (tracing, docs/design.md 7.8): [`StepInputs::submit_stamped`] writes the GPU's
+//! nanosecond timer before the input copies, at the group boundaries of the nodes, and after the
+//! output copies, and copies the raw values into the step's host output slot
+//! ([`StepOutputs::stamps`]). [`Stamps::Step`] treats the whole graph as one group
+//! ([`STEP_STAMPS`] stamps); [`Stamps::Detail`] uses [`ExecConfig::detail_groups`]: N groups take
+//! N + 3 stamps, and each bucket gets a second captured graph with the N - 1 inner stamps in it
+//! (the first and last group boundaries stay outside, as for `Step`). The stamp area sits after
+//! the device input slot and after every host output slot, so it is planned with them.
+//! [`Executor::calibrate`] relates the GPU timer to a CPU clock. The executor holds no tracer and
+//! knows nothing of layers: what to stamp and how to report it is the caller's.
 //!
 //! Several executors (a replay graph and the main graph, later a vision encoder) can share one
 //! stream ([`Executor::with_stream`]): their steps then run in submission order with no CPU wait
@@ -51,12 +55,19 @@ use crate::memory::{plan_activations, ActivationPlan, PlanError};
 use crate::ops::{OpDef, OpError, OpInstance};
 use crate::weights::{WeightError, WeightStore};
 
-/// Timestamps of a stamped step: before the input copies, after them, after the graph (or the
-/// node launches), after the output copies.
+/// Timestamps of a [`Stamps::Step`] step: before the input copies, after them, after the graph
+/// (or the node launches), after the output copies. A [`Stamps::Detail`] step has one more per
+/// inner group boundary.
 pub const STEP_STAMPS: usize = 4;
-/// The stamp area at the end of the device input area and of every host output slot.
-const STAMP_AREA: u64 = DEFAULT_ALIGN;
-const _: () = assert!(STEP_STAMPS as u64 * 8 <= STAMP_AREA);
+
+/// Which timestamps a step takes ([`StepInputs::submit_stamped`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamps {
+    /// The whole graph as one group: [`STEP_STAMPS`] stamps.
+    Step,
+    /// One group per entry of [`ExecConfig::detail_groups`]: N groups, N + 3 stamps.
+    Detail,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
@@ -90,6 +101,9 @@ pub enum ExecError {
     Stopped(String),
     #[error("capturing the CUDA graph of bucket {bucket:?}: {message}")]
     Capture { bucket: Bindings, message: String },
+    /// A node failed; `node` describes it ([`Graph::describe_node`]).
+    #[error("{node}: {message}")]
+    Node { node: String, message: String },
 }
 
 pub struct ExecConfig {
@@ -100,6 +114,10 @@ pub struct ExecConfig {
     /// Steps to capture as CUDA Graphs, each a full set of symbol values within `max`
     /// (decode buckets are T = B = 1, 2, 4, ...). Duplicates are ignored.
     pub graph_buckets: Vec<Bindings>,
+    /// GPU timing groups for [`Stamps::Detail`]: the node where each group starts, from 0 and
+    /// strictly increasing (empty for a graph without nodes). `None`: steps take at most
+    /// [`Stamps::Step`], and no stamped graphs are captured.
+    pub detail_groups: Option<Vec<usize>>,
 }
 
 /// How many steps ran each way.
@@ -133,8 +151,10 @@ pub struct ExecPlan {
     inputs: Vec<Entry>,
     input_slot_bytes: u64,
     outputs: Vec<Entry>,
-    /// Including the stamp area, which starts at `output_slot_bytes - STAMP_AREA`.
+    /// Including the stamp area, which starts at `output_slot_bytes - stamp_area`.
     output_slot_bytes: u64,
+    /// Room for the most stamps a step can take, 256-byte aligned.
+    stamp_area: u64,
 }
 
 impl ExecPlan {
@@ -179,8 +199,10 @@ impl ExecPlan {
         // the shapes, so the addresses are left null; a cache part as a one-unit pool)
         let mut instances = Vec::with_capacity(graph.nodes().len());
         let mut ws_bytes = Vec::with_capacity(graph.nodes().len());
-        for node in graph.nodes() {
-            let inst = ops[node.op].instantiate(device, node.attrs.iter().cloned())?;
+        for (n, node) in graph.nodes().iter().enumerate() {
+            let inst = ops[node.op]
+                .instantiate(device, node.attrs.iter().cloned())
+                .map_err(|e| ExecError::Node { node: graph.describe_node(n), message: e.to_string() })?;
             let max_inputs: Vec<TensorDesc> = node
                 .inputs
                 .iter()
@@ -210,8 +232,34 @@ impl ExecPlan {
             output_slot_bytes = offset + max_bytes(id)?;
             outputs.push(Entry { name: name.clone(), id, offset });
         }
-        let output_slot_bytes = align_up(output_slot_bytes) + STAMP_AREA;
-        Ok(Self { graph, cfg, instances, ws_bytes, plan, inputs, input_slot_bytes, outputs, output_slot_bytes })
+        let stamps = match &cfg.detail_groups {
+            None => STEP_STAMPS,
+            Some(starts) => {
+                let nodes = graph.nodes().len();
+                let ordered = starts.windows(2).all(|w| w[0] < w[1]);
+                let valid = if nodes == 0 { starts.is_empty() } else { starts.first() == Some(&0) && ordered };
+                if !valid || starts.last().is_some_and(|&s| s >= nodes) {
+                    return Err(ExecError::Config(format!(
+                        "detail_groups must start at node 0 and increase strictly within the {nodes} nodes, got {starts:?}"
+                    )));
+                }
+                STEP_STAMPS + starts.len().saturating_sub(1)
+            }
+        };
+        let stamp_area = align_up(stamps as u64 * 8);
+        let output_slot_bytes = align_up(output_slot_bytes) + stamp_area;
+        Ok(Self {
+            graph,
+            cfg,
+            instances,
+            ws_bytes,
+            plan,
+            inputs,
+            input_slot_bytes,
+            outputs,
+            output_slot_bytes,
+            stamp_area,
+        })
     }
 
     pub fn graph(&self) -> &Graph {
@@ -225,7 +273,7 @@ impl ExecPlan {
 
     /// Bytes of the device input area: one input slot and the stamp area.
     pub fn input_bytes(&self) -> u64 {
-        self.input_slot_bytes + STAMP_AREA
+        self.input_slot_bytes + self.stamp_area
     }
 
     /// Pinned host bytes [`Executor::bind`] carves: K input slots and K output slots, plus room
@@ -270,6 +318,9 @@ struct Bucket {
     /// The launches the graph holds; replayed by hand where graphs record nothing.
     launches: Vec<Launch>,
     graph: CudaGraph,
+    /// The same launches with the inner detail stamps; `None` without detail groups or when
+    /// there is no inner boundary (one group: the plain graph serves).
+    stamped: Option<CudaGraph>,
 }
 
 /// Where a tensor's memory is.
@@ -297,7 +348,7 @@ struct InFlight {
     seq: u64,
     /// Shapes of every tensor in that step.
     shapes: Vec<Vec<i64>>,
-    stamped: bool,
+    stamps: Option<Stamps>,
     /// Replayed from a captured bucket (else launched node by node).
     graph: bool,
 }
@@ -328,6 +379,9 @@ pub struct Executor {
     output_slot_bytes: u64,
     /// The stamp area: an address in the device input area.
     dev_stamps: u64,
+    stamp_area: u64,
+    /// [`ExecConfig::detail_groups`]: inner stamps go before the starts of groups 1...
+    detail_groups: Option<Vec<usize>>,
     inputs: Vec<Entry>,
     outputs: Vec<Entry>,
     slots: Vec<Option<InFlight>>,
@@ -393,8 +447,18 @@ impl Executor {
     /// least [`ExecPlan::activation_bytes`] and [`ExecPlan::input_bytes`]; executors sharing
     /// them must share `stream` too, so their steps never overlap.
     pub fn bind(plan: ExecPlan, host: &Arc<HostArena>, shared: Shared) -> Result<Self, ExecError> {
-        let ExecPlan { graph, cfg, instances, ws_bytes, plan, inputs, input_slot_bytes, outputs, output_slot_bytes } =
-            plan;
+        let ExecPlan {
+            graph,
+            cfg,
+            instances,
+            ws_bytes,
+            plan,
+            inputs,
+            input_slot_bytes,
+            outputs,
+            output_slot_bytes,
+            stamp_area,
+        } = plan;
         let Shared { weights, activations, inputs: dev_inputs, caches, stream } = shared;
         let short = |what: &str, have: Option<&DeviceRegion>, need: u64| {
             let len = have.map_or(0, DeviceRegion::len);
@@ -405,7 +469,7 @@ impl Executor {
             }
         };
         short("activation", activations.as_ref(), plan.size)?;
-        short("input", dev_inputs.as_ref(), input_slot_bytes + STAMP_AREA)?;
+        short("input", dev_inputs.as_ref(), input_slot_bytes + stamp_area)?;
         weights.check(&graph)?;
         let mut cache_of = HashMap::new();
         match &caches {
@@ -435,10 +499,13 @@ impl Executor {
                     .collect::<Result<_, _>>()?;
                 let need = instances[n].workspace_bytes(&descs);
                 if need > ws_bytes[n] {
-                    return Err(ExecError::Config(format!(
-                        "node {n}: needs {need} bytes of workspace with the real cache pools, {} were planned",
-                        ws_bytes[n]
-                    )));
+                    return Err(ExecError::Node {
+                        node: graph.describe_node(n),
+                        message: format!(
+                            "needs {need} bytes of workspace with the real cache pools, {} were planned",
+                            ws_bytes[n]
+                        ),
+                    });
                 }
             }
         }
@@ -486,6 +553,8 @@ impl Executor {
             input_slot_bytes,
             output_slot_bytes,
             dev_stamps,
+            stamp_area,
+            detail_groups: cfg.detail_groups,
             inputs,
             outputs,
             slots: (0..cfg.input_slots).map(|_| None).collect(),
@@ -509,8 +578,7 @@ impl Executor {
             self.plan.check(&self.graph, &shapes)?;
             let launches = self.launches(&step, &shapes)?;
             let fail = |message: String| ExecError::Capture { bucket: step, message };
-            let node_error =
-                |n: usize, why: String| fail(format!("node {n} ({}): {why}", self.instances[n].def().name()));
+            let node_error = |n: usize, why: String| fail(format!("{}: {why}", self.graph.describe_node(n)));
 
             for l in &launches {
                 let bytes = self.workspaces[l.node].as_ref().map_or(0, DeviceRegion::len);
@@ -519,32 +587,25 @@ impl Executor {
                     .map_err(|e| node_error(l.node, e.to_string()))?;
             }
 
-            self.stream.begin_capture()?;
-            for l in &launches {
-                let r = unsafe {
-                    self.instances[l.node].launch(
-                        &l.inputs,
-                        &mut l.outputs.clone(),
-                        self.workspaces[l.node].as_ref(),
-                        &self.stream,
-                    )
-                };
-                let broken = matches!(self.stream.capture_status(), Ok(CaptureStatus::Invalidated));
-                if r.is_err() || broken {
+            let capture = |inner: &[usize]| -> Result<CudaGraph, ExecError> {
+                self.stream.begin_capture()?;
+                let captured = self.enqueue(&launches, inner, || match self.stream.capture_status() {
+                    Ok(CaptureStatus::Invalidated) => Err("oi_run did something that cannot be captured: it may only \
+                        enqueue work on its stream (no synchronization, allocation or blocking copy)"
+                        .into()),
+                    _ => Ok(()),
+                });
+                if let Err((n, why)) = captured {
                     let _ = self.stream.end_capture(); // leave capture mode; the graph is unusable
-                    let why = match r {
-                        Err(e) => e.to_string(),
-                        Ok(()) => {
-                            "oi_run did something that cannot be captured: it may only enqueue work on its stream \
-                                   (no synchronization, allocation or blocking copy)"
-                                .into()
-                        }
-                    };
-                    return Err(node_error(l.node, why));
+                    return Err(node_error(n, why));
                 }
-            }
-            let graph = self.stream.end_capture().map_err(|e| fail(e.to_string()))?;
-            self.buckets.push(Bucket { step, launches, graph });
+                self.stream.end_capture().map_err(|e| fail(e.to_string()))
+            };
+            // the plain graph, then, prepared for the same shapes, the one with the inner stamps
+            let graph = capture(&[])?;
+            let inner = self.inner(Some(Stamps::Detail));
+            let stamped = if inner.is_empty() { None } else { Some(capture(inner)?) };
+            self.buckets.push(Bucket { step, launches, graph, stamped });
         }
         Ok(())
     }
@@ -560,6 +621,12 @@ impl Executor {
             })
         };
         self.buckets.iter().map(|b| b.step).find(fits)
+    }
+
+    /// [`ExecConfig::detail_groups`]: whether, and with which groups, steps can take
+    /// [`Stamps::Detail`].
+    pub fn detail_groups(&self) -> Option<&[usize]> {
+        self.detail_groups.as_deref()
     }
 
     /// The captured buckets, smallest first.
@@ -582,8 +649,22 @@ impl Executor {
             .collect()
     }
 
-    fn run(&self, launches: &[Launch]) -> Result<(), ExecError> {
+    /// Enqueue the launches in order. Inner stamp `2 + j` goes right before node `inner[j]`, the
+    /// start of detail group `j + 1`. `after` runs after each launch (capturing checks that the
+    /// capture still holds). Fails with the node and why.
+    fn enqueue(
+        &self,
+        launches: &[Launch],
+        inner: &[usize],
+        mut after: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), (usize, String)> {
+        let mut next = 0;
         for l in launches {
+            if inner.get(next) == Some(&l.node) {
+                unsafe { self.stream.stamp(self.dev_stamps + 8 * (2 + next) as u64) }
+                    .map_err(|e| (l.node, e.to_string()))?;
+                next += 1;
+            }
             // addresses come from the plan, shapes were checked against it
             unsafe {
                 self.instances[l.node].launch(
@@ -591,10 +672,18 @@ impl Executor {
                     &mut l.outputs.clone(),
                     self.workspaces[l.node].as_ref(),
                     &self.stream,
-                )?
-            };
+                )
+            }
+            .map_err(|e| (l.node, e.to_string()))?;
+            after().map_err(|why| (l.node, why))?;
         }
         Ok(())
+    }
+
+    /// Launch node by node (eager steps, and replaying a bucket where graphs record nothing).
+    fn run(&self, launches: &[Launch], inner: &[usize]) -> Result<(), ExecError> {
+        self.enqueue(launches, inner, || Ok(()))
+            .map_err(|(n, message)| ExecError::Node { node: self.graph.describe_node(n), message })
     }
 
     pub fn graph(&self) -> &Graph {
@@ -649,7 +738,7 @@ impl Executor {
         }
         self.events[ticket.slot].synchronize()?;
         let done = self.slots[ticket.slot].take().expect("checked above");
-        Ok(StepOutputs { exec: self, slot: ticket.slot, shapes: done.shapes, stamped: done.stamped, graph: done.graph })
+        Ok(StepOutputs { exec: self, slot: ticket.slot, shapes: done.shapes, stamps: done.stamps, graph: done.graph })
     }
 
     /// Read the GPU timer against `now` (a CPU clock in ns) `samples` times and keep the reading
@@ -666,7 +755,7 @@ impl Executor {
         }
         // with nothing in flight, slot 0's host stamp area is free
         let host = self.host_outputs.as_ref().expect("output slots always hold the stamp area");
-        let host_stamp = host.as_ptr() as u64 + self.output_slot_bytes - STAMP_AREA;
+        let host_stamp = host.as_ptr() as u64 + self.output_slot_bytes - self.stamp_area;
         let mut best: Option<ClockSample> = None;
         for _ in 0..samples.max(1) {
             let before = now();
@@ -727,11 +816,31 @@ impl Executor {
         Ok(())
     }
 
-    /// Enqueue a step; returns whether it replays a captured bucket.
-    fn launch(&mut self, slot: usize, step: &Bindings, shapes: &[Vec<i64>], stamped: bool) -> Result<bool, ExecError> {
+    /// The inner boundaries a step with `stamps` takes: those of the detail groups, or none.
+    fn inner(&self, stamps: Option<Stamps>) -> &[usize] {
+        match stamps {
+            Some(Stamps::Detail) => {
+                self.detail_groups.as_deref().and_then(|starts| starts.get(1..)).unwrap_or_default()
+            }
+            _ => &[],
+        }
+    }
+
+    /// Enqueue a step; returns whether it replays a captured bucket. Stamps: 0 before the input
+    /// copies, 1 after them (group 0 starts), 2.. at the inner group boundaries, then one after
+    /// the graph and one after the output copies.
+    fn launch(
+        &mut self,
+        slot: usize,
+        step: &Bindings,
+        shapes: &[Vec<i64>],
+        stamps: Option<Stamps>,
+    ) -> Result<bool, ExecError> {
         let host_in = self.host_inputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.input_slot_bytes;
         let host_out =
             self.host_outputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.output_slot_bytes;
+        let stamped = stamps.is_some();
+        let inner = self.inner(stamps);
         self.stamp(stamped, 0)?;
         for e in &self.inputs {
             let d = self.desc(e.id, step, shapes)?;
@@ -745,21 +854,22 @@ impl Executor {
         let graph = match self.buckets.iter().find(|b| b.step == *step) {
             Some(b) => {
                 // the bucket's descriptors were built from these same bindings
-                unsafe { b.graph.launch(&self.stream)? };
+                let g =
+                    if inner.is_empty() { &b.graph } else { b.stamped.as_ref().expect("captured with detail groups") };
+                unsafe { g.launch(&self.stream)? };
                 if !GRAPHS_RECORD_WORK {
-                    self.run(&b.launches)?;
+                    self.run(&b.launches, inner)?;
                 }
-                self.stats.graph_steps += 1;
                 true
             }
             None => {
                 let launches = self.launches(step, shapes)?;
-                self.run(&launches)?;
-                self.stats.eager_steps += 1;
+                self.run(&launches, inner)?;
                 false
             }
         };
-        self.stamp(stamped, 2)?;
+        let n = inner.len();
+        self.stamp(stamped, n + 2)?;
         for e in &self.outputs {
             let d = self.desc(e.id, step, shapes)?;
             if !is_contiguous(&d) {
@@ -773,11 +883,18 @@ impl Executor {
             }
         }
         if stamped {
-            self.stamp(true, 3)?;
-            let host_stamps = host_out + self.output_slot_bytes - STAMP_AREA;
-            unsafe { self.stream.copy_async(host_stamps, self.dev_stamps, STEP_STAMPS as u64 * 8)? };
+            self.stamp(true, n + 3)?;
+            // only the stamps this step took
+            let host_stamps = host_out + self.output_slot_bytes - self.stamp_area;
+            let bytes = (STEP_STAMPS + n) as u64 * 8;
+            unsafe { self.stream.copy_async(host_stamps, self.dev_stamps, bytes)? };
         }
         self.events[slot].record(&self.stream)?;
+        if graph {
+            self.stats.graph_steps += 1;
+        } else {
+            self.stats.eager_steps += 1;
+        }
         Ok(graph)
     }
 }
@@ -843,23 +960,28 @@ impl StepInputs<'_> {
 
     /// Copy the inputs to the device and launch the step. Does not wait for it.
     pub fn submit(self) -> Result<Ticket, ExecError> {
-        self.submit_with(false)
+        self.submit_with(None)
     }
 
-    /// Like [`StepInputs::submit`], with GPU timestamps around the input copies, the graph and the
-    /// output copies ([`StepOutputs::stamps`]).
-    pub fn submit_stamped(self) -> Result<Ticket, ExecError> {
-        self.submit_with(true)
+    /// Like [`StepInputs::submit`], with GPU timestamps ([`StepOutputs::stamps`]): around the
+    /// input copies, the graph and the output copies, and with [`Stamps::Detail`] also at the
+    /// detail group boundaries (an executor without detail groups refuses those, launching
+    /// nothing).
+    pub fn submit_stamped(self, stamps: Stamps) -> Result<Ticket, ExecError> {
+        if stamps == Stamps::Detail && self.exec.detail_groups.is_none() {
+            return Err(ExecError::Config("detail stamps need ExecConfig::detail_groups".into()));
+        }
+        self.submit_with(Some(stamps))
     }
 
-    fn submit_with(self, stamped: bool) -> Result<Ticket, ExecError> {
+    fn submit_with(self, stamps: Option<Stamps>) -> Result<Ticket, ExecError> {
         let missing: Vec<&str> =
             self.exec.inputs.iter().zip(&self.set).filter(|(_, s)| !**s).map(|(e, _)| e.name.as_str()).collect();
         if !missing.is_empty() {
             return Err(ExecError::Input { name: missing.join(", "), message: "not set".into() });
         }
         let exec = self.exec;
-        let graph = match exec.launch(self.slot, &self.step, &self.shapes, stamped) {
+        let graph = match exec.launch(self.slot, &self.step, &self.shapes, stamps) {
             Ok(graph) => graph,
             Err(e) => {
                 // work may already be queued with this slot: stop rather than run on in a state
@@ -869,7 +991,7 @@ impl StepInputs<'_> {
             }
         };
         let seq = exec.seq;
-        exec.slots[self.slot] = Some(InFlight { seq, shapes: self.shapes, stamped, graph });
+        exec.slots[self.slot] = Some(InFlight { seq, shapes: self.shapes, stamps, graph });
         exec.seq += 1;
         Ok(Ticket { slot: self.slot, seq })
     }
@@ -880,22 +1002,22 @@ pub struct StepOutputs<'a> {
     exec: &'a Executor,
     slot: usize,
     shapes: Vec<Vec<i64>>,
-    stamped: bool,
+    stamps: Option<Stamps>,
     graph: bool,
 }
 
 impl StepOutputs<'_> {
-    /// The raw GPU timer values of a stamped step (see [`STEP_STAMPS`]); `None` if it was
-    /// submitted without stamps.
-    pub fn stamps(&self) -> Option<[u64; STEP_STAMPS]> {
-        if !self.stamped {
-            return None;
-        }
+    /// The raw GPU timer values of a stamped step: [`STEP_STAMPS`] of them, plus one per inner
+    /// group boundary with [`Stamps::Detail`] (see [`StepInputs::submit_stamped`]); `None` if it
+    /// was submitted without stamps.
+    pub fn stamps(&self) -> Option<&[u64]> {
+        let stamps = self.stamps?;
+        let count = STEP_STAMPS + self.exec.inner(Some(stamps)).len();
         let host = self.exec.host_outputs.as_ref().expect("output slots always hold the stamp area");
-        let at = ((self.slot as u64 + 1) * self.exec.output_slot_bytes - STAMP_AREA) as usize;
-        // SAFETY: the step's event completed, so the stamp copy into this slot is done
-        let bytes = unsafe { &host.as_slice()[at..at + STEP_STAMPS * 8] };
-        Some(std::array::from_fn(|i| u64::from_ne_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())))
+        let at = ((self.slot as u64 + 1) * self.exec.output_slot_bytes - self.exec.stamp_area) as usize;
+        // SAFETY: the step's event completed, so the stamp copy into this slot is done; slots and
+        // the stamp area are 256-byte aligned, so the u64s are too
+        Some(unsafe { std::slice::from_raw_parts(host.as_slice()[at..].as_ptr().cast::<u64>(), count) })
     }
 
     /// Whether the step replayed a captured bucket (else its nodes were launched one by one).
