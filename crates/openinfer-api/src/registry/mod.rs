@@ -360,7 +360,7 @@ impl<'de, S: SlotKind> Deserialize<'de> for Slot<S> {
     }
 }
 
-/// The type-erased node a [`Slot`] holds. Internal: the implementation may reshape it.
+/// The type-erased node a [`Slot`] holds.
 trait Configured<S: SlotKind>: Send + Sync {
     fn component(&self) -> &'static str;
     /// The parameters (no `"component"` key), defaults included.
