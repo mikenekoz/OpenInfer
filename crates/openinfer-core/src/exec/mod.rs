@@ -21,6 +21,13 @@
 //! with one launch; any other step launches node by node. Padding a batch up to a bucket is
 //! the caller's job ([`Executor::bucket_for`]): only it knows what a filler request is.
 //!
+//! GPU timestamps (tracing, docs/design.md 7.8): [`StepInputs::submit_stamped`] brackets the
+//! input copies, the graph (or the node launches) and the output copies with writes of the GPU's
+//! nanosecond timer, and copies the [`STEP_STAMPS`] raw values into the step's host output slot
+//! ([`StepOutputs::stamps`]). The stamp area sits after the device input slot and after every host
+//! output slot, so it is planned with them. [`Executor::calibrate`] relates the GPU timer to a CPU
+//! clock. The executor holds no tracer: what to stamp and how to report it is the caller's.
+//!
 //! Several executors (a replay graph and the main graph, later a vision encoder) can share one
 //! stream ([`Executor::with_stream`]): their steps then run in submission order with no CPU wait
 //! between them, and their cache tensors are ordered by the stream.
@@ -43,6 +50,13 @@ use crate::device::{
 use crate::memory::{plan_activations, ActivationPlan, PlanError};
 use crate::ops::{OpDef, OpError, OpInstance};
 use crate::weights::{WeightError, WeightStore};
+
+/// Timestamps of a stamped step: before the input copies, after them, after the graph (or the
+/// node launches), after the output copies.
+pub const STEP_STAMPS: usize = 4;
+/// The stamp area at the end of the device input area and of every host output slot.
+const STAMP_AREA: u64 = DEFAULT_ALIGN;
+const _: () = assert!(STEP_STAMPS as u64 * 8 <= STAMP_AREA);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
@@ -102,7 +116,7 @@ pub struct Shared {
     pub weights: Arc<WeightStore>,
     /// At least [`ExecPlan::activation_bytes`].
     pub activations: Option<DeviceRegion>,
-    /// The device input area: at least [`ExecPlan::input_bytes`].
+    /// The device input area (with the stamp area): at least [`ExecPlan::input_bytes`].
     pub inputs: Option<DeviceRegion>,
     pub caches: Option<Arc<CachePools>>,
     pub stream: Rc<Stream>,
@@ -119,6 +133,7 @@ pub struct ExecPlan {
     inputs: Vec<Entry>,
     input_slot_bytes: u64,
     outputs: Vec<Entry>,
+    /// Including the stamp area, which starts at `output_slot_bytes - STAMP_AREA`.
     output_slot_bytes: u64,
 }
 
@@ -195,7 +210,7 @@ impl ExecPlan {
             output_slot_bytes = offset + max_bytes(id)?;
             outputs.push(Entry { name: name.clone(), id, offset });
         }
-        let output_slot_bytes = align_up(output_slot_bytes);
+        let output_slot_bytes = align_up(output_slot_bytes) + STAMP_AREA;
         Ok(Self { graph, cfg, instances, ws_bytes, plan, inputs, input_slot_bytes, outputs, output_slot_bytes })
     }
 
@@ -208,9 +223,37 @@ impl ExecPlan {
         self.plan.size
     }
 
-    /// Bytes of the device input area.
+    /// Bytes of the device input area: one input slot and the stamp area.
     pub fn input_bytes(&self) -> u64 {
-        self.input_slot_bytes
+        self.input_slot_bytes + STAMP_AREA
+    }
+
+    /// Pinned host bytes [`Executor::bind`] carves: K input slots and K output slots, plus room
+    /// to align each region.
+    pub fn host_bytes(&self) -> Result<u64, ExecError> {
+        let k = self.cfg.input_slots as u64;
+        k.checked_mul(self.input_slot_bytes)
+            .zip(k.checked_mul(self.output_slot_bytes))
+            .and_then(|(i, o)| i.checked_add(o)?.checked_add(2 * DEFAULT_ALIGN))
+            .ok_or_else(|| ExecError::Config("host staging exceeds u64 bytes".into()))
+    }
+}
+
+/// One reading of the GPU timer against a CPU clock ([`Executor::calibrate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockSample {
+    /// The CPU clock halfway between the two reads around the stamp.
+    pub cpu_ns: u64,
+    /// The GPU timer.
+    pub gpu_ns: u64,
+    /// Half the bracket: the GPU stamp ran within `cpu_ns ± half_width_ns`.
+    pub half_width_ns: u64,
+}
+
+impl ClockSample {
+    /// GPU timer minus CPU clock: subtract it from a GPU time to get a CPU time.
+    pub fn offset_ns(&self) -> i64 {
+        (i128::from(self.gpu_ns) - i128::from(self.cpu_ns)) as i64
     }
 }
 
@@ -254,6 +297,9 @@ struct InFlight {
     seq: u64,
     /// Shapes of every tensor in that step.
     shapes: Vec<Vec<i64>>,
+    stamped: bool,
+    /// Replayed from a captured bucket (else launched node by node).
+    graph: bool,
 }
 
 /// A submitted step, to pass to [`Executor::finish`].
@@ -280,6 +326,8 @@ pub struct Executor {
     host_outputs: Option<HostRegion>,
     input_slot_bytes: u64,
     output_slot_bytes: u64,
+    /// The stamp area: an address in the device input area.
+    dev_stamps: u64,
     inputs: Vec<Entry>,
     outputs: Vec<Entry>,
     slots: Vec<Option<InFlight>>,
@@ -357,7 +405,7 @@ impl Executor {
             }
         };
         short("activation", activations.as_ref(), plan.size)?;
-        short("input", dev_inputs.as_ref(), input_slot_bytes)?;
+        short("input", dev_inputs.as_ref(), input_slot_bytes + STAMP_AREA)?;
         weights.check(&graph)?;
         let mut cache_of = HashMap::new();
         match &caches {
@@ -416,6 +464,11 @@ impl Executor {
         let host_inputs = carve_host(host, k * input_slot_bytes)?;
         let host_outputs = carve_host(host, k * output_slot_bytes)?;
         let events = (0..cfg.input_slots).map(|_| Event::new(false)).collect::<Result<_, _>>()?;
+        let dev_stamps = dev_inputs.as_ref().expect("checked above").ptr() + input_slot_bytes;
+        // The first stamp in the process loads the kernel, which a capture cannot contain: stamp
+        // once now, before capturing, and fail here if the kernel does not load.
+        unsafe { stream.stamp(dev_stamps)? };
+        stream.synchronize()?;
 
         let mut exec = Self {
             graph,
@@ -432,6 +485,7 @@ impl Executor {
             host_outputs,
             input_slot_bytes,
             output_slot_bytes,
+            dev_stamps,
             inputs,
             outputs,
             slots: (0..cfg.input_slots).map(|_| None).collect(),
@@ -595,7 +649,41 @@ impl Executor {
         }
         self.events[ticket.slot].synchronize()?;
         let done = self.slots[ticket.slot].take().expect("checked above");
-        Ok(StepOutputs { exec: self, slot: ticket.slot, shapes: done.shapes })
+        Ok(StepOutputs { exec: self, slot: ticket.slot, shapes: done.shapes, stamped: done.stamped, graph: done.graph })
+    }
+
+    /// Read the GPU timer against `now` (a CPU clock in ns) `samples` times and keep the reading
+    /// with the narrowest bracket: each sample reads `now`, stamps, waits for the stream and reads
+    /// `now` again. Copying a stamp back to the host happens outside the bracket (it would make
+    /// the midpoint late), and only for a sample narrower than the best so far. Needs an idle
+    /// executor: no step in flight.
+    pub fn calibrate(&mut self, samples: usize, now: impl Fn() -> u64) -> Result<ClockSample, ExecError> {
+        if let Some(why) = &self.stopped {
+            return Err(ExecError::Stopped(why.clone()));
+        }
+        if self.slots.iter().any(Option::is_some) {
+            return Err(ExecError::Config("calibrate needs an idle executor: finish the steps in flight".into()));
+        }
+        // with nothing in flight, slot 0's host stamp area is free
+        let host = self.host_outputs.as_ref().expect("output slots always hold the stamp area");
+        let host_stamp = host.as_ptr() as u64 + self.output_slot_bytes - STAMP_AREA;
+        let mut best: Option<ClockSample> = None;
+        for _ in 0..samples.max(1) {
+            let before = now();
+            unsafe { self.stream.stamp(self.dev_stamps)? };
+            self.stream.synchronize()?;
+            let after = now();
+            let half_width_ns = after.saturating_sub(before) / 2;
+            if best.is_some_and(|b| b.half_width_ns <= half_width_ns) {
+                continue;
+            }
+            unsafe { self.stream.copy_async(host_stamp, self.dev_stamps, 8)? };
+            self.stream.synchronize()?;
+            // SAFETY: the copy completed and nothing else uses the stamp area while idle
+            let gpu_ns = unsafe { (host_stamp as *const u64).read() };
+            best = Some(ClockSample { cpu_ns: before + half_width_ns, gpu_ns, half_width_ns });
+        }
+        Ok(best.expect("at least one sample"))
     }
 
     /// The descriptor of tensor `id` in a step. Addresses do not depend on the step, so the
@@ -629,10 +717,22 @@ impl Executor {
         })
     }
 
-    fn launch(&mut self, slot: usize, step: &Bindings, shapes: &[Vec<i64>]) -> Result<(), ExecError> {
+    /// Stamp `i` of a stamped step.
+    fn stamp(&self, stamped: bool, i: usize) -> Result<(), ExecError> {
+        if stamped {
+            // the stamp area belongs to the step being launched: earlier steps' copies of it are
+            // queued ahead on the same stream
+            unsafe { self.stream.stamp(self.dev_stamps + 8 * i as u64)? };
+        }
+        Ok(())
+    }
+
+    /// Enqueue a step; returns whether it replays a captured bucket.
+    fn launch(&mut self, slot: usize, step: &Bindings, shapes: &[Vec<i64>], stamped: bool) -> Result<bool, ExecError> {
         let host_in = self.host_inputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.input_slot_bytes;
         let host_out =
             self.host_outputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.output_slot_bytes;
+        self.stamp(stamped, 0)?;
         for e in &self.inputs {
             let d = self.desc(e.id, step, shapes)?;
             // empty tensors may sit at address 0 (no region was carved): never copy them
@@ -641,7 +741,8 @@ impl Executor {
                 unsafe { self.stream.copy_async(d.data(), host_in + e.offset, d.storage_bytes())? };
             }
         }
-        match self.buckets.iter().find(|b| b.step == *step) {
+        self.stamp(stamped, 1)?;
+        let graph = match self.buckets.iter().find(|b| b.step == *step) {
             Some(b) => {
                 // the bucket's descriptors were built from these same bindings
                 unsafe { b.graph.launch(&self.stream)? };
@@ -649,13 +750,16 @@ impl Executor {
                     self.run(&b.launches)?;
                 }
                 self.stats.graph_steps += 1;
+                true
             }
             None => {
                 let launches = self.launches(step, shapes)?;
                 self.run(&launches)?;
                 self.stats.eager_steps += 1;
+                false
             }
-        }
+        };
+        self.stamp(stamped, 2)?;
         for e in &self.outputs {
             let d = self.desc(e.id, step, shapes)?;
             if !is_contiguous(&d) {
@@ -668,8 +772,13 @@ impl Executor {
                 unsafe { self.stream.copy_async(host_out + e.offset, d.data(), d.storage_bytes())? };
             }
         }
+        if stamped {
+            self.stamp(true, 3)?;
+            let host_stamps = host_out + self.output_slot_bytes - STAMP_AREA;
+            unsafe { self.stream.copy_async(host_stamps, self.dev_stamps, STEP_STAMPS as u64 * 8)? };
+        }
         self.events[slot].record(&self.stream)?;
-        Ok(())
+        Ok(graph)
     }
 }
 
@@ -734,20 +843,33 @@ impl StepInputs<'_> {
 
     /// Copy the inputs to the device and launch the step. Does not wait for it.
     pub fn submit(self) -> Result<Ticket, ExecError> {
+        self.submit_with(false)
+    }
+
+    /// Like [`StepInputs::submit`], with GPU timestamps around the input copies, the graph and the
+    /// output copies ([`StepOutputs::stamps`]).
+    pub fn submit_stamped(self) -> Result<Ticket, ExecError> {
+        self.submit_with(true)
+    }
+
+    fn submit_with(self, stamped: bool) -> Result<Ticket, ExecError> {
         let missing: Vec<&str> =
             self.exec.inputs.iter().zip(&self.set).filter(|(_, s)| !**s).map(|(e, _)| e.name.as_str()).collect();
         if !missing.is_empty() {
             return Err(ExecError::Input { name: missing.join(", "), message: "not set".into() });
         }
         let exec = self.exec;
-        if let Err(e) = exec.launch(self.slot, &self.step, &self.shapes) {
-            // work may already be queued with this slot: stop rather than run on in a state
-            // nobody has checked
-            exec.stopped = Some(e.to_string());
-            return Err(e);
-        }
+        let graph = match exec.launch(self.slot, &self.step, &self.shapes, stamped) {
+            Ok(graph) => graph,
+            Err(e) => {
+                // work may already be queued with this slot: stop rather than run on in a state
+                // nobody has checked
+                exec.stopped = Some(e.to_string());
+                return Err(e);
+            }
+        };
         let seq = exec.seq;
-        exec.slots[self.slot] = Some(InFlight { seq, shapes: self.shapes });
+        exec.slots[self.slot] = Some(InFlight { seq, shapes: self.shapes, stamped, graph });
         exec.seq += 1;
         Ok(Ticket { slot: self.slot, seq })
     }
@@ -758,9 +880,29 @@ pub struct StepOutputs<'a> {
     exec: &'a Executor,
     slot: usize,
     shapes: Vec<Vec<i64>>,
+    stamped: bool,
+    graph: bool,
 }
 
 impl StepOutputs<'_> {
+    /// The raw GPU timer values of a stamped step (see [`STEP_STAMPS`]); `None` if it was
+    /// submitted without stamps.
+    pub fn stamps(&self) -> Option<[u64; STEP_STAMPS]> {
+        if !self.stamped {
+            return None;
+        }
+        let host = self.exec.host_outputs.as_ref().expect("output slots always hold the stamp area");
+        let at = ((self.slot as u64 + 1) * self.exec.output_slot_bytes - STAMP_AREA) as usize;
+        // SAFETY: the step's event completed, so the stamp copy into this slot is done
+        let bytes = unsafe { &host.as_slice()[at..at + STEP_STAMPS * 8] };
+        Some(std::array::from_fn(|i| u64::from_ne_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())))
+    }
+
+    /// Whether the step replayed a captured bucket (else its nodes were launched one by one).
+    pub fn used_graph(&self) -> bool {
+        self.graph
+    }
+
     /// An output's shape in this step.
     pub fn shape(&self, name: &str) -> Result<&[i64], ExecError> {
         Ok(&self.shapes[self.entry(name)?.id])

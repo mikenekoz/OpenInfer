@@ -50,6 +50,15 @@ impl Stream {
         backend::memcpy_async(dst, src, bytes, self.raw)
     }
 
+    /// Enqueue a write of the GPU's nanosecond timer to `dst` (8 bytes of device memory), in
+    /// stream order. The first stamp in the process loads the kernel: make it outside a capture.
+    ///
+    /// # Safety
+    /// `dst` must stay valid until the write has run, and nothing else may use it meanwhile.
+    pub unsafe fn stamp(&self, dst: u64) -> Result<()> {
+        backend::stamp(dst, self.raw)
+    }
+
     /// Work submitted to this stream after this call waits for `event`'s last record.
     pub fn wait(&self, event: &Event) -> Result<()> {
         unsafe { backend::stream_wait_event(self.raw, event.raw) }

@@ -337,7 +337,8 @@ fn executor_drops_with_steps_in_flight() {
     let compiler = Compiler::detect().unwrap().with_cache_dir(cache);
     let ops = resolve_ops(&graph, &mut OpRegistry::new(), &compiler).unwrap();
     let dev = DeviceArena::with_capacity(0, 128 << 20).unwrap();
-    let host = HostArena::reserve(64 << 20).unwrap();
+    // two 16 MiB input slots and two 16 MiB output slots, plus their stamp areas
+    let host = HostArena::reserve(65 << 20).unwrap();
     let mut exec = Executor::new(
         graph,
         ops,
@@ -408,6 +409,51 @@ fn graphs_match_eager_steps() {
     assert_eq!(run(&mut graphs, &ids), run(&mut eager, &ids));
     let stats = graphs.stats();
     assert_eq!((stats.graph_steps, stats.eager_steps), (2, 1));
+}
+
+/// GPU timestamps around a step (tracing): stamped steps give the same bytes as plain ones,
+/// graph and node by node; the stamps are ordered, and a calibration maps them into the CPU
+/// interval the step ran in.
+#[test]
+fn stamped_steps_match_plain_ones() {
+    use openinfer_api::graph::Bindings;
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+    use std::time::Instant;
+
+    let t = |t: i64| Bindings { t: Some(t), ..Default::default() };
+    let mut gpu = Gpu::new();
+    let graph = model_graph();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let cfg = ExecConfig { max: t(64), input_slots: 2, graph_buckets: vec![t(4)] };
+    let mut exec = Executor::new(graph, ops, &gpu.dev, &gpu.host, cfg).unwrap();
+    fill_weights(&gpu, &exec);
+    let origin = Instant::now();
+    let now = || origin.elapsed().as_nanos() as u64;
+    let clock = exec.calibrate(16, now).unwrap();
+    assert!(clock.half_width_ns < 50_000, "{clock:?}");
+
+    for ids in [vec![3, 999, 0, 42], vec![7, 500, 1, 2, 9]] {
+        let mut outputs = Vec::new();
+        for stamped in [false, true] {
+            let before = now();
+            let mut step = exec.begin(t(ids.len() as i64)).unwrap();
+            step.set("ids", &ids).unwrap();
+            let ticket = if stamped { step.submit_stamped() } else { step.submit() }.unwrap();
+            let out = exec.finish(ticket).unwrap();
+            let after = now();
+            assert_eq!(out.used_graph(), ids.len() == 4);
+            outputs.push(["hidden", "mlp", "next"].map(|name| out.bytes(name).unwrap().to_vec()));
+            let Some(stamps) = out.stamps() else { continue };
+            assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stamps:?}");
+            for s in stamps {
+                let cpu = (i128::from(s) - i128::from(clock.offset_ns())) as u64;
+                let slack = clock.half_width_ns + 2_000;
+                assert!(cpu + slack >= before && cpu <= after + slack, "{cpu} not in {before}..{after} ({clock:?})");
+            }
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
 }
 
 /// An op that synchronizes in oi_run breaks the capture; the error names the node.

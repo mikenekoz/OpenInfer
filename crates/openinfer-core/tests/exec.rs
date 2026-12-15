@@ -245,11 +245,139 @@ fn executor_device_keeps_extra_outputs_from_the_last_step() {
 }
 
 fn executor_device(g: Value) -> Result<ExecutorDevice, EngineError> {
+    executor_device_traced(g, openinfer_api::trace::Tracer::new())
+}
+
+fn executor_device_traced(g: Value, tracer: openinfer_api::trace::Tracer) -> Result<ExecutorDevice, EngineError> {
     let graph = Graph::from_json(&g.to_string()).unwrap();
     let arena = DeviceArena::with_capacity(0, 16384).unwrap();
     let host = HostArena::reserve(16384).unwrap();
     let cfg = ExecConfig { max: Bindings { t: Some(4), b: Some(4), p: None }, input_slots: 1, graph_buckets: vec![] };
-    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), openinfer_api::trace::Tracer::new())
+    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), tracer)
+}
+
+#[test]
+fn stamped_steps_carry_gpu_times() {
+    use openinfer_core::device::backend::FAKE_TIMER_EPOCH;
+    use std::time::Instant;
+
+    let mut exec = executor_with_buckets(graph(outputs()), 2, vec![t(4)]);
+    let origin = Instant::now();
+    let now = || origin.elapsed().as_nanos() as u64;
+    let clock = exec.calibrate(16, now).unwrap();
+    // the fake GPU timer starts far from the CPU clock, like %globaltimer
+    assert!(clock.offset_ns() > (FAKE_TIMER_EPOCH / 2) as i64);
+
+    let submit = |exec: &mut Executor, x: &[f32], stamped: bool| {
+        let mut step = exec.begin(t(x.len() as i64)).unwrap();
+        step.set("x", x).unwrap();
+        if stamped { step.submit_stamped() } else { step.submit() }.unwrap()
+    };
+    // a stamped and a plain step in flight together, in both slots (the slot stride keeps the
+    // outputs and the stamp areas apart and aligned)
+    let (xa, xb) = ([1.0f32, 2.0, 3.0, 4.0], [5.0f32, 6.0, 7.0]);
+    let before = now();
+    let a = submit(&mut exec, &xa, true);
+    let b = submit(&mut exec, &xb, false);
+    assert!(matches!(exec.calibrate(1, now), Err(ExecError::Config(m)) if m.contains("idle")));
+    let out = exec.finish(a).unwrap();
+    let after = now();
+    assert_eq!(out.get::<f32>("y").unwrap(), expected(&xa).0);
+    assert!(out.used_graph());
+    let stamps = out.stamps().unwrap();
+    assert!(stamps.windows(2).all(|w| w[0] <= w[1]), "{stamps:?}");
+    for s in stamps {
+        let cpu = (i128::from(s) - i128::from(clock.offset_ns())) as u64;
+        assert!(
+            cpu + clock.half_width_ns >= before && cpu <= after + clock.half_width_ns,
+            "{cpu} not in {before}..{after}"
+        );
+    }
+    let out = exec.finish(b).unwrap();
+    assert_eq!(out.get::<f32>("z").unwrap(), expected(&xb).1);
+    assert_eq!(out.stamps(), None);
+    assert!(!out.used_graph());
+    // the same step stamped and plain gives the same outputs
+    let c = submit(&mut exec, &xb, true);
+    let out = exec.finish(c).unwrap();
+    assert_eq!(out.get::<f32>("z").unwrap(), expected(&xb).1);
+    assert!(out.stamps().is_some() && !out.used_graph());
+}
+
+#[test]
+fn executor_device_stamps_steps_in_calibrated_windows() {
+    use openinfer_api::trace::{self, Arg, Tracer};
+    use openinfer_core::engine::Device;
+
+    let g = json!({
+        "version": 1, "ops": [], "nodes": [],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 1, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}
+        ],
+        "outputs": {"oi.next_ids": 1}
+    });
+    let tracer = Tracer::new();
+    let mut device = executor_device_traced(g, tracer.clone()).unwrap();
+    assert_eq!(device.gpu_timing(), openinfer_core::trace::GpuDetail::Step);
+    let step = Lowered {
+        bindings: Bindings { t: Some(2), b: Some(1), p: None },
+        inputs: vec![
+            ("oi.token_ids".into(), HostInput::I32(vec![7, 8])),
+            ("oi.seq_lens".into(), HostInput::I32(vec![2])),
+        ],
+    };
+    // (name, step arg) of what was recorded since the last call
+    let recorded = || {
+        let mut names = Vec::new();
+        tracer.drain(|_, r| {
+            let step = r.args().find(|(k, _)| *k == "step").map(|(_, v)| v);
+            names.push((
+                r.site.name,
+                step.map(|v| match v {
+                    Arg::U64(v) => v,
+                    other => panic!("step is {other:?}"),
+                }),
+            ));
+        });
+        names
+    };
+    let gpu_step = |n| vec![("gpu.h2d", Some(n)), ("gpu.eager", Some(n)), ("gpu.d2h", Some(n))];
+    let on = trace::GPU.mask() | trace::EXEC.mask();
+
+    // GPU timing off: nothing to calibrate, nothing stamped
+    tracer.set_mask(trace::EXEC.mask());
+    device.prepare_trace().unwrap();
+    device.run(&step).unwrap();
+    assert!(recorded().iter().all(|(name, _)| name.starts_with("exec.")));
+
+    // a window: calibrate once before its first round, then stamp every step
+    tracer.set_mask(on);
+    device.prepare_trace().unwrap();
+    device.run(&step).unwrap();
+    device.prepare_trace().unwrap(); // same window, within a second: no new calibration
+    device.run(&step).unwrap();
+    let gpu: Vec<_> = recorded().into_iter().filter(|(name, _)| name.starts_with("gpu.")).collect();
+    let mut want = vec![("gpu.calibrate", None), ("gpu.clock", None)];
+    want.extend(gpu_step(2));
+    want.extend(gpu_step(3));
+    assert_eq!(gpu, want);
+
+    // the next window right after (two captures back to back) calibrates again
+    tracer.set_mask(0);
+    tracer.set_mask(on);
+    device.prepare_trace().unwrap();
+    device.run(&step).unwrap();
+    let gpu: Vec<_> = recorded().into_iter().filter(|(name, _)| name.starts_with("gpu.")).collect();
+    let mut want = vec![("gpu.calibrate", None), ("gpu.clock", None)];
+    want.extend(gpu_step(4));
+    assert_eq!(gpu, want);
+
+    // a window that opened during the round (no calibration for it yet): not stamped
+    tracer.set_mask(0);
+    tracer.set_mask(on);
+    device.run(&step).unwrap();
+    assert!(recorded().iter().all(|(name, _)| !name.starts_with("gpu.")));
 }
 
 /// Echo the inputs to exercise the sampler ABI without a sampling kernel.

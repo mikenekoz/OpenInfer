@@ -279,6 +279,16 @@ mod imp {
     pub unsafe fn graph_exec_destroy(exec: RawGraphExec) -> Result<()> {
         check("cudaGraphExecDestroy", sys::oirt_graph_exec_destroy(exec))
     }
+
+    /// Enqueue a write of the GPU's nanosecond timer (`%globaltimer`) to `dst`. The first call in
+    /// the process loads the kernel, so it must not be made inside a capture.
+    ///
+    /// # Safety
+    /// `dst` must be 8 bytes of device memory that stay valid until the write has run; `s` a live
+    /// stream.
+    pub unsafe fn stamp(dst: u64, s: RawStream) -> Result<()> {
+        check("oirt_stamp", sys::oirt_stamp(dst as *mut c_void, s))
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -517,6 +527,23 @@ mod imp {
     /// # Safety
     /// Same as the CUDA version.
     pub unsafe fn graph_exec_destroy(_exec: RawGraphExec) -> Result<()> {
+        Ok(())
+    }
+
+    /// Where the fake GPU timer starts: far from the CPU clock's values, like `%globaltimer`
+    /// (which counts from about the Unix epoch), so sign and underflow mistakes in clock
+    /// conversion show up without a GPU.
+    pub const FAKE_TIMER_EPOCH: u64 = 1_000_000_000_000_000_000;
+
+    /// Writes the fake GPU timer at once: [`FAKE_TIMER_EPOCH`] plus the nanoseconds since the
+    /// first call.
+    ///
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn stamp(dst: u64, _s: RawStream) -> Result<()> {
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let ns = ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+        (dst as *mut u64).write_unaligned(FAKE_TIMER_EPOCH + ns);
         Ok(())
     }
 }

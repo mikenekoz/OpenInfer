@@ -1,7 +1,6 @@
 use std::cell::Cell;
 
 use super::*;
-use crate::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
 
 fn collect(tracer: &Tracer) -> Vec<(ThreadInfo, Record)> {
     let mut out = Vec::new();
@@ -134,6 +133,9 @@ fn categories_by_name() {
     assert!(named.trailing_zeros() >= 8);
     assert_eq!(category_name(named), Some("acme.storage"));
     assert_eq!(category_name(ENGINE.mask()), Some("engine"));
+    // the gpu category has a name but is turned on by GPU detail, not by naming it
+    assert_eq!(category_name(GPU.mask()), Some("gpu"));
+    assert!(category_mask("gpu").unwrap_err().contains("`gpu` detail"));
     let tracer = Tracer::new();
     tracer.set_mask(named);
     trace_instant!(tracer, STORAGE, "read", bytes = 4096u64);
@@ -172,4 +174,16 @@ fn a_first_record_does_not_wait_for_a_drain() {
         finished.recv_timeout(std::time::Duration::from_secs(5)).expect("a first record waited for the drain");
     });
     assert_eq!(collect(&tracer).len(), 1, "the new thread's record waits for the next drain");
+}
+
+#[test]
+fn each_turn_on_is_a_new_window() {
+    let tracer = Tracer::new();
+    tracer.set_mask(ENGINE.mask());
+    let first = tracer.window();
+    assert_eq!(tracer.window(), first);
+    tracer.set_mask(0); // turning off is no new window
+    assert_eq!(tracer.window(), first);
+    tracer.set_mask(ENGINE.mask());
+    assert_eq!(tracer.window(), first + 1);
 }

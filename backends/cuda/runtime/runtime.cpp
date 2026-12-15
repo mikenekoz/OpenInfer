@@ -4,9 +4,37 @@
 #include <cuda_runtime.h>
 
 #include <cstring>
+#include <mutex>
 
 namespace {
 inline int32_t rc(cudaError_t e) { return static_cast<int32_t>(e); }
+
+// The timestamp kernel as PTX, so the shim needs no nvcc. sm_80 is the framework's minimum
+// architecture; the driver compiles the PTX for the actual GPU when the library is loaded.
+const char kStampPtx[] = R"(
+.version 7.0
+.target sm_80
+.address_size 64
+.visible .entry oi_stamp(.param .u64 dst) {
+  .reg .b64 %rd<3>;
+  ld.param.u64 %rd1, [dst];
+  cvta.to.global.u64 %rd1, %rd1;
+  mov.u64 %rd2, %globaltimer;
+  st.global.u64 [%rd1], %rd2;
+  ret;
+}
+)";
+
+// Loaded once per process and never unloaded (unloading at exit races the runtime's teardown).
+std::once_flag stamp_once;
+cudaKernel_t stamp_kernel = nullptr;
+cudaError_t stamp_status = cudaSuccess;
+
+void load_stamp() {
+    cudaLibrary_t lib = nullptr;
+    stamp_status = cudaLibraryLoadData(&lib, kStampPtx, nullptr, nullptr, 0, nullptr, nullptr, 0);
+    if (stamp_status == cudaSuccess) stamp_status = cudaLibraryGetKernel(&stamp_kernel, lib, "oi_stamp");
+}
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
 inline cudaEvent_t as_event(void* e) { return static_cast<cudaEvent_t>(e); }
 }  // namespace
@@ -153,5 +181,13 @@ int32_t oirt_graph_exec_destroy(void* exec) {
 }
 
 int32_t oirt_get_last_error(void) { return rc(cudaGetLastError()); }
+
+int32_t oirt_stamp(void* dst, void* stream) {
+    std::call_once(stamp_once, load_stamp);
+    if (stamp_status != cudaSuccess) return rc(stamp_status);
+    void* args[] = {&dst};
+    return rc(cudaLaunchKernel(reinterpret_cast<const void*>(stamp_kernel), dim3(1), dim3(1), args, 0,
+                               as_stream(stream)));
+}
 
 }  // extern "C"

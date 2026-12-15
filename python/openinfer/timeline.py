@@ -16,12 +16,14 @@ class Trace:
 
     `categories` names what to record (default: everything): `server`, `engine`, `sched`, `kv`,
     `exec`, `request`, and components' own categories (names with a dot). `gpu` is the GPU timing
-    detail, `"none"` until GPU stamps are implemented. The file never exceeds `max_bytes`; events
-    beyond it are counted, not written. Traces carry no prompt text or token ids.
+    detail: `"step"` (default) adds each device step's input copies, graph and output copies on a
+    `gpu stream 0` track, from GPU timestamps taken outside the graph; `"none"` records the CPU
+    timeline only. The file never exceeds `max_bytes`; events beyond it are counted, not written.
+    Traces carry no prompt text or token ids.
     """
 
     def __init__(self, path, *, steps: tuple[int, int] | None = None,
-                 seconds: tuple[float, float] | None = None, gpu: str = "none",
+                 seconds: tuple[float, float] | None = None, gpu: str = "step",
                  categories: Sequence[str] | None = None, max_bytes: int = 256 << 20):
         self.path = os.path.abspath(os.fspath(path))
         self.steps = None if steps is None else tuple(steps)

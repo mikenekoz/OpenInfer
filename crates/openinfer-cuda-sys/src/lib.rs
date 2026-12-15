@@ -64,6 +64,8 @@ mod ffi {
         pub fn oirt_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
         pub fn oirt_graph_exec_destroy(exec: *mut c_void) -> i32;
         pub fn oirt_get_last_error() -> i32;
+
+        pub fn oirt_stamp(dst: *mut c_void, stream: *mut c_void) -> i32;
     }
 }
 

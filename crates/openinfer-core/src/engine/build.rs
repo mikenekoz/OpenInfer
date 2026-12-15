@@ -145,7 +145,7 @@ pub fn build_engine(cfg: BuildConfig) -> Result<(Engine<ExecutorDevice>, BuildRe
         WeightError::Weight { name, .. } if name == "<staging>" => device_err(e),
         _ => config_err(e),
     })?;
-    let host = HostArena::reserve(host_bytes(&plan, &max)?).map_err(device_err)?;
+    let host = HostArena::reserve(plan.host_bytes().map_err(exec_err)?).map_err(device_err)?;
     let shared = Shared { weights, activations, inputs, caches: Some(pools.clone()), stream };
     let exec = Executor::bind(plan, &host, shared).map_err(exec_err)?;
     let index: Box<dyn PrefixIndex> = if prefix_cache { Box::new(HashIndex::new()) } else { Box::new(NoneIndex) };
@@ -296,23 +296,6 @@ fn checkpoint_every(spec: &CacheSpec) -> Result<u32, BuildError> {
         }
     }
     Ok(every)
-}
-
-fn host_bytes(plan: &ExecPlan, max: &Bindings) -> Result<u64, BuildError> {
-    let graph = plan.graph();
-    let shapes = graph.max_shapes(max).map_err(config_err)?;
-    // One input slot and one aligned slot per named output, plus room for arena alignment.
-    let mut bytes = plan.input_bytes() + DEFAULT_ALIGN;
-    for &id in graph.outputs().values() {
-        let numel = shapes[id].iter().product::<i64>() as u64;
-        bytes = graph.tensors()[id]
-            .dtype
-            .storage_bytes(numel)
-            .and_then(|n| n.checked_next_multiple_of(DEFAULT_ALIGN))
-            .and_then(|n| bytes.checked_add(n))
-            .ok_or_else(|| config_err("host output slots exceed u64"))?;
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

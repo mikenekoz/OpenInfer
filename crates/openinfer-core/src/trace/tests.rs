@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use openinfer_api::trace::{Arg, Site, SiteKind, Tag, ThreadInfo, Tracer, Track, ENGINE, KV};
+use openinfer_api::trace::{Arg, Site, SiteKind, Tag, ThreadInfo, Tracer, Track, ENGINE, GPU, KV};
 use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,7 +37,8 @@ fn spec_full_and_defaults() {
     assert_eq!(spec.gpu, GpuDetail::Layer);
     assert_eq!(spec.categories, Some(vec!["kv".into(), "engine".into()]));
     assert_eq!(spec.max_bytes, 4096);
-    assert_eq!(spec.mask().unwrap(), KV.mask() | ENGINE.mask());
+    // GPU detail turns on the gpu category, which is never named
+    assert_eq!(spec.mask().unwrap(), KV.mask() | ENGINE.mask() | GPU.mask());
 
     let minimal = r#"{"path":"out","steps":[16,8]}"#;
     let spec = CaptureSpec::from_json(minimal).unwrap();
@@ -46,7 +47,12 @@ fn spec_full_and_defaults() {
     assert_eq!(spec.gpu, GpuDetail::None);
     assert_eq!(spec.categories, None);
     assert_eq!(spec.max_bytes, DEFAULT_MAX_BYTES);
-    assert_eq!(spec.mask().unwrap(), u64::MAX);
+    // every category but gpu: GPU detail is none
+    assert_eq!(spec.mask().unwrap(), !GPU.mask());
+    let step = CaptureSpec::from_json(r#"{"path":"out","steps":[16,8],"gpu":"step"}"#).unwrap();
+    assert_eq!(step.mask().unwrap(), u64::MAX);
+    let named = CaptureSpec::from_json(r#"{"path":"out","steps":[1,1],"categories":["gpu"]}"#).unwrap_err();
+    assert!(named.to_string().contains("`gpu` detail"), "{named}");
 }
 
 #[test]

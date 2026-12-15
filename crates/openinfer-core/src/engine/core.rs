@@ -108,6 +108,11 @@ pub trait Device {
     fn gpu_timing(&self) -> GpuDetail {
         GpuDetail::None
     }
+    /// Called before every round, outside its `engine.step` span: tracing setup that must not
+    /// count against a round (the GPU clock calibration at the start of a window).
+    fn prepare_trace(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -569,6 +574,7 @@ impl<D: Device> Engine<D> {
         now: Tick,
         stop: &mut dyn FnMut(ReqId, u32) -> bool,
     ) -> Result<Vec<Output>, EngineError> {
+        self.device.prepare_trace()?;
         let steps = self.device_steps;
         let outputs = {
             let _s = trace_span!(self.tracer, trace::ENGINE, "engine.step", now = now);

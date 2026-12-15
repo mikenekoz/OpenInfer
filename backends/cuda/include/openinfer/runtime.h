@@ -1,5 +1,5 @@
 /* OpenInfer CUDA runtime shim: the framework's non-compute CUDA calls
- * (devices, memory, streams, events, CUDA Graphs).
+ * (devices, memory, streams, events, CUDA Graphs, GPU timestamps).
  *
  * Linked into Rust at build time (openinfer-cuda-sys); not part of any kernel package.
  * Every function returns a cudaError_t value, 0 on success; see oirt_error_string().
@@ -74,6 +74,12 @@ int32_t oirt_graph_destroy(void* graph);
 int32_t oirt_graph_launch(void* exec, void* stream);
 int32_t oirt_graph_exec_destroy(void* exec);
 int32_t oirt_get_last_error(void);   /* returns and clears the calling thread's last error */
+
+/* GPU timestamps (tracing): enqueue a 1-thread kernel that writes the GPU's nanosecond timer
+ * (%globaltimer) to `dst`, 8 bytes of device memory. Stream-ordered, capturable. The first call
+ * in the process loads the kernel (embedded PTX, JIT-compiled by the driver), which must not
+ * happen inside a capture: make the first call outside one. */
+int32_t oirt_stamp(void* dst, void* stream);
 
 #ifdef __cplusplus
 }

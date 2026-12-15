@@ -761,7 +761,7 @@ oi.serve(graph, checkpoint, ..., trace=trace)
 | `gpu=` | 看到什么 | 开销 |
 |---|---|---|
 | `none` | 只有 CPU 时间线 | 0 |
-| `step` | 每步的 H2D、图、D2H 三段 | 图不变，图外多 4 个时间戳，可忽略 |
+| `step` | 每步的 H2D、图、D2H 三段 | 图不变，图外多 4 个时间戳与一次 32 字节拷贝：实测每步 +21 μs（35B decode 上约 0.2%） |
 | `layer` | 图内每层（`stage`） | 噪声内（−0.5% ～ +0.3%） |
 | `op` | 图内每个节点 | decode B=1 +3.4%，B=16 +1.9%，B=64 +2.4%；2048 token prefill +0.3% |
 
@@ -799,17 +799,21 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 
 **GPU 计时**
 - **不用 CUDA event**：图里每个 event 节点 +3.0 μs（533 节点一步 +27%），区间也被放大约 3 μs（1.2 μs 的小节点测出 4.1 μs）。**不用 CUPTI**：Colab 上没有 CUDA 13 的 CUPTI；要深挖时用 nsys + NVTX。
-- **时间戳 kernel**：1 个线程读 `%globaltimer`，写进设备上的时间戳缓冲。PTX 文本嵌在 C++ shim 里，用运行时的库加载接口（`cudaLibraryLoadData`）加载，不需要 nvcc、不链接 libcuda（待在 GPU 上确认）；在任何捕获之前加载并预热。
-- **`step`**：图外 4 个时间戳——H2D 前、H2D 后、图（或逐个发射）后、输出 D2H 后——随后把时间戳缓冲也拷进这个 slot 的锁页区。图本身不动。
+- **时间戳 kernel**：shim 的 `oirt_stamp(dst, stream)`，1 个线程读 `%globaltimer`（ns）写到 `dst`。PTX 文本（`.version 7.0`、`.target sm_80`，与框架其余 kernel 的最低架构一致；驱动在加载时 JIT 成本机架构）嵌在 C++ shim 里，用运行时的 `cudaLibraryLoadData` + `cudaLibraryGetKernel` 加载、`cudaLaunchKernel` 发射，不需要 nvcc、不链接 libcuda。2026-12-14 在 RTX PRO 6000（driver 580、sm_120）上实测：`CUDA_MODULE_LOADING` 为 LAZY 与 EAGER 都能加载，能被 CUDA Graph 捕获，图里相邻时间戳间隔 583 ns，无倒退。执行器创建时、捕获任何图之前加载并预热一次（发射一次并同步）；加载失败则执行器创建失败，不悄悄降级。不做成内置算子：时间戳是 stream 原语，校准、拷贝前后与（第 ④ 步的）图内都要用，不需要张量描述符与算子 ABI。假后端立即写入主机单调时钟加一个约 10¹⁸ ns 的固定起点（模拟 `%globaltimer` 的大起点，让符号与下溢错误在 Mac 上就暴露）。
+- **`step`**：图外 4 个时间戳——H2D 前、H2D 后、图（或逐个发射）后、输出 D2H 后——随后把 32 字节的时间戳也拷进这个 slot 的锁页区。图本身不动，不打时间戳的步与现在逐字节相同。执行器接口：`StepInputs::submit_stamped()`（`submit()` 不变），`InFlight` 记下是否打了时间戳、走的是图还是逐个发射，`StepOutputs::stamps() -> Option<[u64; 4]>` 与 `used_graph()`；执行器不持有 `Tracer`。
+- **何时打**：内置类别 `gpu`（第 6 位），只由规格的 `gpu` 字段打开（`gpu >= step` 时采集打开这一位），不能写进 `categories`。`ExecutorDevice` 每步提交前读一次这一位，决定走 `submit_stamped` 还是 `submit`。`step` 级只要 32 字节、图不变，所以 `ExecutorDevice` 总是具备（`gpu_timing() = Step`），`oi.Trace` 的 `gpu` 默认为 `"step"`。
+- **事件**：命名轨道 `gpu stream 0` 上三段区间 `gpu.h2d`、`gpu.graph`（逐个发射的步叫 `gpu.eager`，区间含 CPU 的发射间隙）、`gpu.d2h`，参数 `step`（`ExecutorDevice` 自己的步号，也标在 `exec.submit` 上，用来对上 CPU 与 GPU）、`t`、`b`。时长直接用原始时间戳相减，三段首尾严格相接。在 `exec.read` 区间里写出。不画 flow 箭头（引擎只有一个在飞的步，GPU 区间就在 `exec.wait` 下方）。
 - **`layer` / `op`**：N 组节点用 N+1 个时间戳；`layer` 在相邻节点的 `stage` 变化处插入。启动时规格要求这两档，才为每个桶多录一张带时间戳的图；逐个发射的步按同样的分组插入。每一步用哪张图在 `submit` 时按窗口状态选定，记在 `InFlight` 上（窗口 id、粒度、时间戳布局），只在窗口边界切换。
-- **显存**：时间戳缓冲在计算 KV 池大小之前切出（只有一条 stream，设备上一份就够）；主机侧每个 slot 的输出区相应加大。
+- **显存**：时间戳区接在设备输入区末尾（输入区本来就在计算 KV 池大小之前切出；只有一条 stream，设备上一份就够），设备输入区加 256 字节；主机侧每个 slot 的输出区也加 256 字节，保持 256 字节对齐。主机输入槽不变（不能把时间戳加在 `input_slot_bytes` 上：主机输入槽也按它切）。主机锁页区的总量改由 `ExecPlan::host_bytes()` 给出，`build.rs` 不再自己重算。
 - **发布原始区间**：图里两个相邻时间戳之间什么都不夹时约 0.67–0.70 μs（逐个发射时 2.1 μs），不减去这个常数——B=16 时 535 × 0.67 μs 已超过实际观测到的变慢幅度，减了反而失真。这些区间是 stream 上的区间，包含发射间隙与打点本身；拷贝与图在同一条 stream 上串行。
-- `finish` 等到这一步完成后，把这个 slot 的时间戳拷进录制器，之后 slot 才能复用。当前引擎 `submit` 之后紧接着 `finish`，等待时间与 GPU 时间不能相加。
+- `finish` 等到这一步完成后，`ExecutorDevice` 读出这个 slot 的时间戳、换算、写进录制器，之后 slot 才能复用。当前引擎 `submit` 之后紧接着 `finish`，等待时间与 GPU 时间不能相加。
 
 **时钟**
 - CPU 一律用 `CLOCK_MONOTONIC`（ns）。
 - GPU `%globaltimer`：刻度 32 ns，相对 CPU 时钟漂移约 6.7 ppm，起点约为 REALTIME + 5 ms，不可信。
-- 窗口开始与结束时各做 16 次夹逼采样（读 CPU 时间 → 发一个时间戳 kernel 并同步 → 再读 CPU 时间），各取前后最接近的一次，中点作锚点、半宽作误差；两点线性映射。窗口内的 GPU 原始时间戳先缓存（计入 `max_bytes`），窗口结束后统一换算写出。锚点与误差写进 trace 元数据。
+- 一次校准做 16 次夹逼采样（读 CPU 时间 → 发一个时间戳 kernel 并同步 stream → 再读 CPU 时间），取前后最接近的一次：偏移 = GPU 时间 − 中点，误差 = 半宽。把时间戳拷回主机的那次 8 字节拷贝放在夹逼区间之外，否则中点系统性偏晚。实测（PRO 6000）最窄一次 8.0 μs，即误差 ±4 μs。偏移用有符号 64 位整数。
+- 由设备线程在 stream 空闲时校准：引擎在打开 `engine.step` 区间之前调用设备的钩子 `Device::prepare_trace()`（默认什么都不做），`ExecutorDevice` 在 `gpu` 位打开、且窗口代号变了（`Tracer` 每次打开类别时加 1，两个采集紧挨着也能各校准一次）或距上次校准已超过 1 秒时，调用执行器的 `calibrate`（不持有 tracer），整段记为引擎线程上的 `gpu.calibrate` 区间，不算进任何一轮。每次校准写一个 `gpu.clock` 瞬时事件（偏移、误差）。两次校准之间只用偏移换算，不估漂移：6.7 ppm × 1 s ≈ 6.7 μs，与夹逼误差同一量级。
+- 不在窗口首尾做两点拟合：窗口由写出线程开关，设备线程看不到边界；写出线程若在另一条 stream 上校准，会排在正跑着的 prefill 或 decode 后面，误差到毫秒级，还要缓存窗口内所有 GPU 原始时间戳。
 
 **采集控制**
 - 启动时决定 GPU 能力（时间戳缓冲、带时间戳的图），之后不变；采集窗口另行控制。
@@ -832,13 +836,22 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 - `GRAPH_VERSION` 升到 2；读取时先只读版本号，旧图提示“请用当前版本重新 trace”（现在是先反序列化、后查版本，旧图会先因缺字段报错）。
 
 **验收与实施顺序**
-- 验收：解释一个预热后的 B=1 decode 轮（普通 CUDA Graph），只用它自己的 CPU 各阶段与 `step` 级 GPU 时间戳；发射到第一个时间戳、最后一个时间戳到线程醒来这两段单独标出；没解释到的时间低于 1%。
+- 验收（2026-12-14 改用 Qwen3.5-35B-A3B：decode B=1 约 8.8 ms 一步，1% 即约 88 μs）：`examples/qwen3_5/trace_round.py` 跑预热后的 B=1 decode（普通 CUDA Graph），`steps=(16, 8)`、`gpu="step"`，对每个被录下的 `engine.step` 检查：
+  - 有同一 `step` 的 `gpu.h2d`、`gpu.graph`（不是 `gpu.eager`）、`gpu.d2h`，trace 里至少一个 `gpu.clock`，误差小于 50 μs；
+  - 时钟对齐：stamp0 不早于 `exec.submit` 开始、stamp3 不晚于 `exec.wait` 结束，各留 max(2 × 误差, 50 μs) 的容限；
+  - 未解释 = 这一轮的时长 − （CPU 各阶段 `sched.decide`、`engine.admit`、`engine.lower`、`exec.stage`、`exec.submit`、`exec.read`、`engine.commit` 与 GPU 三段的并集），低于 1%。`exec.wait` 不算进并集，否则“发射间隙 + GPU 三段 + 唤醒间隙”首尾相接，恒等于整段等待，量不出任何东西；发射间隙（`exec.submit` 开始到 stamp0）与唤醒间隙（stamp3 到 `exec.wait` 结束）逐轮单独列出。
+  - 开销：`gpu="step"` 与不采集交替跑，各至少 100 步，比较每步耗时。
 - ① 录制器、采集规格、JSON 写出（Mac：关闭时参数不求值且不分配、溢出计数、截断后仍合法、微基准）；② CPU 与请求时间线，`oi.Trace` 接入 `oi.Engine` / `oi.serve`，请求 id 提前分配，空闲等待加截止时刻（Mac：mock 设备跑 `steps=(2, 5)`，axum 测两个 TTFT 打点，输出不含文本）；③ 时间戳 kernel、`step` 级时间戳与时钟校准，在 Colab 上通过验收；④ 图 v2 的 `scope` / `stage`，`layer` / `op` 带时间戳的图（Colab：与普通图输出逐位一致）；⑤ 离线汇总（Mac：固定的 trace 文件做数值回归）。
 
 **M0 不做**
 - 运行中触发采集；`/metrics`（指标名、标签、直方图分桶一旦暴露就成了契约，现在也没有引擎到 HTTP 的快照通道；以后作为另一个读取方，与追踪共用 `EngineView::budgets()` 等现有数据）。
 - 只追踪某个请求（离线按请求 id 过滤）；出错时自动转存的常驻环形缓冲；多 rank 合并与 round id；每个请求一条的 flow 箭头（每步只连一条主线）。
 - **事件录制**（M1 之后）：作为追踪的一个类别，录下策略组件收到的事件流，用于本地回放复现问题，默认关闭。
+
+**第 ③ 步实测**（2026-12-14，RTX PRO 6000，Qwen3.5-35B-A3B，B=1 greedy decode，`steps=(150, 100)`）：
+- 验收通过：100 轮的结构与时钟对齐检查全部通过；未解释时间中位 47.1 μs（0.46%），最大 0.56%，没有超过 1% 的轮；发射间隙中位 5.5 μs，唤醒间隙中位 8.9 μs；时钟误差 ±4.1 μs，窗口内两次校准（相隔约 1 s）的偏移只差 1.8 μs。
+- 开销：同一步交替打与不打时间戳（小模型，CUDA Graph 桶）各 2800 次，每步 23.6 → 44.7 μs，即 +21 μs（4 个图外时间戳 kernel 与一次 32 字节拷贝串在 stream 上）；35B 上约 0.2%。若要再省，可让时间戳 kernel 直接写进锁页的主机槽，省掉那次拷贝。
+- 时间线上看到的：`gpu.graph` 随上下文每个 token 增长约 11.4 μs（第 151 步 8.93 ms，第 250 步 10.07 ms），疑为 `paged_attention`（每（行，头）一个 block，B=1 时只有 16 个 block）；每步 H2D 30–37 μs（每个输入单独一次拷贝），D2H 约 13 μs。
 
 **原型实测**（2026-12-13，脚本原型：每个节点之后插一个时间戳 kernel，框架未改；正式实现完成后复测）：
 - decode B=1：linear（GEMV）占 GPU 时间 82%，带宽 1.2–1.4 TB/s，lm_head（248320×2560）单个 0.88 ms；主要受权重带宽限制，不是每个 kernel 的延迟。
@@ -1028,6 +1041,7 @@ engine.serve(port=8000, request_timeout="60s")     # 之后控制权在 Rust
 | 策略为事件驱动，时间作为输入 | 支持回放，为将来的 SPMD 留余地 |
 | 统一时间线追踪进入 M0 | 很多结论只能从时间线上读出来 |
 | GPU 计时用单线程 `%globaltimer` 时间戳 kernel，不用 CUDA event、不用 CUPTI | 图里每个 event 节点 +3 μs 且区间被放大 3 μs；时间戳 kernel 每个 +0.6 μs，逐层打点在噪声内；Colab 没有 CUDA 13 的 CUPTI |
+| GPU 时钟由设备线程在每个窗口开头与之后每秒校准一次，只用偏移换算；不做窗口首尾两点拟合 | 窗口由写出线程开关，设备线程看不到边界；在另一条 stream 上校准会排在正跑的步后面，误差到毫秒级；1 秒内漂移约 6.7 μs，与夹逼误差（±4 μs）同一量级 |
 | 追踪全程运行时开关，不做编译期去除 | 只发一个 wheel；关闭的打点 ≤ 2–3 ns，由基准守住 |
 | 每个引擎一个 `Tracer`，打点位置在调用处静态声明 | 并行测试、一个进程多个引擎时时间线互不混；组件不必另写打点清单 |
 | M0 输出 Chrome JSON，汇总自己读，采集只在启动时配置，不做 `/metrics` | 窗口有界，JSON 够用、测试里可直接读；不依赖 trace_processor 二进制；服务默认监听 0.0.0.0，运行中触发与指标都要先想清楚暴露面与契约 |

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use openinfer_api::trace::category_mask;
+use openinfer_api::trace::{self, category_mask};
 use serde::de;
 use serde::{Deserialize, Deserializer};
 
@@ -76,17 +76,22 @@ impl CaptureSpec {
         self.validated_mask().map(|_| ()).map_err(TraceError::Spec)
     }
 
-    /// The bits of the categories to turn on: every bit (`u64::MAX`) for `None`.
+    /// The bits of the categories to turn on: the named ones (every bit but GPU's for `None`),
+    /// plus [`trace::GPU`] when `gpu` asks for GPU timing.
     pub fn mask(&self) -> Result<u64, TraceError> {
         self.category_bits().map_err(TraceError::Spec)
     }
 
     fn category_bits(&self) -> Result<u64, String> {
-        let Some(names) = &self.categories else { return Ok(u64::MAX) };
-        names.iter().try_fold(0, |mask, name| {
-            let bit = category_mask(name).map_err(|e| format!("categories: {name:?}: {e}"))?;
-            Ok(mask | bit)
-        })
+        let named = match &self.categories {
+            None => !trace::GPU.mask(),
+            Some(names) => names.iter().try_fold(0, |mask, name| {
+                let bit = category_mask(name).map_err(|e| format!("categories: {name:?}: {e}"))?;
+                Ok::<_, String>(mask | bit)
+            })?,
+        };
+        let gpu = if self.gpu >= GpuDetail::Step { trace::GPU.mask() } else { 0 };
+        Ok(named | gpu)
     }
 
     pub(super) fn validated_mask(&self) -> Result<u64, String> {

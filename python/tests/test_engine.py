@@ -122,8 +122,29 @@ def test_trace_capture(empty_checkpoint, tmp_path):
     assert status["events"] == sum(e["ph"] != "M" and e["name"] != "trace.status" for e in trace)
     engine.stop_trace()  # closed already: nothing to do
 
+    # GPU timing ("step" by default): one calibration before the window's first round, then the
+    # input copies, the node launches (no graph buckets) and the output copies of each device step
+    gpu = [e for e in trace if e.get("cat") == "gpu"]
+    assert [(e["ph"], e["name"]) for e in gpu[:2]] == [("X", "gpu.calibrate"), ("i", "gpu.clock")]
+    assert [(e["name"], e["args"]["step"]) for e in gpu[2:]] == [
+        (name, n) for n in (2, 3) for name in ("gpu.h2d", "gpu.eager", "gpu.d2h")]
+    tid = {e["args"]["name"]: e["tid"] for e in trace if e["name"] == "thread_name"}["gpu stream 0"]
+    assert all(e["tid"] == tid for e in gpu[1:])
+    # on the CPU clock, each step's GPU spans abut and lie between its submit and the end of its wait
+    tol = gpu[1]["args"]["half_width_ns"] / 1000 + 5
+    for n in (2, 3):
+        cpu = {e["name"]: e for e in trace if e["name"].startswith("exec.") and steps[n - 2]["ts"] <= e["ts"]
+               and e["ts"] < steps[n - 2]["ts"] + steps[n - 2]["dur"]}
+        assert cpu["exec.submit"]["args"]["step"] == n
+        h2d, run, d2h = [e for e in gpu[2:] if e["args"]["step"] == n]
+        assert h2d["ts"] + h2d["dur"] == pytest.approx(run["ts"], abs=0.002)
+        assert run["ts"] + run["dur"] == pytest.approx(d2h["ts"], abs=0.002)
+        assert cpu["exec.submit"]["ts"] - tol <= h2d["ts"]
+        assert d2h["ts"] + d2h["dur"] <= cpu["exec.wait"]["ts"] + cpu["exec.wait"]["dur"] + tol
+
     # a seconds window stays open until stopped; stopping completes the file
-    engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, seconds=(0, 3600), categories=["request"]))
+    engine = oi.Engine(graph, empty_checkpoint, **cfg,
+                       trace=oi.Trace(path, seconds=(0, 3600), gpu="none", categories=["request"]))
     req = engine.submit([5, 6, 7], 1)
     assert engine.step() == [(req, 3, "length")]
     assert engine.trace_status()["state"] == "open"
@@ -134,7 +155,8 @@ def test_trace_capture(empty_checkpoint, tmp_path):
 
     for bad, match in [(dict(), "steps|seconds"), (dict(steps=(0, 1), seconds=(0, 1)), "steps|seconds"),
                        (dict(steps=(0, 0)), "count"), (dict(steps=(0, 1), categories=["kvv"]), "kvv"),
-                       (dict(steps=(0, 1), gpu="step"), "not prepared")]:
+                       (dict(steps=(0, 1), categories=["gpu"]), "gpu"),
+                       (dict(steps=(0, 1), gpu="layer"), "not prepared")]:
         with pytest.raises(ValueError, match=match):
             oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, **bad))
     with pytest.raises(OSError):

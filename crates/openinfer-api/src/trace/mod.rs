@@ -112,7 +112,11 @@ pub static EXEC: Category = Category::builtin("exec", 4);
 /// Request lifetimes and milestones (on request tracks).
 pub static REQUEST: Category = Category::builtin("request", 5);
 
-/// Every built-in category, in bit order.
+/// GPU timing (stamps around device steps, clock calibrations). Not named in a capture's
+/// categories: the capture's GPU detail turns it on, since the device must prepare for it.
+pub static GPU: Category = Category::builtin("gpu", 6);
+
+/// Every built-in category a capture can name, in bit order ([`GPU`] is not one of them).
 pub static BUILTIN: [&Category; 6] = [&SERVER, &ENGINE, &SCHED, &KV, &EXEC, &REQUEST];
 
 /// External categories take bits from here on.
@@ -127,6 +131,9 @@ static EXTERNAL: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 pub fn category_mask(name: &str) -> Result<u64, String> {
     if let Some(c) = BUILTIN.iter().find(|c| c.name == name) {
         return Ok(c.mask.load(Ordering::Relaxed));
+    }
+    if name == GPU.name {
+        return Err("GPU timing is chosen with the capture's `gpu` detail, not in categories".into());
     }
     if !name.contains('.') {
         let names: Vec<_> = BUILTIN.iter().map(|c| c.name).collect();
@@ -149,7 +156,7 @@ pub fn category_mask(name: &str) -> Result<u64, String> {
 
 /// The name of the category whose bit is `mask`, if one has it.
 pub fn category_name(mask: u64) -> Option<&'static str> {
-    if let Some(c) = BUILTIN.iter().find(|c| c.mask.load(Ordering::Relaxed) == mask) {
+    if let Some(c) = BUILTIN.iter().chain([&&GPU]).find(|c| c.mask.load(Ordering::Relaxed) == mask) {
         return Some(c.name);
     }
     let bit = mask.trailing_zeros();
@@ -350,6 +357,8 @@ struct Session {
     id: u64,
     /// Bits of the categories that are on.
     mask: AtomicU64,
+    /// How many times categories were turned on: tells one window from the next.
+    windows: AtomicU64,
     origin: Instant,
     ring_records: usize,
     /// Registered by threads on their first record; held only to add or list rings, never while
@@ -399,6 +408,7 @@ impl Tracer {
         Self(Arc::new(Session {
             id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             mask: AtomicU64::new(0),
+            windows: AtomicU64::new(0),
             origin: Instant::now(),
             ring_records: records.max(2).next_power_of_two(),
             rings: Mutex::new(Vec::new()),
@@ -471,8 +481,23 @@ impl Tracer {
     /// - Turning off (`mask == 0`) has nothing to publish, and cannot stop a thread that already
     ///   passed its check: such a record may still arrive after the capture closed. The capture
     ///   handles that (see `Capture::close` in openinfer-core).
+    ///
+    /// Turning categories on also starts a new window ([`Tracer::window`]); the count is bumped
+    /// before the release store, so whoever sees the new mask sees the new count too.
     pub fn set_mask(&self, mask: u64) {
+        if mask != 0 {
+            self.0.windows.fetch_add(1, Ordering::Relaxed);
+        }
         self.0.mask.store(mask, Ordering::Release);
+    }
+
+    /// Which window is on: a number that changes each time categories are turned on, so a
+    /// component can redo per-window setup (the GPU clock calibration) even when two captures
+    /// follow each other with nothing in between. Call it after [`Tracer::enabled`] returned true.
+    pub fn window(&self) -> u64 {
+        // pairs with set_mask's release store, like the emitting paths
+        fence(Ordering::Acquire);
+        self.0.windows.load(Ordering::Relaxed)
     }
 
     pub fn mask(&self) -> u64 {
