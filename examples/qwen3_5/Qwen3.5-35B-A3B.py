@@ -25,8 +25,9 @@ if __name__ == "__main__":
     if Config.from_checkpoint(ckpt) != CONFIG:
         sys.exit(f"{ckpt} is not a {NAME} checkpoint")
     # ~67 GiB of weights; a Gated DeltaNet state unit is ~61 MiB (30 layers): 64 of them, the rest
-    # of 88 GiB for KV pages and activations
-    oi.serve(trace(CONFIG, max_blocks=256), ckpt, served_model_name=NAME, memory=88 << 30, max_seq_len=4096,
+    # of 88 GiB for KV pages (~1M tokens) and activations. Sequences up to 32768 tokens: 2048 KV
+    # blocks of 16 in each sequence's block table
+    oi.serve(trace(CONFIG, max_blocks=2048), ckpt, served_model_name=NAME, memory=88 << 30, max_seq_len=32768,
              max_rows=32, state_units=64, port=port,
              # state checkpoints for prefix caching: a tuning point (docs/state-checkpoints.md)
              checkpoints_per_request=2, checkpoint_spacing=256,
