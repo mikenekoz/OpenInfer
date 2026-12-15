@@ -18,21 +18,24 @@ def main():
     ap.add_argument("--state-units", type=int, default=80)
     a = ap.parse_args()
     cfg = model.Config.from_checkpoint(a.checkpoint)
-    e = oi.Engine(model.trace(cfg, max_blocks=256), a.checkpoint, memory=int(a.memory_gb * (1 << 30)),
-                  max_seq_len=4096, max_tokens=2048, max_rows=64, state_units=a.state_units, prefix_cache=False)
-    prompts = [[1000 + 97 * i + 13 * j for j in range(16)] for i in range(64)]
-    for b in (1, 16, 64):
-        e.generate(prompts[:b], 8)  # warm up this bucket
+    with oi.Engine(
+        model.trace(cfg, max_blocks=256), a.checkpoint, memory=int(a.memory_gb * (1 << 30)),
+        max_seq_len=4096, max_tokens=2048, max_rows=64,
+        kv=oi.KVManager(state_units=a.state_units, index=oi.NoIndex()),
+    ).start() as e:
+        prompts = [[1000 + 97 * i + 13 * j for j in range(16)] for i in range(64)]
+        for b in (1, 16, 64):
+            e.generate(prompts[:b], 8)  # warm up this bucket
+            t = time.perf_counter()
+            n = sum(len(o) for o in e.generate(prompts[:b], 129))
+            dt = time.perf_counter() - t
+            print(f"decode B={b:2d}: {n / dt:7.1f} tok/s total, {n / b / dt:6.1f} tok/s per request")
+        long = list(range(1000, 3048))
+        e.generate([long[:64]], 1)
         t = time.perf_counter()
-        n = sum(len(o) for o in e.generate(prompts[:b], 129))
+        e.generate([long], 1)
         dt = time.perf_counter() - t
-        print(f"decode B={b:2d}: {n / dt:7.1f} tok/s total, {n / b / dt:6.1f} tok/s per request")
-    long = list(range(1000, 3048))
-    e.generate([long[:64]], 1)
-    t = time.perf_counter()
-    e.generate([long], 1)
-    dt = time.perf_counter() - t
-    print(f"prefill {len(long)} tokens: {len(long) / dt:7.1f} tok/s ({dt * 1000:.0f} ms)")
+        print(f"prefill {len(long)} tokens: {len(long) / dt:7.1f} tok/s ({dt * 1000:.0f} ms)")
 
 
 if __name__ == "__main__":

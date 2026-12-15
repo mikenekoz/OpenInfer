@@ -27,8 +27,11 @@ if __name__ == "__main__":
     # ~67 GiB of weights; a Gated DeltaNet state unit is ~61 MiB (30 layers): 64 of them, the rest
     # of 88 GiB for KV pages (~1M tokens) and activations. Sequences up to 32768 tokens: 2048 KV
     # blocks of 16 in each sequence's block table
-    oi.serve(trace(CONFIG, max_blocks=2048), ckpt, served_model_name=NAME, memory=88 << 30, max_seq_len=32768,
-             max_rows=32, state_units=64, port=port,
-             # state checkpoints for prefix caching: a tuning point (docs/state-checkpoints.md)
-             checkpoints_per_request=2, checkpoint_spacing=256,
-             sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+    oi.Engine(
+        trace(CONFIG, max_blocks=2048), ckpt, memory=88 << 30, max_seq_len=32768, max_rows=32,
+        # state checkpoints for prefix caching: a tuning point (docs/state-checkpoints.md)
+        kv=oi.KVManager(state_units=64, checkpoints=oi.StateCheckpoints(per_request=2, spacing=256)),
+    ).serve(
+        port=port, served_model_name=NAME,
+        sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    )

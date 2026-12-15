@@ -25,8 +25,11 @@ if __name__ == "__main__":
         sys.exit(f"{ckpt} is not a {NAME} checkpoint")
     # ~8.8 GiB of weights; a Gated DeltaNet state unit is ~49 MiB: 48 of them, the rest of 13 GiB
     # for KV pages
-    oi.serve(trace(CONFIG, max_blocks=256), ckpt, served_model_name=NAME, memory=13 << 30, max_seq_len=4096,
-             max_rows=16, state_units=48, port=port,
-             # state checkpoints for prefix caching: a tuning point (docs/state-checkpoints.md)
-             checkpoints_per_request=2, checkpoint_spacing=256,
-             sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+    oi.Engine(
+        trace(CONFIG, max_blocks=256), ckpt, memory=13 << 30, max_seq_len=4096, max_rows=16,
+        # state checkpoints for prefix caching: a tuning point (docs/state-checkpoints.md)
+        kv=oi.KVManager(state_units=48, checkpoints=oi.StateCheckpoints(per_request=2, spacing=256)),
+    ).serve(
+        port=port, served_model_name=NAME,
+        sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    )

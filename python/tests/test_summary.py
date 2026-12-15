@@ -82,13 +82,16 @@ def test_end_to_end_cpu_capture(empty_checkpoint, tmp_path):
             return {"oi.next_ids": step.seq_lens}
 
     graph = oi.trace(Lengths(), inputs=oi.StepInputs(max_blocks=0))
-    cfg = dict(memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2, decode_buckets=[])
+    cfg = dict(
+        memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2,
+        executor=oi.Serial(decode_buckets=[]),
+    )
     path = tmp_path / "trace.json"
-    engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(0, 3), gpu="step"))
-    req = engine.submit([5, 6, 7], 3)
-    events = [engine.step() for _ in range(3)]
-    assert events[-1] == [(req, 5, "length")]
-    assert engine.trace_status()["state"] == "closed"
+    with oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(0, 3), gpu="step")).start() as engine:
+        req = engine.submit([5, 6, 7], 3)
+        events = [engine.step() for _ in range(3)]
+        assert events[-1] == [(req, 5, "length")]
+        assert engine.trace_status()["state"] == "closed"
 
     summary = oi.summarize_trace(path)
     assert summary["quality"]["dropped"] == 0
