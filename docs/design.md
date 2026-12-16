@@ -1040,6 +1040,7 @@ h = all_reduce(h, comm=tp)
 ```
 
 - **组**：一个名字对应若干个互不相交的 rank 列表，每个 rank 最多在其中一个里；在列表中的位置就是组内编号。只有 1 个 rank 的组可以构造（`tp=1` 时模型照样读 `tp.size`），但不能传给通信算子。
+- 通信算子的 `shape=` 函数会多收到一个 `comm` 参数，用来算输出形状（如 all_gather）。`oi_workspace` 拿不到通信组，需要组大小的算子把它声明成 attr（见 `examples/qwen3/kernel/all_gather.cu`）。
 - **图只写组名**（`ops[i].comm`、`nodes[n].comm`）。组的成员表 `GroupTable` 放在图旁边，所有 rank 相同。
 - **算子自己调 NCCL**：框架不包装集合通信，只把通信器放进 `ctx->comm`：`oi_comm_t {struct_size, rank, size, nccl}`。没声明 `comm` 的算子拿到空指针。
 
@@ -1106,7 +1107,7 @@ engine.save("run.json", port=8000)                 # 或者：存档，以后 py
 | 阶段 | 内容 | 验证的是什么 |
 |---|---|---|
 | **M0 骨架** | 7 项原语 + 组合机制；统一时间线追踪；算子 C ABI + 加载器 + 注册表；Qwen3.5 算子（含采样算子）；PyO3 建图；权重运行时切分；显存规划（N 可配，跑 N=1）；decode CUDA Graph 分桶；分页 KV；分开发射的调度器；`Sampler`；请求超时与取消；Rust HTTP 服务；单卡跑通 Qwen3.5-4B（含多模态） | 整条链路；结果与 HuggingFace transformers 对齐 |
-| **M1 单机多卡** | `ParallelConfig` + 显式并行模块；NCCL 通信算子（验证 `oi_context_t`）；权重分片加载与预处理缓存；前缀索引 none / radix；合并式调度器（提取 `Scheduler` trait）；rank 故障检测 | 资源上下文与并行抽象；第一批提取出的组件 trait |
+| **M1 单机多卡** | 多 rank 启动器（原语和示例通信算子已在 M0 完成，7.12）；`ParallelConfig` + 显式并行模块；权重分片加载与预处理缓存；前缀索引 none / radix；合并式调度器（提取 `Scheduler` trait）；rank 故障检测 | 资源上下文与并行抽象；第一批提取出的组件 trait |
 | M2 PD 分离 | 传输 cuda_copy / nccl / NIXL；P、D 同 TP 的交接 | 传输原语与传输抽象 |
 | M3 分层缓存与共享 | 主机内存层级、NIXL 存储层级、全局命名、跨实例前缀共享 | 存储层级抽象 |
 | M4 规模化 | EP + 双 micro-batch（N=2）、PP、PD 异构 TP 重切分 | 执行器的并发槽位与阶段切分 |
