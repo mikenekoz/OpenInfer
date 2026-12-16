@@ -148,7 +148,7 @@ fn rank_process() {
     let mut job = Job { rendezvous, groups };
     let built = build_engine(resolve(&archive(&dir)).unwrap(), 0, Some(&mut job));
     if disagree {
-        let err = built.err().expect("the ranks have different groups").to_string();
+        let err = built.expect_err("the ranks have different groups").to_string();
         assert!(err.contains(r#""pp""#) && err.contains(r#""tp""#), "{err}");
         return;
     }
