@@ -16,6 +16,7 @@ from typing import Callable
 
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
+from .comm import CommGroup, use_nccl
 from .types import Attrs, ScalarType, check_dtype, f32, i32, i64
 from .weights import WeightExpr, WeightManifest, weight_manifest
 
@@ -32,12 +33,16 @@ def _current() -> "_Builder | None":
 # ops
 
 
+_NO_COMM = object()
+
+
 class Op:
     """A kernel op declared by the model author. Call it on tensors inside `trace`."""
 
-    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace, writes=(), link=()):
+    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace, writes=(), link=(), comm=False):
         self.name = name
         self.link = list(link)
+        self.comm = bool(comm)
         self.inplace = inplace
         self.writes = list(writes)
         self.source = source
@@ -55,9 +60,10 @@ class Op:
             "attrs": self.attrs.to_json(),
             "inplace": [[o, i] for o, i in sorted(self.inplace.items())],
             "link": self.link,
+            "comm": self.comm,
         }
 
-    def __call__(self, *inputs, out=None, **attrs):
+    def __call__(self, *inputs, out=None, comm=_NO_COMM, **attrs):
         b = _current()
         if b is None:
             raise RuntimeError(f"op {self.name!r} called outside oi.trace")
@@ -69,6 +75,22 @@ class Op:
             if t.dtype is not want:
                 raise TypeError(f"op {self.name!r} input {i} is declared {want.name}, got {t.dtype.name}")
             tensors.append(t)
+        if self.comm:
+            if comm is _NO_COMM:
+                raise TypeError(f"op {self.name!r} requires comm= (an oi.CommGroup)")
+            if not isinstance(comm, CommGroup):
+                raise TypeError(f"op {self.name!r}: comm= must be an oi.CommGroup, got {comm!r}")
+            if comm.size == 1:
+                raise ValueError(
+                    f"op {self.name!r}: comm group {comm.name!r} has size 1; skip the call when {comm.name}.size == 1"
+                )
+            prev = b.comm_groups.get(comm.name)
+            if prev is not None and prev != comm:
+                raise ValueError(
+                    f"op {self.name!r}: comm group {comm.name!r} was already used as {prev!r}, got {comm!r}"
+                )
+        elif comm is not _NO_COMM:
+            raise TypeError(f"op {self.name!r} does not take comm= (declared with comm=False)")
         values = self.attrs.check(self.name, attrs)
 
         # outputs written into cache parts, passed as out=[...]
@@ -94,7 +116,8 @@ class Op:
                 raise TypeError(f"op {self.name!r} has no inputs, so register_op needs shape=")
             shapes = [tensors[0].shape] * len(new)
         else:
-            shapes = self.shape(*(t.shape for t in tensors), **values)
+            shape_kw = {**values, "comm": comm} if self.comm else values
+            shapes = self.shape(*(t.shape for t in tensors), **shape_kw)
             if not isinstance(shapes, (list, tuple)) or len(shapes) != len(new):
                 raise TypeError(
                     f"op {self.name!r}: shape function must return a list of {len(new)} shapes "
@@ -106,7 +129,7 @@ class Op:
         ]
         by_index = dict(cache_outs)
         by_index.update(zip(new, fresh))
-        b.add_node(self, tensors, [by_index[i] for i in range(len(self.outputs))], values)
+        b.add_node(self, tensors, [by_index[i] for i in range(len(self.outputs))], values, comm if self.comm else None)
         if not fresh:
             return None
         return fresh[0] if len(fresh) == 1 else tuple(fresh)
@@ -126,6 +149,7 @@ def register_op(
     inplace: dict[int, int] | None = None,
     writes: list[int] | None = None,
     link: list[str] | None = None,
+    comm: bool = False,
 ) -> Op:
     """Declare an op. This declaration is the only source of truth for the op's signature.
 
@@ -146,9 +170,14 @@ def register_op(
       they are not returned. Read-only cache parts are ordinary inputs.
     - `link`: libraries the op links against, e.g. `["cublasLt"]` for `-lcublasLt` (found in
       the CUDA toolkit first).
+    - `comm`: whether the op communicates across a group (`oi.CommGroup`). Each call takes
+      `comm=group` (passed on to `shape=` too), and the kernel receives that group's
+      communicator in its context. Required when `link` includes `"nccl"`.
     """
     if not isinstance(name, str) or not name:
         raise TypeError("op name must be a non-empty string")
+    if not isinstance(comm, bool):
+        raise TypeError(f"op {name!r}: comm must be a bool, got {comm!r}")
     source = _resolve_source(os.fspath(source), sys._getframe(1))
     if not os.path.isfile(source):
         raise FileNotFoundError(f"op {name!r}: source file {source} does not exist")
@@ -159,6 +188,9 @@ def register_op(
     attrs = Attrs() if attrs is None else attrs
     if not isinstance(attrs, Attrs):
         raise TypeError(f"op {name!r}: attrs must be oi.Attrs(...), got {attrs!r}")
+    for reserved in ("out", "comm"):
+        if reserved in attrs.fields:
+            raise ValueError(f"op {name!r}: attr name {reserved!r} is reserved")
     if shape is not None and not callable(shape):
         raise TypeError(f"op {name!r}: shape must be callable")
     inplace = dict(inplace or {})
@@ -179,7 +211,9 @@ def register_op(
     for lib in link:
         if not (isinstance(lib, str) and re.fullmatch(r"[A-Za-z0-9_+.][A-Za-z0-9_+.-]*", lib)):
             raise ValueError(f"op {name!r}: link {lib!r} must be a library name like 'cublasLt'")
-    return Op(name, source, ins, outs, attrs, shape, inplace, writes, link)
+    if "nccl" in link and not comm:
+        raise ValueError(f"op {name!r}: link includes 'nccl', which requires comm=True")
+    return Op(name, source, ins, outs, attrs, shape, inplace, writes, link, comm)
 
 
 def _resolve_source(path: str, caller) -> str:
@@ -492,6 +526,7 @@ class _Builder:
         self.used: dict[str, Parameter] = {}
         self.inputs: dict[str, Tensor] = {}
         self.caches: dict[int, Tensor] = {}
+        self.comm_groups: dict[str, CommGroup] = {}
 
     def module_path(self, m: Module) -> str:
         ps = self.module_paths.get(id(m))
@@ -562,7 +597,7 @@ class _Builder:
             return x
         raise TypeError(f"{what}: expected a tensor or parameter, got {x!r}")
 
-    def add_node(self, op: Op, inputs, outputs, attrs):
+    def add_node(self, op: Op, inputs, outputs, attrs, comm: CommGroup | None = None):
         key = (op.source, op.name)
         idx = self.op_index.get(key)
         if idx is None:
@@ -570,6 +605,12 @@ class _Builder:
             self.ops.append(op)
         elif self.ops[idx] is not op and self.ops[idx].decl_json() != op.decl_json():
             raise ValueError(f"op {op.name!r} from {op.source} is registered twice with different signatures")
+        if comm is not None:
+            prev = self.comm_groups.setdefault(comm.name, comm)
+            if prev != comm:
+                raise ValueError(
+                    f"op {op.name!r}: comm group {comm.name!r} was already used as {prev!r}, got {comm!r}"
+                )
         sc = self.scopes[-1]
         node = {
             "op": idx,
@@ -580,6 +621,8 @@ class _Builder:
         }
         if attrs:
             node["attrs"] = attrs
+        if comm is not None:
+            node["comm"] = comm.name
         self.nodes.append(node)
 
 
@@ -832,6 +875,7 @@ class Graph:
         """Compile (cached) and load every op. Returns (name, compiled library path) per op."""
         from . import _core
 
+        use_nccl(self.data)
         return _core.resolve_graph_ops(self.to_json())
 
     def __repr__(self) -> str:
