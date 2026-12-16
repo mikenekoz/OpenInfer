@@ -10,7 +10,7 @@
 //       inputs=[oi.bf16], outputs=[oi.bf16],
 //       attrs=oi.Attrs(ranks=oi.i32),
 //       shape=lambda x, comm, ranks: [[*x[:-1], x[-1] * ranks]],
-//       link=["nccl"], comm=True,
+//       comm=True,
 //   )
 #include <cstdint>
 #include <cstring>
@@ -155,7 +155,7 @@ OI_EXPORT size_t oi_workspace(const oi_tensor_t* max_inputs, int32_t n_inputs,
 OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t* in, int32_t n_in,
                          oi_tensor_t* out, int32_t n_out, const void* attrs, size_t attrs_len,
                          void* ws, size_t ws_bytes, void* stream) {
-    if (ctx == nullptr || ctx->comm == nullptr || ctx->comm->nccl == nullptr ||
+    if (ctx == nullptr || ctx->comm == nullptr || ctx->comm->handle == nullptr ||
         ctx->comm->size < 2)
         return OI_ERR_INVALID_ARG;
     if (n_in != 1 || n_out != 1 || attrs == nullptr || attrs_len != sizeof(oi::Attrs))
@@ -188,7 +188,7 @@ OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t* in, int32_t
     if (sendcount > max_i64 / R) return OI_ERR_INVALID_ARG;
     const int64_t total_elems = R * sendcount;
 
-    auto comm = static_cast<ncclComm_t>(ctx->comm->nccl);
+    auto comm = static_cast<ncclComm_t>(ctx->comm->handle);
     auto cu_stream = static_cast<cudaStream_t>(stream);
     if (N == 1) {
         // [R, 1, C] and [1, R, C] have identical layout: gather directly into y.

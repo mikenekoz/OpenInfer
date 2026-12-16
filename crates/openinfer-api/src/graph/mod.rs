@@ -454,9 +454,6 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
         if let Some(bad) = op.link.iter().find(|l| !crate::ops::valid_link_name(l)) {
             return Err(err(format!("link library {bad:?} is not a library name")));
         }
-        if !op.comm && op.link.iter().any(|l| l == "nccl") {
-            return Err(err("link library \"nccl\" requires comm: true".into()));
-        }
         ops.push(OpDecl {
             inputs: dtypes(&op.inputs)?,
             outputs: dtypes(&op.outputs)?,

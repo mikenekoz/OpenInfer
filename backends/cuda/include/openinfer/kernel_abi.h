@@ -89,12 +89,12 @@ typedef struct {
 
 /* A communication group, as the rank running the kernel sees it. Created and destroyed by the
  * framework; kernels only use it. Every rank of the group launches the same ops in the same
- * order, so a kernel may call NCCL collectives on its stream, during capture too. */
+ * order, so a kernel may call collectives on its stream, during capture too. */
 typedef struct {
     uint32_t struct_size;
     int32_t  rank;         /* this process in the group: 0 .. size-1 */
     int32_t  size;         /* ranks in the group, at least 2 */
-    void*    nccl;         /* ncclComm_t */
+    void*    handle;       /* the collective library's communicator: ncclComm_t on CUDA */
     /* append only */
 } oi_comm_t;
 

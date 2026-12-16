@@ -1,7 +1,7 @@
 //! Rendezvous: how the ranks of a job find each other, before any GPU communication.
 //!
 //! Rank 0 listens on a TCP address, every other rank dials it, and from then on they can
-//! [`Rendezvous::all_gather`] small values through rank 0: NCCL's unique ids, whether everyone got
+//! [`Rendezvous::all_gather`] small values through rank 0: communicators' unique ids, whether everyone got
 //! this far. Ranks may be on one machine or on several; a rank only knows its number, the world
 //! size, rank 0's address and the job's token. Who starts the ranks is the launcher's business.
 //!

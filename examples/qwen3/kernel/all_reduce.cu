@@ -8,7 +8,7 @@
 //   oi.register_op(
 //       "all_reduce_bf16", source="kernel/all_reduce.cu",
 //       inputs=[oi.bf16], outputs=[oi.bf16],
-//       inplace={0: 0}, link=["nccl"], comm=True,
+//       inplace={0: 0}, comm=True,
 //   )
 #include <limits>
 
@@ -46,7 +46,7 @@ bool checked_numel(const oi_tensor_t& t, int64_t& out) {
 OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t* in, int32_t n_in,
                          oi_tensor_t* out, int32_t n_out, const void*, size_t attrs_len,
                          void*, size_t, void* stream) {
-    if (ctx == nullptr || ctx->comm == nullptr || ctx->comm->nccl == nullptr ||
+    if (ctx == nullptr || ctx->comm == nullptr || ctx->comm->handle == nullptr ||
         ctx->comm->size < 2)
         return OI_ERR_INVALID_ARG;
     if (n_in != 1 || n_out != 1 || attrs_len != 0) return OI_ERR_INVALID_ARG;
@@ -64,6 +64,6 @@ OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t* in, int32_t
 
     const ncclResult_t st = ncclAllReduce(
         x.data, y.data, static_cast<size_t>(n), dt, ncclSum,
-        static_cast<ncclComm_t>(ctx->comm->nccl), static_cast<cudaStream_t>(stream));
+        static_cast<ncclComm_t>(ctx->comm->handle), static_cast<cudaStream_t>(stream));
     return st == ncclSuccess ? OI_OK : OI_ERR_CUDA;
 }

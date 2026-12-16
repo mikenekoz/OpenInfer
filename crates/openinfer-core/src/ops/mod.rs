@@ -25,7 +25,7 @@ use openinfer_api::dtype::DType;
 use openinfer_api::memory::DeviceRegion;
 use openinfer_api::ops::{AttrBytes, AttrError, AttrValue, OpDecl, TensorDesc};
 
-use crate::comm::{nccl, Comm};
+use crate::comm::{backend, Comm};
 use crate::device::{BackendError, Stream};
 use library::OpLibrary;
 
@@ -75,7 +75,7 @@ impl OpRegistry {
 
     /// Compile the declaration's source (cached) and register the op.
     pub fn register(&mut self, decl: OpDecl, compiler: &Compiler) -> Result<Arc<OpDef>, OpError> {
-        let library = compiler.compile(&decl.source, &decl.link)?;
+        let library = compiler.compile(&decl.source, &decl.link, decl.comm)?;
         self.register_library(decl, &library)
     }
 
@@ -98,8 +98,8 @@ impl OpRegistry {
             return if same { Ok(def.clone()) } else { Err(OpError::ConflictingDecl { name: decl.name, path }) };
         }
 
-        if decl.links_nccl() && nccl::loaded().is_none() {
-            return Err(OpError::Load { path, message: compile::NCCL_FIRST.into() });
+        if decl.comm && backend::loaded().is_none() {
+            return Err(OpError::Load { path, message: compile::LIBRARY_FIRST.into() });
         }
         let lib = match self.libraries.get(&path) {
             Some(l) => l.clone(),

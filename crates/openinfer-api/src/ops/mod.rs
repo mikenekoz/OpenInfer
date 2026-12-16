@@ -36,15 +36,9 @@ pub struct OpDecl {
     /// `_`, `+`, `-` and `.` only.
     pub link: Vec<String>,
     /// The op communicates: each call names a communication group ([`crate::graph::Node::comm`])
-    /// and the kernel gets that group's communicator in its context.
+    /// and the kernel gets that group's communicator in its context. The op is linked with the
+    /// device backend's collective library, which is not listed in `link`.
     pub comm: bool,
-}
-
-impl OpDecl {
-    /// Whether the op calls NCCL, which must be loaded before the op is compiled or loaded.
-    pub fn links_nccl(&self) -> bool {
-        self.link.iter().any(|l| l == "nccl")
-    }
 }
 
 /// Whether `name` may be given to the linker as `-l<name>`: it cannot be read as another flag.

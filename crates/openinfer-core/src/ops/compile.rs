@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use super::OpError;
+use crate::comm::backend;
 
 /// The kernel ABI header, written into the cache so op sources can include it.
 const ABI_HEADER: &str =
@@ -23,9 +24,10 @@ const ABI_HEADER: &str =
 /// Bumped when the way ops are built changes, to invalidate old cache entries.
 const CACHE_FORMAT: &str = "openinfer-op-v1";
 
-/// Why an op that links NCCL is refused before NCCL is loaded ([`crate::comm::nccl`]).
-pub(super) const NCCL_FIRST: &str =
-    "it links NCCL, which must be loaded first (comm::nccl::load), so that the op uses the same copy";
+/// Why an op that communicates is refused before the collective library is loaded
+/// ([`crate::comm::backend`]).
+pub(super) const LIBRARY_FIRST: &str =
+    "it communicates, so the collective library must be loaded first, for the op to use the same copy";
 
 #[derive(Clone, Debug)]
 pub struct Compiler {
@@ -81,8 +83,8 @@ impl Compiler {
 
     /// Compile `source` linked against the libraries `link` (`cublasLt` for `-lcublasLt`; looked
     /// up in the CUDA toolkit first), or find it in the cache, and return the shared library's
-    /// path. `nccl` is the loaded copy of NCCL, with its header.
-    pub fn compile(&self, source: &Path, link: &[String]) -> Result<PathBuf, OpError> {
+    /// path. An op that communicates (`comm`) is also linked with the loaded collective library.
+    pub fn compile(&self, source: &Path, link: &[String], comm: bool) -> Result<PathBuf, OpError> {
         let fail = |message: String| OpError::Compile { file: source.to_owned(), message };
         if let Some(bad) = link.iter().find(|l| !openinfer_api::ops::valid_link_name(l)) {
             return Err(fail(format!("link library {bad:?} is not a library name")));
@@ -101,13 +103,10 @@ impl Compiler {
         args.push(format!("-I{}", include.display()));
         args.push(format!("-I{}", source.parent().unwrap_or(Path::new("/")).display()));
         let mut libs: Vec<String> = Vec::new();
-        let (nccl, link): (Vec<&String>, Vec<&String>) = link.iter().partition(|l| *l == "nccl");
-        if !nccl.is_empty() {
-            let nccl = crate::comm::nccl::loaded().ok_or_else(|| fail(NCCL_FIRST.into()))?;
-            args.push(format!("-I{}", nccl.include_dir().display()));
-            // no rpath: at load time the linker must find the copy already in the process
-            libs.push(format!("-L{}", nccl.lib_dir().display()));
-            libs.push("-l:libnccl.so.2".into());
+        if comm {
+            let library = backend::loaded().ok_or_else(|| fail(LIBRARY_FIRST.into()))?;
+            args.extend(library.compile_args());
+            libs.extend(library.link_args());
         }
         if !link.is_empty() {
             // the toolkit's libraries, found again at load time without LD_LIBRARY_PATH

@@ -49,7 +49,7 @@ my-model/
 | **stream 与 event** | 创建 stream；记录 / 等待 event；CUDA Graph 捕获与重放 | 跨 stream 的依赖必须显式表达 |
 | **块存储** | 在内存区域上按固定大小切块；分配和回收；引用计数；租约；预留空块；为推测解码预留回滚能力 | 引用计数大于 0 或被租用的块不能被释放或覆盖；重复释放会被检测到；空块永不分配 |
 | **传输** | 在同一缓存组的两个池之间异步搬运一组块（显存 ↔ 锁页内存，或池内）；完成后交还租约（7.4.7） | 传输完成之前，源块和目标块都被钉住 |
-| **通信组** | 让各 rank 互相找到；按组名（如 `"tp"`）为一组 rank 创建 NCCL 通信器（7.12） | 通信器由框架创建和销毁，算子只能使用 |
+| **通信组** | 让各 rank 互相找到；按组名（如 `"tp"`）为一组 rank 创建通信器（7.12） | 通信器由框架创建和销毁，算子只能使用 |
 | **算子调用** | 按 Python 侧的算子声明编译、加载算子（一个源文件一个算子）；构造 `oi_context_t` 并调用算子 | 算子库导出 `oi_run`、ABI 版本一致；建图时检查张量个数与 dtype 符合声明 |
 | **追踪** | 区间、瞬时事件、计数器；CPU 和 GPU 时间戳（7.8） | 关闭的打点只做一次原子读与分支，参数不求值；关闭时 GPU 图不变 |
 
@@ -200,7 +200,7 @@ python abc.py
 - **rank 进程不执行用户的 Python 代码**：模型结构由主控 trace 成 JSON 发过去。用户不需要写 `if __name__ == "__main__"`，abc.py 里的副作用也不会在每个 rank 上重复发生。
 - **算子只在主控编译一次**，所有 rank 共用；启动时检查各卡架构一致，不一致则报错。
 - **退出要可靠**：rank 进程设置 `PR_SET_PDEATHSIG`，主控即使被 `kill -9` 也会随之退出，不留下占着显存的进程；任何一个 rank 进程异常退出，主控就停掉所有 rank 并以错误码退出（见 7.10）。
-- **一个 rank 一个进程，一个进程只用一张卡**：rank 进程启动时选定 GPU，之后不再切换。多 rank 之间靠通信组（NCCL）协作，不共享进程。
+- **一个 rank 一个进程，一个进程只用一张卡**：rank 进程启动时选定 GPU，之后不再切换。多 rank 之间靠通信组协作，不共享进程。
 - **rank 进程内只有一个设备线程调用 CUDA**：负责执行器驱动循环、算子发射和传输提交。arena、stream、event、算子实例都在这个线程上创建和使用。
 - **其他线程不碰 CUDA API**：HTTP 服务、tokenizer、调度器的 CPU 计算等放在其他线程，与设备线程之间通过通道和锁页暂存区交换数据。
 - **GPU 并发靠多条 stream，不靠多线程**：一个设备线程可以驱动多条 stream（计算、拷贝等），依赖用 event 显式表达；CPU 调度与 GPU 计算的重叠靠异步提交和双缓冲实现。
@@ -310,7 +310,7 @@ add = oi.register_op("add_bf16", source="kernel/add.cu",
 - **函数名固定**：每个算子都导出 `oi_run` / `oi_workspace` / `oi_init` / `oi_destroy`，每个 `.so` 单独以 `RTLD_LOCAL` 加载，不会冲突。`oi_abi_version()` 由头文件定义，加载时检查，不兼容就拒绝加载并给出明确报错。
 - **Python 侧的声明是唯一依据**：名字、源文件、各输入输出的 dtype、attrs 的结构都由 `register_op` 给出。名字只是标签，框架不检查它和代码是否一致（写着 gelu、实际是 relu，是作者自己的错）。同一个源文件可以用不同名字注册多次，比如一个文件按运行时 dtype 分派，分别注册成 `rmsnorm_bf16`、`rmsnorm_f16`；它们共用一个编译结果。
 - **算子是纯计算**：不分配显存、不创建 stream。workspace 由显存规划器统一分配；需要多 rank 协调的资源（通信器）由框架创建，经 `oi_context_t` 传入。只属于本机一张卡的库句柄（如 cuBLASLt handle）由算子自己在 `oi_init` 里按设备共享一份（引用计数，`oi_destroy` 归还），框架核心因此不链接这些库。
-- **链接库**：`register_op(..., link=["cublasLt"])` 声明算子要链接的库（只允许库名字符），计入编译缓存的 key。`"nccl"` 例外：它链接的是框架加载的那一份 NCCL，并且必须同时声明 `comm=True`（7.12）。
+- **链接库**：`register_op(..., link=["cublasLt"])` 声明算子要链接的库（只允许库名字符），计入编译缓存的 key。通信库不写在这里：声明了 `comm=True` 的算子由框架链接当前设备的通信库（7.12）。
 - **可选的 `oi_prepare`**：`int32_t oi_prepare(const oi_context_t*, const oi_tensor_t* inputs, int32_t n, const oi_tensor_t* outputs, int32_t m, const void* attrs, size_t len, size_t workspace_bytes)` 只给张量描述（形状、步长、dtype，不读写数据）。执行器在捕获每个 CUDA Graph 桶之前，对每个节点按该桶的形状调用一次，让算子在捕获之外做主机端的准备（如 GEMM 选算法并缓存）；eager 执行的形状由算子在 `oi_run` 里自己准备。不能拿真实数据做预热：图里有写缓存的算子，输入区的旧数据会写坏缓存。
 - **C 结构体**：首字段都是 `struct_size`，新字段只能追加在末尾（`oi_tensor_t` 例外：它在热路径上按数组传递，保持紧凑）。
 - **attrs**：按声明的字段顺序、C 结构体的自然对齐规则打包（标量 `i32/i64/u32/f32/f64/bool` 与定长数组）；没有 `struct_size` 头，算子应检查 `attrs_len == sizeof(结构体)`。
@@ -1035,16 +1035,18 @@ M0 只有机制：一个 rank 进程拿到自己的位置后，能找到其他 r
 ```python
 tp = oi.CommGroup("tp", [[0, 1]], world_rank=0)     # .rank、.size 是组内的编号和大小
 all_reduce = oi.register_op("all_reduce", source="kernel/all_reduce.cu", inputs=[BF16], outputs=[BF16],
-                            inplace={0: 0}, link=["nccl"], comm=True)
+                            inplace={0: 0}, comm=True)
 h = all_reduce(h, comm=tp)
 ```
 
 - **组**：一个名字对应若干个互不相交的 rank 列表，每个 rank 最多在其中一个里；在列表中的位置就是组内编号。只有 1 个 rank 的组可以构造（`tp=1` 时模型照样读 `tp.size`），但不能传给通信算子。
 - 通信算子的 `shape=` 函数会多收到一个 `comm` 参数，用来算输出形状（如 all_gather）。`oi_workspace` 拿不到通信组，需要组大小的算子把它声明成 attr（见 `examples/qwen3/kernel/all_gather.cu`）。
 - **图只写组名**（`ops[i].comm`、`nodes[n].comm`）。组的成员表 `GroupTable` 放在图旁边，所有 rank 相同。
-- **算子自己调 NCCL**：框架不包装集合通信，只把通信器放进 `ctx->comm`：`oi_comm_t {struct_size, rank, size, nccl}`。没声明 `comm` 的算子拿到空指针。
+- **算子自己调通信库**：框架不包装集合通信，只把通信器放进 `ctx->comm`：`oi_comm_t {struct_size, rank, size, handle}`，`handle` 在 CUDA 上是 `ncclComm_t`。没声明 `comm` 的算子拿到空指针。
 
-**rank 怎么互相找到**（`comm::rendezvous`）：rank 0 监听一个 TCP 地址，其他 rank 连上来，之后可以 `all_gather` 小数据（NCCL 的唯一 id、“大家都到这一步了吗”）。
+**框架不绑定 NCCL**（2026-12-16 定）：声明、图格式、ABI、编译和建引擎的流程里都没有它，只认“当前设备的通信库”。NCCL 是 CUDA 后端的实现，收在 `comm/nccl.rs` 一个文件里：加载、编译和链接参数、唯一 id、加入组、预热、查显存、销毁；Python 侧只有 `comm.find_library` 负责找到 pip 包。接 AMD 时加一个同样内容的 RCCL 文件，在 `comm/mod.rs` 里选用；到那时有了第二种实现，再决定要不要提取 trait。通信算子和其他算子一样，每种设备各写各的源文件。下面是 CUDA 后端的做法。
+
+**rank 怎么互相找到**（`comm::rendezvous`）：rank 0 监听一个 TCP 地址，其他 rank 连上来，之后可以 `all_gather` 小数据（通信器的唯一 id、“大家都到这一步了吗”）。
 
 - rank 只知道自己的编号、总数、rank 0 的地址和任务口令，**不知道机器**，所以单机和多机走同一套代码。
 - 每次调用都有截止时间：谁没来、谁中途断开，其他 rank 都会报错并写明是哪个 rank，不会挂住。
@@ -1052,7 +1054,7 @@ h = all_reduce(h, comm=tp)
 
 **建通信器**（`build_engine(resolved, device, Some(&mut job))`）：
 
-1. **先加载 NCCL，再编译和加载算子**。算子库会绑定进程里已有的那份 `libnccl.so.2`；顺序反了，进程里会有两份 NCCL（实测）。所以 NCCL 没加载时，链接它的算子会被拒绝编译和加载。需要 2.30 以上，位置由 `OPENINFER_NCCL` 给出，Python 侧自动指向 pip 包 `nvidia-nccl-cu13`。图里没有通信算子就不需要 NCCL。
+1. **先加载 NCCL，再编译和加载算子**。算子库会绑定进程里已有的那份 `libnccl.so.2`；顺序反了，进程里会有两份 NCCL（实测）。所以 NCCL 没加载时，通信算子会被拒绝编译和加载。需要 2.30 以上，位置由 `OPENINFER_NCCL` 给出，Python 侧自动指向 pip 包 `nvidia-nccl-cu13`。图里没有通信算子就不需要 NCCL。
 2. 各 rank 交换并比较组成员表和 NCCL 版本，不一致就报错。不比较的话，会在 NCCL 里互相等待。
 3. 按组名顺序逐个创建通信器，各 rank 顺序相同，不会交叉等待。每建一个就跑一次 4 字节的 all_reduce，让 NCCL 把缓冲区分配完。
 4. **显存**：从 `memory` 里减去各通信器的占用（`ncclCommMemStats`），剩下的才是框架的显存区。默认设置下每个通信器约 1.1 GiB（实测，同卡两个 rank）。每个进程另有约 220–290 MiB 的固定开销，和 CUDA context 一样不计入 `memory`。
@@ -1159,7 +1161,8 @@ engine.save("run.json", port=8000)                 # 或者：存档，以后 py
 | 生产级 serving，同时便于扩展 | 既要能上线服务，又要能方便地在各个部件上验证新想法 |
 | 原语 + 递归组件，单一组合机制 | 可以在任意部件上做改动，又避免“插件的插件” |
 | 原语共 7 项（含通信组） | 通信器需要多 rank 协调创建，组件无法自行完成 |
-| 通信算子自己调 NCCL，框架只给通信器 | 框架不带算子；包一层集合通信的接口只会跟不上 NCCL |
+| 通信算子自己调通信库，框架只给通信器 | 框架不带算子；包一层集合通信的接口只会跟不上 NCCL、RCCL |
+| 通用代码不出现 NCCL，算子只写 `comm=True` | 以后要支持 AMD；写进用户的算子声明和 ABI 之后就很难再改 |
 | 图只写通信组名，成员表放在图旁边 | 不同 rank 用到的组可以不同；成员写进图里，各 rank 的图就没法比较和复用 |
 | NCCL 在运行时加载，且早于任何算子 | 单卡用户不需要装 NCCL；顺序反了进程里会有两份 |
 | rank 只认编号和地址，不认机器 | 单机和多机用同一套原语，机器由启动器（以后是单控制器 + 各机代理）管 |

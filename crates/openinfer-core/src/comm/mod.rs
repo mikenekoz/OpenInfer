@@ -1,4 +1,4 @@
-//! Communication-group primitive: how the ranks of a job find each other, and the NCCL
+//! Communication-group primitive: how the ranks of a job find each other, and the
 //! communicators ops run collectives with (docs/design.md 7.12).
 //!
 //! ```text
@@ -8,12 +8,16 @@
 //! OpInstance     holds its group's communicator; the kernel finds it in oi_context_t.comm
 //! ```
 //!
-//! The framework creates and destroys communicators and wraps no collectives: ops call NCCL
-//! themselves, on the stream they are given, captured or not. A rank knows its number and not
-//! where the others run, so one machine and several look the same here.
+//! The framework creates and destroys communicators and wraps no collectives: ops call the
+//! device's collective library themselves, on the stream they are given, captured or not. Which
+//! library that is, only `backend` knows. A rank knows its number and not where the others run, so
+//! one machine and several look the same here.
 
-pub mod nccl;
+pub(crate) mod nccl;
 pub mod rendezvous;
+
+/// The device's collective library. Another device brings a file with the same items, chosen here.
+pub(crate) use nccl as backend;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -23,7 +27,7 @@ use openinfer_api::memory::MemTag;
 
 use crate::device::{ArenaError, BackendError, DeviceArena, Stream};
 use crate::ops::abi;
-use nccl::{Nccl, NcclError, RawComm, UniqueId};
+use backend::{Library, RawComm, UniqueId, ID_BYTES};
 use rendezvous::{Rendezvous, RendezvousError};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,9 +37,9 @@ pub enum CommError {
     #[error(transparent)]
     Rendezvous(#[from] RendezvousError),
     #[error(transparent)]
-    Nccl(#[from] NcclError),
+    Library(#[from] backend::Error),
     #[error("communication group {group:?}: {source}")]
-    Group { group: String, source: NcclError },
+    Group { group: String, source: backend::Error },
     #[error(transparent)]
     Arena(#[from] ArenaError),
     #[error(transparent)]
@@ -64,7 +68,7 @@ pub struct Comm {
     /// What kernels see.
     abi: abi::Comm,
     group: String,
-    nccl: &'static Nccl,
+    library: &'static Library,
 }
 
 impl Comm {
@@ -89,7 +93,7 @@ impl Comm {
 
 impl Drop for Comm {
     fn drop(&mut self) {
-        if let Err(e) = unsafe { self.nccl.destroy(self.abi.nccl) } {
+        if let Err(e) = unsafe { self.library.destroy(self.abi.handle) } {
             eprintln!("openinfer: failed to destroy the communicator of group {:?}: {e}", self.group);
         }
     }
@@ -104,13 +108,13 @@ pub struct CommGroups {
 
 impl CommGroups {
     /// Create this rank's communicators on `device`, the calling thread's. Every rank of the job
-    /// calls this at the same point, and it returns once all are done. NCCL must be loaded.
+    /// calls this at the same point, and it returns once all are done.
     pub fn init(job: &mut Job, device: u32) -> Result<Self, CommError> {
-        let nccl = nccl::load()?;
+        let library = backend::load()?;
         let Job { rendezvous, groups } = job;
         let rank = rendezvous.rank();
-        // ranks that see different groups, or run different versions of NCCL, would hang in it
-        let view = format!("{} NCCL {}", serde_json::to_string(groups).expect("plain data"), nccl.version());
+        // ranks that see different groups, or run different versions of the library, would hang in it
+        let view = format!("{} {}", serde_json::to_string(groups).expect("plain data"), library.version());
         for (r, other) in rendezvous.all_gather("communication groups", view.as_bytes())?.iter().enumerate() {
             if other != view.as_bytes() {
                 return Err(CommError::Config(format!(
@@ -133,18 +137,18 @@ impl CommGroups {
         let mut made = Vec::new();
         for (_, _, position) in groups.of_rank(rank) {
             if position == 0 {
-                made.extend(nccl.unique_id()?.0);
+                made.extend(library.unique_id()?.0);
             }
         }
         let ids = rendezvous.all_gather("communicator ids", &made)?;
         let id_of = |group: &str, first: u32| -> UniqueId {
             let nth = groups.of_rank(first).filter(|g| g.2 == 0).position(|g| g.0 == group).expect("the same table");
-            let (chunks, _) = ids[first as usize].as_chunks::<128>();
+            let (chunks, _) = ids[first as usize].as_chunks::<ID_BYTES>();
             UniqueId(chunks[nth])
         };
 
         // Every rank goes through its groups in the same order, so no two ranks wait for each
-        // other in different groups. The first collective makes NCCL connect and allocate its
+        // other in different groups. The first collective makes the library connect and allocate its
         // buffers, which it must do before the arena takes the memory: run a small one now.
         let scratch = DeviceArena::with_capacity(device, 256)?.carve(4, MemTag::Runtime)?;
         let stream = Stream::new(device)?;
@@ -153,11 +157,11 @@ impl CommGroups {
         for (group, list, position) in groups.of_rank(rank) {
             let fail = |source| CommError::Group { group: group.to_owned(), source };
             let size = list.len() as u32;
-            let raw: RawComm = nccl.init_rank(id_of(group, list[0]), position, size).map_err(fail)?;
-            let comm = Rc::new(Comm { abi: abi::Comm::new(position, size, raw), group: group.to_owned(), nccl });
-            unsafe { nccl.sum_bytes(raw, scratch.ptr(), 4, stream.as_raw()) }.map_err(fail)?;
+            let raw: RawComm = library.init_rank(id_of(group, list[0]), position, size).map_err(fail)?;
+            let comm = Rc::new(Comm { abi: abi::Comm::new(position, size, raw), group: group.to_owned(), library });
+            unsafe { library.warm_up(raw, scratch.ptr(), 4, stream.as_raw()) }.map_err(fail)?;
             stream.synchronize()?;
-            bytes += unsafe { nccl.memory(raw) }.map_err(fail)?;
+            bytes += unsafe { library.memory(raw) }.map_err(fail)?;
             comms.insert(group.to_owned(), comm);
         }
         rendezvous.barrier("communicators ready")?;

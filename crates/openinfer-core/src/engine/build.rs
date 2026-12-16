@@ -33,7 +33,7 @@ pub struct BuildReport {
     pub weight_bytes: u64,
     pub activation_bytes: u64,
     pub input_bytes: u64,
-    /// NCCL's buffers: part of the configured memory, outside the arena.
+    /// The communicators' buffers: part of the configured memory, outside the arena.
     pub comm_bytes: u64,
     /// Name, bytes, and units per cache group in spec order.
     pub cache_groups: Vec<(String, u64, u64)>,

@@ -51,7 +51,7 @@ fn archive(dir: &Path) -> String {
     let comm_op = |name: &str, attrs: serde_json::Value, inplace: serde_json::Value| {
         let source = format!("{KERNELS}/../../qwen3/kernel/{name}.cu");
         json!({"name": name, "source": source, "inputs": ["f32"], "outputs": ["f32"], "attrs": attrs,
-               "inplace": inplace, "link": ["nccl"], "comm": true})
+               "inplace": inplace, "comm": true})
     };
     json!({
         "version": 1,

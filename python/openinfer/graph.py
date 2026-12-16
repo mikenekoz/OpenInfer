@@ -16,7 +16,7 @@ from typing import Callable
 
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
-from .comm import CommGroup, use_nccl
+from .comm import CommGroup, find_library
 from .types import Attrs, ScalarType, check_dtype, f32, i32, i64
 from .weights import WeightExpr, WeightManifest, weight_manifest
 
@@ -162,7 +162,8 @@ def register_op(
       the CUDA toolkit first).
     - `comm`: whether the op communicates across a group (`oi.CommGroup`). Each call takes
       `comm=group` (passed on to `shape=` too), and the kernel receives that group's
-      communicator in its context. Required when `link` includes `"nccl"`.
+      communicator in its context. The op is linked with the device's collective library
+      (NCCL on CUDA), which does not go in `link`.
     """
     if not isinstance(name, str) or not name:
         raise TypeError("op name must be a non-empty string")
@@ -201,8 +202,6 @@ def register_op(
     for lib in link:
         if not (isinstance(lib, str) and re.fullmatch(r"[A-Za-z0-9_+.][A-Za-z0-9_+.-]*", lib)):
             raise ValueError(f"op {name!r}: link {lib!r} must be a library name like 'cublasLt'")
-    if "nccl" in link and not comm:
-        raise ValueError(f"op {name!r}: link includes 'nccl', which requires comm=True")
     return Op(name, source, ins, outs, attrs, shape, inplace, writes, link, comm)
 
 
@@ -865,7 +864,7 @@ class Graph:
         """Compile (cached) and load every op. Returns (name, compiled library path) per op."""
         from . import _core
 
-        use_nccl(self.data)
+        find_library(self.data)
         return _core.resolve_graph_ops(self.to_json())
 
     def __repr__(self) -> str:

@@ -288,20 +288,12 @@ fn comm_ops_and_nodes() {
     assert!(g.nodes().iter().all(|n| n.comm.is_none()));
 
     let mut v = tiny();
-    v["ops"][1]["link"] = json!(["nccl"]);
     v["ops"][1]["comm"] = json!(true);
     v["nodes"][1]["comm"] = json!("tp");
     let g = parse(&v).unwrap();
     assert!(g.ops()[1].comm);
     assert_eq!(g.nodes()[1].comm.as_deref(), Some("tp"));
     assert_eq!(g.nodes()[0].comm, None);
-
-    v["ops"][1]["link"] = json!([]);
-    assert_eq!(parse(&v).unwrap().nodes()[1].comm.as_deref(), Some("tp"));
-
-    let mut bad = tiny();
-    bad["ops"][1]["link"] = json!(["nccl"]);
-    assert!(err_of(&bad).contains("\"nccl\" requires comm: true"));
 
     let mut missing = v.clone();
     missing["nodes"][1].as_object_mut().unwrap().remove("comm");

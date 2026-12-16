@@ -58,12 +58,12 @@ pub struct Comm {
     pub struct_size: u32,
     pub rank: i32,
     pub size: i32,
-    pub nccl: *mut c_void,
+    pub handle: *mut c_void,
 }
 
 impl Comm {
-    pub fn new(rank: u32, size: u32, nccl: *mut c_void) -> Self {
-        Self { struct_size: std::mem::size_of::<Self>() as u32, rank: rank as i32, size: size as i32, nccl }
+    pub fn new(rank: u32, size: u32, handle: *mut c_void) -> Self {
+        Self { struct_size: std::mem::size_of::<Self>() as u32, rank: rank as i32, size: size as i32, handle }
     }
 }
 

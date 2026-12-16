@@ -1,4 +1,4 @@
-"""Communication groups for multi-rank tracing, and NCCL discovery."""
+"""Communication groups for multi-rank tracing, and where the collective library is."""
 
 from __future__ import annotations
 
@@ -77,9 +77,12 @@ class CommGroup:
         return f"CommGroup({self.name!r}, {[list(r) for r in self.lists]!r}, world_rank={self.world_rank})"
 
 
-def use_nccl(graph_data: dict) -> None:
-    """Set `OPENINFER_NCCL` from the `nvidia.nccl` pip package when an op of the graph links it."""
-    if not any("nccl" in op["link"] for op in graph_data["ops"]):
+def find_library(graph_data: dict) -> None:
+    """Tell the Rust side where the device's collective library is, when an op communicates.
+
+    On CUDA that is NCCL: set `OPENINFER_NCCL` to the `nvidia.nccl` pip package.
+    """
+    if not any(op.get("comm") for op in graph_data["ops"]):
         return
     if os.environ.get("OPENINFER_NCCL"):
         return
@@ -90,6 +93,6 @@ def use_nccl(graph_data: dict) -> None:
     locs = None if spec is None else spec.submodule_search_locations
     if not locs:
         raise ImportError(
-            "the graph has ops that link NCCL: pip install nvidia-nccl-cu13 or set OPENINFER_NCCL"
+            "the graph has ops that communicate, which need NCCL: pip install nvidia-nccl-cu13 or set OPENINFER_NCCL"
         )
     os.environ["OPENINFER_NCCL"] = locs[0]

@@ -713,7 +713,7 @@ def test_example_stages():
 
 
 def test_comm_ops_and_trace(tmp_path, monkeypatch):
-    from openinfer.comm import use_nccl
+    from openinfer.comm import find_library
 
     (tmp_path / "all_reduce.cu").write_text("")
     (tmp_path / "all_gather.cu").write_text("")
@@ -730,11 +730,11 @@ def test_comm_ops_and_trace(tmp_path, monkeypatch):
 
     all_reduce = oi.register_op(
         "all_reduce", source=tmp_path / "all_reduce.cu", inputs=[oi.bf16], outputs=[oi.bf16],
-        inplace={0: 0}, link=["nccl"], comm=True,
+        inplace={0: 0}, comm=True,
     )
     all_gather = oi.register_op(
         "all_gather", source=tmp_path / "all_gather.cu", inputs=[oi.bf16], outputs=[oi.bf16],
-        attrs=oi.Attrs(ranks=oi.i32), link=["nccl"], comm=True,
+        attrs=oi.Attrs(ranks=oi.i32), comm=True,
         shape=lambda x, *, comm, ranks: [[*x[:-1], x[-1] * comm.size]],
     )
 
@@ -746,7 +746,6 @@ def test_comm_ops_and_trace(tmp_path, monkeypatch):
 
     g = oi.trace(M(), inputs={"x": oi.Input([oi.T, 32], oi.bf16)})
     assert [op["comm"] for op in g.data["ops"]] == [True, True, False]
-    assert [op["link"] for op in g.data["ops"]] == [["nccl"], ["nccl"], []]
     assert [n.get("comm") for n in g.data["nodes"]] == ["tp", "tp", None]
     assert "comm" not in g.data["nodes"][2]
     assert g.data["nodes"][1]["attrs"] == {"ranks": 2}
@@ -757,28 +756,28 @@ def test_comm_ops_and_trace(tmp_path, monkeypatch):
 
     monkeypatch.delenv("OPENINFER_NCCL", raising=False)
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-    use_nccl(tiny_graph().data)
+    find_library(tiny_graph().data)
     assert "OPENINFER_NCCL" not in os.environ
     with pytest.raises(ImportError, match="nvidia-nccl-cu13.*OPENINFER_NCCL"):
-        use_nccl(g.data)
+        find_library(g.data)
 
     def missing_ns(name):
         raise ModuleNotFoundError(name)
 
     monkeypatch.setattr(importlib.util, "find_spec", missing_ns)
     with pytest.raises(ImportError, match="nvidia-nccl-cu13"):
-        use_nccl(g.data)
+        find_library(g.data)
 
     class FakeSpec:
         submodule_search_locations = [str(tmp_path / "nccl")]
 
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: FakeSpec if name == "nvidia.nccl" else None)
-    use_nccl(g.data)
+    find_library(g.data)
     assert os.environ["OPENINFER_NCCL"] == str(tmp_path / "nccl")
 
     monkeypatch.setenv("OPENINFER_NCCL", "/custom/nccl")
     monkeypatch.setattr(importlib.util, "find_spec", missing_ns)
-    use_nccl(g.data)
+    find_library(g.data)
     assert os.environ["OPENINFER_NCCL"] == "/custom/nccl"
 
 
@@ -801,8 +800,6 @@ def test_comm_errors(tmp_path):
     with pytest.raises(ValueError, match="empty"):
         oi.CommGroup("tp", [[]], 0)
 
-    with pytest.raises(ValueError, match="nccl.*comm=True"):
-        oi.register_op("c", source=src, inputs=[oi.bf16], outputs=[oi.bf16], link=["nccl"])
     for bad in ("comm", "out"):
         with pytest.raises(ValueError, match="reserved"):
             oi.register_op("c", source=src, inputs=[oi.bf16], outputs=[oi.bf16], attrs=oi.Attrs(**{bad: oi.i32}))
