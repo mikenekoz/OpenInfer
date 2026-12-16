@@ -9,7 +9,7 @@
 //       "all_gather_bf16", source="kernel/all_gather.cu",
 //       inputs=[oi.bf16], outputs=[oi.bf16],
 //       attrs=oi.Attrs(ranks=oi.i32),
-//       shape=lambda x, ranks: [x[:-1] + [x[-1] * ranks]],
+//       shape=lambda x, comm, ranks: [[*x[:-1], x[-1] * ranks]],
 //       link=["nccl"], comm=True,
 //   )
 #include <cstdint>

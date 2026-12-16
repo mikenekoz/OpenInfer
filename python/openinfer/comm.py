@@ -78,8 +78,8 @@ class CommGroup:
 
 
 def use_nccl(graph_data: dict) -> None:
-    """Set `OPENINFER_NCCL` from the `nvidia.nccl` pip package when `graph_data` has any comm op."""
-    if not any(op.get("comm") for op in graph_data.get("ops", ())):
+    """Set `OPENINFER_NCCL` from the `nvidia.nccl` pip package when an op of the graph links it."""
+    if not any("nccl" in op["link"] for op in graph_data["ops"]):
         return
     if os.environ.get("OPENINFER_NCCL"):
         return
@@ -90,6 +90,6 @@ def use_nccl(graph_data: dict) -> None:
     locs = None if spec is None else spec.submodule_search_locations
     if not locs:
         raise ImportError(
-            "cannot find NCCL for comm ops: pip install nvidia-nccl-cu13 or set OPENINFER_NCCL"
+            "the graph has ops that link NCCL: pip install nvidia-nccl-cu13 or set OPENINFER_NCCL"
         )
     os.environ["OPENINFER_NCCL"] = locs[0]

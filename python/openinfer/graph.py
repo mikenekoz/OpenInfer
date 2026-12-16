@@ -33,9 +33,6 @@ def _current() -> "_Builder | None":
 # ops
 
 
-_NO_COMM = object()
-
-
 class Op:
     """A kernel op declared by the model author. Call it on tensors inside `trace`."""
 
@@ -63,7 +60,7 @@ class Op:
             "comm": self.comm,
         }
 
-    def __call__(self, *inputs, out=None, comm=_NO_COMM, **attrs):
+    def __call__(self, *inputs, out=None, comm=None, **attrs):
         b = _current()
         if b is None:
             raise RuntimeError(f"op {self.name!r} called outside oi.trace")
@@ -76,20 +73,13 @@ class Op:
                 raise TypeError(f"op {self.name!r} input {i} is declared {want.name}, got {t.dtype.name}")
             tensors.append(t)
         if self.comm:
-            if comm is _NO_COMM:
-                raise TypeError(f"op {self.name!r} requires comm= (an oi.CommGroup)")
             if not isinstance(comm, CommGroup):
-                raise TypeError(f"op {self.name!r}: comm= must be an oi.CommGroup, got {comm!r}")
+                raise TypeError(f"op {self.name!r} communicates: it needs comm=, an oi.CommGroup, got {comm!r}")
             if comm.size == 1:
                 raise ValueError(
                     f"op {self.name!r}: comm group {comm.name!r} has size 1; skip the call when {comm.name}.size == 1"
                 )
-            prev = b.comm_groups.get(comm.name)
-            if prev is not None and prev != comm:
-                raise ValueError(
-                    f"op {self.name!r}: comm group {comm.name!r} was already used as {prev!r}, got {comm!r}"
-                )
-        elif comm is not _NO_COMM:
+        elif comm is not None:
             raise TypeError(f"op {self.name!r} does not take comm= (declared with comm=False)")
         values = self.attrs.check(self.name, attrs)
 

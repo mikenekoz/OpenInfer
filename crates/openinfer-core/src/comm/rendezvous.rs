@@ -34,7 +34,7 @@
 //! private network.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,9 @@ pub const MAX_PART: usize = 1 << 20;
 /// The longest rank 0 waits for one connection's Hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The longest one attempt to reach rank 0 may take, and the pause between attempts.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+const DIAL_INTERVAL: Duration = Duration::from_millis(100);
 const ABORT_TIMEOUT: Duration = Duration::from_millis(50);
 const MAX_PART_FRAME: usize = 1 + 4 + (MAX_HELLO as usize) + 4 + MAX_PART;
 
@@ -63,7 +66,7 @@ const ERR_MISMATCH: u8 = 1;
 const ERR_TIMEOUT: u8 = 2;
 const ERR_LOST: u8 = 3;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum RendezvousError {
     /// A wrong configuration, found before connecting.
     #[error("rendezvous: {0}")]
@@ -113,10 +116,6 @@ impl Rendezvous {
     /// may be one the system picked). Returns once all are in.
     pub fn host(listener: TcpListener, cfg: Config) -> Result<Self, RendezvousError> {
         check_config(&cfg, true)?;
-        if cfg.world_size == 1 {
-            let names = vec![cfg.name.clone()];
-            return Ok(Self { cfg, names, role: Role::Host(Vec::new()), failed: None });
-        }
         let deadline = Instant::now() + cfg.timeout;
         listener.set_nonblocking(true).map_err(|e| RendezvousError::Config(format!("listener: {e}")))?;
 
@@ -140,6 +139,7 @@ impl Rendezvous {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     last_stranger = Some(format!("accept failed: {e}"));
+                    thread::sleep(rem.min(POLL_INTERVAL));
                     continue;
                 }
             };
@@ -220,19 +220,10 @@ impl Rendezvous {
     /// rank 0 may start later, and wait until all ranks are in.
     pub fn join(addr: &str, cfg: Config) -> Result<Self, RendezvousError> {
         check_config(&cfg, false)?;
-        let addrs: Vec<SocketAddr> = addr
-            .to_socket_addrs()
-            .map_err(|e| RendezvousError::Config(format!("invalid address {addr:?}: {e}")))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(RendezvousError::Config(format!("address {addr:?} resolved to no socket addresses")));
-        }
-
         let deadline = Instant::now() + cfg.timeout;
-        let mut stream = dial(&addrs, addr, &cfg, deadline)?;
+        let mut stream = dial(addr, &cfg, deadline)?;
         stream
-            .set_nonblocking(false)
-            .and_then(|()| stream.set_nodelay(true))
+            .set_nodelay(true)
             .map_err(|e| RendezvousError::Lost { peer: "rank 0".into(), message: e.to_string() })?;
 
         let hello = encode_hello(&cfg);
@@ -284,12 +275,12 @@ impl Rendezvous {
     /// unusable: every later call fails with it.
     pub fn all_gather(&mut self, what: &str, bytes: &[u8]) -> Result<Vec<Vec<u8>>, RendezvousError> {
         if let Some(err) = &self.failed {
-            return Err(copy_err(err));
+            return Err(err.clone());
         }
         let res = self.try_all_gather(what, bytes);
         if let Err(err) = &res {
             self.role = Role::Closed;
-            self.failed = Some(copy_err(err));
+            self.failed = Some(err.clone());
         }
         res
     }
@@ -314,10 +305,6 @@ impl Rendezvous {
         }
         let Self { cfg, names, role, .. } = self;
         match role {
-            Role::Host(peers) if cfg.world_size == 1 => {
-                let _ = peers;
-                Ok(vec![bytes.to_vec()])
-            }
             Role::Host(peers) => gather_host(cfg, names, peers, what, bytes),
             Role::Peer(stream) => gather_peer(cfg, names, stream, what, bytes),
             Role::Closed => unreachable!("checked self.failed before try_all_gather"),
@@ -369,17 +356,6 @@ fn label_of(names: &[String], rank: u32) -> String {
     fmt_rank(rank, name)
 }
 
-fn copy_err(e: &RendezvousError) -> RendezvousError {
-    match e {
-        RendezvousError::Config(s) => RendezvousError::Config(s.clone()),
-        RendezvousError::Mismatch(s) => RendezvousError::Mismatch(s.clone()),
-        RendezvousError::Timeout(s) => RendezvousError::Timeout(s.clone()),
-        RendezvousError::Lost { peer, message } => {
-            RendezvousError::Lost { peer: peer.clone(), message: message.clone() }
-        }
-    }
-}
-
 fn timeout_missing(cfg: &Config, peers: &mut [Option<TcpStream>], last_stranger: Option<&str>) -> RendezvousError {
     let missing: Vec<String> =
         (1..cfg.world_size).filter(|&r| peers[r as usize - 1].is_none()).map(|r| format!("rank {r}")).collect();
@@ -392,28 +368,36 @@ fn timeout_missing(cfg: &Config, peers: &mut [Option<TcpStream>], last_stranger:
     err
 }
 
-fn dial(addrs: &[SocketAddr], raw_addr: &str, cfg: &Config, deadline: Instant) -> Result<TcpStream, RendezvousError> {
-    let mut last_err: Option<io::Error> = None;
+/// Connect to rank 0, which may not listen yet; nor may its name resolve yet, so that is looked up
+/// again each time.
+fn dial(addr: &str, cfg: &Config, deadline: Instant) -> Result<TcpStream, RendezvousError> {
+    let mut last = String::new();
     loop {
+        match addr.to_socket_addrs() {
+            Ok(addrs) => {
+                for sa in addrs {
+                    let Some(rem) = remaining(deadline) else { break };
+                    match TcpStream::connect_timeout(&sa, rem.min(DIAL_TIMEOUT)) {
+                        // Dialing a local port nobody listens on, the kernel may pick that very
+                        // port as ours and connect the socket to itself.
+                        Ok(s) if s.local_addr().ok() == s.peer_addr().ok() => last = "nobody is listening".into(),
+                        Ok(s) => return Ok(s),
+                        Err(e) => last = e.to_string(),
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                return Err(RendezvousError::Config(format!("invalid address {addr:?}: {e}")));
+            }
+            Err(e) => last = e.to_string(),
+        }
         let Some(rem) = remaining(deadline) else {
-            let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
             return Err(RendezvousError::Timeout(format!(
-                "timed out after {:?} dialing rank 0 at {raw_addr}{detail}",
+                "timed out after {:?} dialing rank 0 at {addr}: {last}",
                 cfg.timeout
             )));
         };
-        let per_addr = if addrs.len() > 1 { rem.min(Duration::from_millis(250)) } else { rem };
-        for sa in addrs {
-            if let Some(attempt_rem) = remaining(deadline) {
-                match TcpStream::connect_timeout(sa, attempt_rem.min(per_addr)) {
-                    Ok(s) => return Ok(s),
-                    Err(e) => last_err = Some(e),
-                }
-            }
-        }
-        if let Some(rem) = remaining(deadline) {
-            thread::sleep(rem.min(POLL_INTERVAL));
-        }
+        thread::sleep(rem.min(DIAL_INTERVAL));
     }
 }
 
@@ -1061,6 +1045,22 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    #[test]
+    fn ranks_wait_for_rank_0_to_start() {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        thread::scope(|s| {
+            s.spawn(move || Rendezvous::join(&addr.to_string(), cfg(1, 2, GENEROUS)).unwrap().barrier("in").unwrap());
+            thread::sleep(Duration::from_millis(300));
+            let listener = TcpListener::bind(addr).unwrap();
+            Rendezvous::host(listener, cfg(0, 2, GENEROUS)).unwrap().barrier("in").unwrap();
+        });
+
+        let e = Rendezvous::join("no-port", cfg(1, 2, GENEROUS)).unwrap_err();
+        assert!(matches!(e, RendezvousError::Config(_)), "{e:?}");
+        let e = Rendezvous::join(&addr.to_string(), cfg(1, 2, SHORT)).unwrap_err();
+        assert!(matches!(e, RendezvousError::Timeout(_)) && e.to_string().contains("dialing rank 0"), "{e:?}");
     }
 
     #[test]
