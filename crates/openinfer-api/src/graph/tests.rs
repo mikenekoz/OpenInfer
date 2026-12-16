@@ -280,3 +280,39 @@ fn other_versions_are_reported_before_their_fields() {
     let e = Graph::from_json(&v.to_string()).unwrap_err().to_string();
     assert!(e.contains("version 1 is not supported") && e.contains("trace the model again"), "{e}");
 }
+
+#[test]
+fn comm_ops_and_nodes() {
+    let g = parse(&tiny()).unwrap();
+    assert!(g.ops().iter().all(|o| !o.comm));
+    assert!(g.nodes().iter().all(|n| n.comm.is_none()));
+
+    let mut v = tiny();
+    v["ops"][1]["link"] = json!(["nccl"]);
+    v["ops"][1]["comm"] = json!(true);
+    v["nodes"][1]["comm"] = json!("tp");
+    let g = parse(&v).unwrap();
+    assert!(g.ops()[1].comm);
+    assert_eq!(g.nodes()[1].comm.as_deref(), Some("tp"));
+    assert_eq!(g.nodes()[0].comm, None);
+
+    v["ops"][1]["link"] = json!([]);
+    assert_eq!(parse(&v).unwrap().nodes()[1].comm.as_deref(), Some("tp"));
+
+    let mut bad = tiny();
+    bad["ops"][1]["link"] = json!(["nccl"]);
+    assert!(err_of(&bad).contains("\"nccl\" requires comm: true"));
+
+    let mut missing = v.clone();
+    missing["nodes"][1].as_object_mut().unwrap().remove("comm");
+    assert!(err_of(&missing).contains("op declares comm, but node has no comm group"));
+
+    let mut empty = v.clone();
+    empty["nodes"][1]["comm"] = json!("");
+    assert!(err_of(&empty).contains("comm group name must not be empty"));
+
+    let mut extra = tiny();
+    extra["nodes"][1]["comm"] = json!("tp");
+    let e = err_of(&extra);
+    assert!(e.contains("node sets comm group \"tp\", but op does not declare comm"), "{e}");
+}

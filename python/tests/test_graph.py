@@ -710,3 +710,122 @@ def test_example_stages():
         ("dispatcher", "dispatcher"),
         ("dispatcher", "dispatcher"),
     ]
+
+
+def test_comm_ops_and_trace(tmp_path, monkeypatch):
+    from openinfer.comm import use_nccl
+
+    (tmp_path / "all_reduce.cu").write_text("")
+    (tmp_path / "all_gather.cu").write_text("")
+
+    tp = oi.CommGroup("tp", [[0, 1], [2, 3]], world_rank=2)
+    assert (tp.name, tp.lists, tp.world_rank, tp.rank, tp.size) == ("tp", ((0, 1), (2, 3)), 2, 0, 2)
+    assert tp == oi.CommGroup("tp", ((0, 1), (2, 3)), 2)
+    assert hash(tp) == hash(oi.CommGroup("tp", [[0, 1], [2, 3]], 2))
+    assert tp != oi.CommGroup("tp", [[0, 1], [2, 3]], 3)
+    with pytest.raises(AttributeError):
+        tp.rank = 1
+    tp1 = oi.CommGroup("tp", [[0]], world_rank=0)
+    assert (tp1.rank, tp1.size) == (0, 1)
+
+    all_reduce = oi.register_op(
+        "all_reduce", source=tmp_path / "all_reduce.cu", inputs=[oi.bf16], outputs=[oi.bf16],
+        inplace={0: 0}, link=["nccl"], comm=True,
+    )
+    all_gather = oi.register_op(
+        "all_gather", source=tmp_path / "all_gather.cu", inputs=[oi.bf16], outputs=[oi.bf16],
+        attrs=oi.Attrs(ranks=oi.i32), link=["nccl"], comm=True,
+        shape=lambda x, *, comm, ranks: [[*x[:-1], x[-1] * comm.size]],
+    )
+
+    class M(oi.Module):
+        def forward(self, x):
+            h = all_reduce(x, comm=tp)
+            h = all_gather(h, comm=oi.CommGroup("tp", [[0, 1], [2, 3]], world_rank=2), ranks=tp.size)
+            return {"h": h, "ids": argmax(h)}
+
+    g = oi.trace(M(), inputs={"x": oi.Input([oi.T, 32], oi.bf16)})
+    assert [op["comm"] for op in g.data["ops"]] == [True, True, False]
+    assert [op["link"] for op in g.data["ops"]] == [["nccl"], ["nccl"], []]
+    assert [n.get("comm") for n in g.data["nodes"]] == ["tp", "tp", None]
+    assert "comm" not in g.data["nodes"][2]
+    assert g.data["nodes"][1]["attrs"] == {"ranks": 2}
+    g.validate()
+    shapes = g.shapes(T=5)
+    assert shapes[g.data["outputs"]["h"]] == [5, 64]
+    assert shapes[g.data["outputs"]["ids"]] == [5]
+
+    monkeypatch.delenv("OPENINFER_NCCL", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    use_nccl(tiny_graph().data)
+    assert "OPENINFER_NCCL" not in os.environ
+    with pytest.raises(ImportError, match="nvidia-nccl-cu13.*OPENINFER_NCCL"):
+        use_nccl(g.data)
+
+    def missing_ns(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(importlib.util, "find_spec", missing_ns)
+    with pytest.raises(ImportError, match="nvidia-nccl-cu13"):
+        use_nccl(g.data)
+
+    class FakeSpec:
+        submodule_search_locations = [str(tmp_path / "nccl")]
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: FakeSpec if name == "nvidia.nccl" else None)
+    use_nccl(g.data)
+    assert os.environ["OPENINFER_NCCL"] == str(tmp_path / "nccl")
+
+    monkeypatch.setenv("OPENINFER_NCCL", "/custom/nccl")
+    monkeypatch.setattr(importlib.util, "find_spec", missing_ns)
+    use_nccl(g.data)
+    assert os.environ["OPENINFER_NCCL"] == "/custom/nccl"
+
+
+def test_comm_errors(tmp_path):
+    src = tmp_path / "op.cu"
+    src.write_text("")
+
+    with pytest.raises(ValueError, match="non-empty"):
+        oi.CommGroup("", [[0, 1]], 0)
+    with pytest.raises(ValueError, match="non-negative"):
+        oi.CommGroup("tp", [[-1, 0]], 0)
+    with pytest.raises(TypeError, match="int"):
+        oi.CommGroup("tp", [[True, 0]], 0)
+    with pytest.raises(ValueError, match="more than once"):
+        oi.CommGroup("tp", [[0, 0]], 0)
+    with pytest.raises(ValueError, match="more than once"):
+        oi.CommGroup("tp", [[0, 1], [1, 2]], 0)
+    with pytest.raises(ValueError, match="world_rank 2"):
+        oi.CommGroup("tp", [[0, 1]], 2)
+    with pytest.raises(ValueError, match="empty"):
+        oi.CommGroup("tp", [[]], 0)
+
+    with pytest.raises(ValueError, match="nccl.*comm=True"):
+        oi.register_op("c", source=src, inputs=[oi.bf16], outputs=[oi.bf16], link=["nccl"])
+    for bad in ("comm", "out"):
+        with pytest.raises(ValueError, match="reserved"):
+            oi.register_op("c", source=src, inputs=[oi.bf16], outputs=[oi.bf16], attrs=oi.Attrs(**{bad: oi.i32}))
+
+    cop = oi.register_op("my_comm", source=src, inputs=[oi.bf16], outputs=[oi.bf16], comm=True)
+    tp = oi.CommGroup("tp", [[0, 1], [2, 3]], world_rank=0)
+    tp_other = oi.CommGroup("tp", [[0, 2], [1, 3]], world_rank=0)
+    tp1 = oi.CommGroup("tp", [[0]], world_rank=0)
+
+    def run(body):
+        class M(oi.Module):
+            def forward(self, x):
+                return body(x)
+
+        return oi.trace(M(), inputs={"x": oi.Input([oi.T, 8], oi.bf16)})
+
+    with pytest.raises(TypeError, match="my_comm"):
+        run(lambda x: cop(x))
+    with pytest.raises(TypeError, match="my_comm"):
+        run(lambda x: cop(x, comm="tp"))
+    with pytest.raises(TypeError, match="argmax_bf16"):
+        run(lambda x: argmax(x, comm=tp))
+    with pytest.raises(ValueError, match=r"tp\.size == 1"):
+        run(lambda x: cop(x, comm=tp1))
+    with pytest.raises(ValueError, match="'tp'"):
+        run(lambda x: cop(cop(x, comm=tp), comm=tp_other))

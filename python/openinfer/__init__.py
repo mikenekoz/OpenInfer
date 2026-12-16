@@ -3,6 +3,7 @@
 from . import _core
 from ._core import __version__
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
+from .comm import CommGroup
 from .config import Component, HashIndex, KVManager, NoIndex, Serial, SplitScheduler, StateCheckpoints
 from .dim import B, Dim, P, T
 from .weights import WeightExpr, WeightManifest, concat, src, weight_manifest
@@ -44,6 +45,7 @@ __all__ = [
     "T", "B", "P", "Dim",
     "WeightExpr", "WeightManifest", "concat", "src", "weight_manifest",
     "CacheGroup", "CachePart", "CacheEntry", "CacheSpec",
+    "CommGroup",
     "Graph", "Input", "MemoryPlan", "Module", "ModuleList", "Op", "Parameter", "Step", "StepInputs", "Tensor",
     "register_op", "scope", "trace",
     "Attrs", "array",

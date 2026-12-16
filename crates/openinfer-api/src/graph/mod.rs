@@ -331,6 +331,8 @@ struct RawOp {
     inplace: Vec<(usize, usize)>,
     #[serde(default)]
     link: Vec<String>,
+    #[serde(default)]
+    comm: bool,
 }
 
 /// `"f32"` or `["i32", 3]`
@@ -371,6 +373,8 @@ struct RawNode {
     scope: String,
     #[serde(default)]
     stage: String,
+    #[serde(default)]
+    comm: Option<String>,
 }
 
 /// An op name and where it was traced: `linear_bf16 at layers.3.mlp.experts` (just the op name
@@ -450,6 +454,9 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
         if let Some(bad) = op.link.iter().find(|l| !crate::ops::valid_link_name(l)) {
             return Err(err(format!("link library {bad:?} is not a library name")));
         }
+        if !op.comm && op.link.iter().any(|l| l == "nccl") {
+            return Err(err("link library \"nccl\" requires comm: true".into()));
+        }
         ops.push(OpDecl {
             inputs: dtypes(&op.inputs)?,
             outputs: dtypes(&op.outputs)?,
@@ -458,7 +465,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             source: op.source,
             inplace: op.inplace,
             link: op.link,
-            comm: false, // TODO(carbon): parse
+            comm: op.comm,
         });
     }
 
@@ -594,6 +601,13 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             })
             .collect::<Result<_, _>>()?;
         decl.attrs.pack(attrs.iter().cloned()).map_err(|e| err(e.to_string()))?;
+        let comm = match (decl.comm, n.comm) {
+            (true, Some(g)) if !g.is_empty() => Some(g),
+            (true, Some(_)) => return Err(err("comm group name must not be empty".into())),
+            (true, None) => return Err(err("op declares comm, but node has no comm group".into())),
+            (false, Some(g)) => return Err(err(format!("node sets comm group {g:?}, but op does not declare comm"))),
+            (false, None) => None,
+        };
         nodes.push(Node {
             op: n.op,
             inputs: n.inputs,
@@ -601,7 +615,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             attrs,
             scope: n.scope,
             stage: n.stage,
-            comm: None, // TODO(carbon): parse
+            comm,
         });
     }
 
