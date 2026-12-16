@@ -51,11 +51,28 @@ pub type DestroyFn = unsafe extern "C" fn(op_state: *mut c_void);
 
 pub type AbiVersionFn = unsafe extern "C" fn() -> u32;
 
+/// `oi_comm_t`
+#[repr(C)]
+#[derive(Debug)]
+pub struct Comm {
+    pub struct_size: u32,
+    pub rank: i32,
+    pub size: i32,
+    pub nccl: *mut c_void,
+}
+
+impl Comm {
+    pub fn new(rank: u32, size: u32, nccl: *mut c_void) -> Self {
+        Self { struct_size: std::mem::size_of::<Self>() as u32, rank: rank as i32, size: size as i32, nccl }
+    }
+}
+
 /// `oi_context_t`
 #[repr(C)]
 pub struct Context {
     pub struct_size: u32,
-    pub comm: *mut c_void,
+    /// Null for ops declared without `comm`.
+    pub comm: *const Comm,
     pub op_state: *mut c_void,
 }
 

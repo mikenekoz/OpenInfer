@@ -18,6 +18,7 @@ use super::device::ExecutorDevice;
 use super::lower::NEXT_IDS;
 use super::sched::Limits;
 use super::{Engine, EngineConfig};
+use crate::comm::{CommError, CommGroups, Job};
 use crate::config::{Model, Resolved};
 use crate::device::{self, DeviceArena, HostArena, Stream};
 use crate::exec::{Executor, Shared};
@@ -32,6 +33,8 @@ pub struct BuildReport {
     pub weight_bytes: u64,
     pub activation_bytes: u64,
     pub input_bytes: u64,
+    /// NCCL's buffers: part of the configured memory, outside the arena.
+    pub comm_bytes: u64,
     /// Name, bytes, and units per cache group in spec order.
     pub cache_groups: Vec<(String, u64, u64)>,
     pub decode_buckets: Vec<i64>,
@@ -47,11 +50,19 @@ pub fn compile_ops(graph: &Graph) -> Result<Vec<Arc<OpDef>>, OpError> {
 }
 
 /// Build a resolved archive's engine on the calling thread, which becomes its device thread:
-/// compile the ops, plan the executor (`engine.executor`), carve weights, activations and inputs
-/// from one arena of `memory` bytes, give the rest to the cache pools (`engine.kv`), load the
-/// weights, bind the executor (capturing the decode buckets), then the scheduler
-/// (`engine.scheduler`). The GPU timing detail prepared is the startup capture's (at least step).
-pub fn build_engine(resolved: Resolved, device: u32) -> Result<(Engine<ExecutorDevice>, BuildReport), BuildError> {
+/// compile the ops, create the communicators, plan the executor (`engine.executor`), carve weights,
+/// activations and inputs from one arena (the configured `memory` less what the communicators
+/// took), give the rest to the cache pools (`engine.kv`), load the weights, bind the executor
+/// (capturing the decode buckets), then the scheduler (`engine.scheduler`). The GPU timing detail
+/// prepared is the startup capture's (at least step).
+///
+/// `job`: this rank's place in a job of several ranks, all of which build at the same time, each
+/// its own graph; `None` for an engine that is one rank.
+pub fn build_engine(
+    resolved: Resolved,
+    device: u32,
+    job: Option<&mut Job>,
+) -> Result<(Engine<ExecutorDevice>, BuildReport), BuildError> {
     let Resolved { archive, model, trace } = resolved;
     let Model { graph, cache, manifest, checkpoint } = model;
     let spec = archive.engine;
@@ -62,12 +73,36 @@ pub fn build_engine(resolved: Resolved, device: u32) -> Result<(Engine<ExecutorD
     let ops = compile_ops(&graph).map_err(device_err)?;
     device::select(device).map_err(device_err)?;
     let tracer = Tracer::new();
-    let env = BuildEnv::new(&tracer);
+    let mut env = BuildEnv::new(&tracer);
+    if let Some(job) = &job {
+        (env.rank, env.world_size) = (job.rendezvous.rank(), job.rendezvous.world_size());
+    }
+    let comms = match job {
+        Some(job) => CommGroups::init(job, device).map_err(|e| match e {
+            CommError::Config(_) => config_err(e),
+            _ => device_err(e),
+        })?,
+        None => CommGroups::default(),
+    };
+    let comm_bytes = comms.bytes();
+    let arena_bytes = spec.memory.checked_sub(comm_bytes).filter(|&b| b > 0).ok_or_else(|| {
+        config_err(format!("engine.memory is {} bytes, the communicators alone take {comm_bytes}", spec.memory))
+    })?;
 
-    let mut ctx = ExecCtx { env, graph: &graph, ops: &ops, device, spec: &cache, max_tokens, max_rows, gpu_timing };
+    let mut ctx = ExecCtx {
+        env,
+        graph: &graph,
+        ops: &ops,
+        device,
+        spec: &cache,
+        comms: &comms,
+        max_tokens,
+        max_rows,
+        gpu_timing,
+    };
     let plan = spec.executor.build(&mut ctx)?;
-    drop((graph, ops));
-    let arena = DeviceArena::with_capacity(device, spec.memory).map_err(device_err)?;
+    drop((graph, ops, comms)); // the plan's op instances hold the communicators they use
+    let arena = DeviceArena::with_capacity(device, arena_bytes).map_err(device_err)?;
     let weights = Arc::new(WeightStore::carve(&arena, &[plan.graph()]).map_err(config_err)?);
     let carve = |bytes, tag| (bytes != 0).then(|| arena.carve(bytes, tag)).transpose().map_err(config_err);
     let activations = carve(plan.activation_bytes(), MemTag::Activations)?;
@@ -108,6 +143,7 @@ pub fn build_engine(resolved: Resolved, device: u32) -> Result<(Engine<ExecutorD
         weight_bytes: exec.weights().region().map_or(0, DeviceRegion::len),
         activation_bytes: exec.plan().size,
         input_bytes,
+        comm_bytes,
         cache_groups,
         decode_buckets: exec.buckets().filter_map(|b| b.b).collect(),
         load,

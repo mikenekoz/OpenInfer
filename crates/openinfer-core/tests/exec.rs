@@ -9,6 +9,7 @@ use std::sync::Arc;
 use openinfer_api::cache::CacheSpec;
 use openinfer_api::graph::{Bindings, Graph};
 use openinfer_core::cache::{CachePools, UnitId};
+use openinfer_core::comm::CommGroups;
 use openinfer_core::device::{backend, DeviceArena, HostArena};
 use openinfer_core::engine::{
     device::ExecutorDevice,
@@ -707,7 +708,7 @@ fn executors_share_weights_activations_and_a_stream() {
             })
             .collect();
         let cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![], detail_groups: None };
-        ExecPlan::new(g, ops, 0, cfg, None).unwrap()
+        ExecPlan::new(g, ops, 0, cfg, None, &CommGroups::default()).unwrap()
     };
     // two graphs reading the same weight `w`
     let (a, b) = (plan(graph(outputs()), &mut reg), plan(graph(json!({"y": 2})), &mut reg));

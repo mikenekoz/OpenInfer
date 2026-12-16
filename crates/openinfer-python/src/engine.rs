@@ -90,7 +90,7 @@ impl LocalEngine {
         // detach runs on this same thread; only the Python handle leaves the closure.
         py.detach(move || {
             let trace = resolved.trace.clone();
-            let (mut engine, report) = build_engine(resolved, device).map_err(build_err)?;
+            let (mut engine, report) = build_engine(resolved, device, None).map_err(build_err)?;
             if let Some(spec) = &trace {
                 engine.arm(spec).map_err(engine_err)?;
             }
@@ -191,6 +191,7 @@ impl LocalEngine {
         info.set_item("weight_bytes", self.report.weight_bytes)?;
         info.set_item("activation_bytes", self.report.activation_bytes)?;
         info.set_item("input_bytes", self.report.input_bytes)?;
+        info.set_item("comm_bytes", self.report.comm_bytes)?;
         let groups = PyDict::new(py);
         for (name, bytes, units) in &self.report.cache_groups {
             let entry = PyDict::new(py);

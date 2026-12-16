@@ -31,6 +31,7 @@ use crate::cache::index::{HashIndex, NoneIndex};
 use crate::cache::manager::{CheckpointPolicy, KvManager};
 use crate::cache::resume::{RestoreRules, StateRestore};
 use crate::cache::{CachePools, PoolError};
+use crate::comm::CommGroups;
 use crate::device::DeviceArena;
 use crate::exec::{ExecConfig, ExecError, ExecPlan};
 use crate::ops::OpDef;
@@ -341,6 +342,8 @@ pub struct ExecCtx<'a> {
     pub ops: &'a [Arc<OpDef>],
     pub device: u32,
     pub spec: &'a CacheSpec,
+    /// This rank's communicators.
+    pub comms: &'a CommGroups,
     pub max_tokens: u32,
     pub max_rows: u32,
     /// The GPU timing detail to prepare (the startup capture's; at least `Step`).
@@ -385,7 +388,8 @@ impl Component for Serial {
             graph_buckets: buckets.into_iter().map(|n| Bindings { t: Some(n), b: Some(n), p: None }).collect(),
             detail_groups: detail_groups(ctx.graph, ctx.gpu_timing),
         };
-        ExecPlan::new(ctx.graph.clone(), ctx.ops.to_vec(), ctx.device, config, Some(ctx.spec)).map_err(exec_err)
+        ExecPlan::new(ctx.graph.clone(), ctx.ops.to_vec(), ctx.device, config, Some(ctx.spec), ctx.comms)
+            .map_err(exec_err)
     }
 }
 

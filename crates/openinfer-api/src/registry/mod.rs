@@ -195,7 +195,7 @@ impl<'a> Env<'a> {
 pub struct BuildEnv<'a> {
     /// The engine's tracer.
     pub tracer: &'a Tracer,
-    /// This process's rank (0 in M0).
+    /// This process's rank in its job.
     pub rank: u32,
     /// Ranks in the instance (1 in M0).
     pub world_size: u32,

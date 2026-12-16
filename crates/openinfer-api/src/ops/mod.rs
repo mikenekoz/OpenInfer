@@ -40,6 +40,13 @@ pub struct OpDecl {
     pub comm: bool,
 }
 
+impl OpDecl {
+    /// Whether the op calls NCCL, which must be loaded before the op is compiled or loaded.
+    pub fn links_nccl(&self) -> bool {
+        self.link.iter().any(|l| l == "nccl")
+    }
+}
+
 /// Whether `name` may be given to the linker as `-l<name>`: it cannot be read as another flag.
 pub fn valid_link_name(name: &str) -> bool {
     !name.is_empty()

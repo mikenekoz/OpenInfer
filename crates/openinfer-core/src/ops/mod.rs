@@ -11,19 +11,21 @@
 //!                                         OpInstance ──► launch(tensors, stream)
 //! ```
 
-mod abi;
+pub(crate) mod abi;
 mod compile;
 mod library;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use openinfer_api::dtype::DType;
 use openinfer_api::memory::DeviceRegion;
 use openinfer_api::ops::{AttrBytes, AttrError, AttrValue, OpDecl, TensorDesc};
 
+use crate::comm::{nccl, Comm};
 use crate::device::{BackendError, Stream};
 use library::OpLibrary;
 
@@ -91,10 +93,14 @@ impl OpRegistry {
                 && d.outputs == decl.outputs
                 && d.attrs == decl.attrs
                 && d.inplace == decl.inplace
-                && d.link == decl.link;
+                && d.link == decl.link
+                && d.comm == decl.comm;
             return if same { Ok(def.clone()) } else { Err(OpError::ConflictingDecl { name: decl.name, path }) };
         }
 
+        if decl.links_nccl() && nccl::loaded().is_none() {
+            return Err(OpError::Load { path, message: compile::NCCL_FIRST.into() });
+        }
         let lib = match self.libraries.get(&path) {
             Some(l) => l.clone(),
             None => {
@@ -185,7 +191,7 @@ impl OpDef {
                 return Err(OpError::Init { name: self.decl.name.clone(), code });
             }
         }
-        Ok(OpInstance { def: self.clone(), attrs, state })
+        Ok(OpInstance { def: self.clone(), attrs, state, comm: None })
     }
 }
 
@@ -202,9 +208,16 @@ pub struct OpInstance {
     def: Arc<OpDef>,
     attrs: AttrBytes,
     state: *mut c_void,
+    comm: Option<Rc<Comm>>,
 }
 
 impl OpInstance {
+    /// Give the kernel the communicator of the group it was called with (`ctx->comm`).
+    pub fn with_comm(mut self, comm: Rc<Comm>) -> Self {
+        self.comm = Some(comm);
+        self
+    }
+
     pub fn def(&self) -> &Arc<OpDef> {
         &self.def
     }
@@ -226,7 +239,7 @@ impl OpInstance {
     fn context(&self) -> abi::Context {
         abi::Context {
             struct_size: std::mem::size_of::<abi::Context>() as u32,
-            comm: std::ptr::null_mut(),
+            comm: self.comm.as_ref().map_or(std::ptr::null(), |c| c.abi()),
             op_state: self.state,
         }
     }

@@ -45,7 +45,7 @@ fn cached_tokens(name: &str, index: Value) -> u32 {
     empty.extend(b"{}");
     std::fs::write(dir.join("model.safetensors"), empty).unwrap();
 
-    let (mut engine, _) = build_engine(resolve(&archive(&dir, index)).unwrap(), 0).unwrap();
+    let (mut engine, _) = build_engine(resolve(&archive(&dir, index)).unwrap(), 0, None).unwrap();
     let mut cached = 0;
     for now in 1..=2 {
         let request = NewRequest {

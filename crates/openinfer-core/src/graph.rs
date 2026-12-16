@@ -5,12 +5,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use openinfer_api::graph::Graph;
+use openinfer_api::ops::OpDecl;
 
+use crate::comm::nccl;
 use crate::ops::{Compiler, OpDef, OpError, OpRegistry};
 
 /// Compile every op source the graph uses (in parallel, cached) and register its ops. The
-/// result is indexed like [`Graph::ops`], so `node.op` indexes it directly.
+/// result is indexed like [`Graph::ops`], so `node.op` indexes it directly. NCCL is loaded first
+/// when an op links it.
 pub fn resolve_ops(graph: &Graph, registry: &mut OpRegistry, compiler: &Compiler) -> Result<Vec<Arc<OpDef>>, OpError> {
+    if graph.ops().iter().any(OpDecl::links_nccl) {
+        nccl::load().map_err(|e| OpError::Toolchain(e.to_string()))?;
+    }
     // one build per source and set of link libraries
     let mut builds: Vec<(&PathBuf, &[String])> = graph.ops().iter().map(|d| (&d.source, d.link.as_slice())).collect();
     builds.sort();

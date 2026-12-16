@@ -48,6 +48,7 @@ use openinfer_api::memory::{DeviceRegion, HostRegion, MemTag, DEFAULT_ALIGN};
 use openinfer_api::ops::{TensorDesc, TensorError};
 
 use crate::cache::CachePools;
+use crate::comm::CommGroups;
 use crate::device::{
     ArenaError, BackendError, CaptureStatus, CudaGraph, DeviceArena, Event, HostArena, Stream, GRAPHS_RECORD_WORK,
 };
@@ -160,13 +161,15 @@ pub struct ExecPlan {
 impl ExecPlan {
     /// Plan `graph` on `device`. `ops` are its resolved ops in op order. With cache tensors,
     /// `cache_spec` must declare them; workspaces are asked with a one-unit pool and checked
-    /// again with the real pools at [`Executor::bind`].
+    /// again with the real pools at [`Executor::bind`]. `comms` must hold every communication
+    /// group the nodes name.
     pub fn new(
         graph: Graph,
         ops: Vec<Arc<OpDef>>,
         device: u32,
         cfg: ExecConfig,
         cache_spec: Option<&CacheSpec>,
+        comms: &CommGroups,
     ) -> Result<Self, ExecError> {
         if cfg.input_slots == 0 {
             return Err(ExecError::Config("input_slots must be at least 1".into()));
@@ -200,9 +203,19 @@ impl ExecPlan {
         let mut instances = Vec::with_capacity(graph.nodes().len());
         let mut ws_bytes = Vec::with_capacity(graph.nodes().len());
         for (n, node) in graph.nodes().iter().enumerate() {
-            let inst = ops[node.op]
+            let mut inst = ops[node.op]
                 .instantiate(device, node.attrs.iter().cloned())
                 .map_err(|e| ExecError::Node { node: graph.describe_node(n), message: e.to_string() })?;
+            if let Some(group) = &node.comm {
+                let comm = comms.get(group).ok_or_else(|| {
+                    ExecError::Config(format!(
+                        "{}: this rank has no communication group {group:?}; a graph with communicating ops runs \
+                         as one rank of a job",
+                        graph.describe_node(n)
+                    ))
+                })?;
+                inst = inst.with_comm(comm.clone());
+            }
             let max_inputs: Vec<TensorDesc> = node
                 .inputs
                 .iter()
@@ -362,6 +375,9 @@ pub struct Ticket {
 }
 
 pub struct Executor {
+    /// Sorted by (T, B, P). Dropped before `instances`: the last instance of a communication group
+    /// destroys its communicator, which waits forever for a live CUDA graph with collectives of it.
+    buckets: Vec<Bucket>,
     graph: Graph,
     plan: ActivationPlan,
     instances: Vec<OpInstance>,
@@ -389,8 +405,6 @@ pub struct Executor {
     seq: u64,
     max: Bindings,
     stopped: Option<String>,
-    /// Sorted by (T, B, P).
-    buckets: Vec<Bucket>,
     stats: ExecStats,
 }
 
@@ -434,7 +448,8 @@ impl Executor {
         caches: Option<Arc<CachePools>>,
         stream: Rc<Stream>,
     ) -> Result<Self, ExecError> {
-        let plan = ExecPlan::new(graph, ops, arena.device(), cfg, caches.as_ref().map(|c| c.spec()))?;
+        let plan =
+            ExecPlan::new(graph, ops, arena.device(), cfg, caches.as_ref().map(|c| c.spec()), &CommGroups::default())?;
         // this graph alone: its own weights, activations and input area
         let weights = Arc::new(WeightStore::carve(arena, &[plan.graph()])?);
         let activations = carve_dev(arena, plan.activation_bytes(), MemTag::Activations)?;

@@ -139,7 +139,7 @@ pub fn serve_worker(py: Python<'_>, archive_json: &str, parent_pid: Option<u32>,
     py.detach(move || {
         serve(serve_cfg, move || {
             let trace = resolved.trace.clone();
-            let (mut engine, report) = build_engine(resolved, device).map_err(|e| e.to_string())?;
+            let (mut engine, report) = build_engine(resolved, device, None).map_err(|e| e.to_string())?;
             eprintln!(
                 "openinfer: weights {:.2} GiB, activations {:.0} MiB, caches {:?}, decode buckets {:?}",
                 report.weight_bytes as f64 / (1u64 << 30) as f64,
