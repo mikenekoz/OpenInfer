@@ -25,14 +25,11 @@ pub mod weights;
 /// Block store: physical block allocation, reference counts, leases.
 pub mod blocks {}
 
-/// Asynchronous copy / transfer: submission and completion events.
-pub mod transfer {}
-
 /// Streams and events.
 pub mod stream {}
 
-/// Communication groups: communicators and IPC buffers created per group name.
-pub mod comm {}
+/// Communication groups: which ranks talk to each other, by group name.
+pub mod comm;
 
 /// Kernel invocation: op declarations, tensor descriptors, attrs.
 pub mod ops;

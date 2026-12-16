@@ -44,11 +44,17 @@ pub enum UnitState {
 pub struct Lease {
     id: u64,
     unit: UnitId,
+    write: bool,
 }
 
 impl Lease {
     pub fn unit(&self) -> UnitId {
         self.unit
+    }
+
+    /// Whether this is a write lease.
+    pub fn is_write(&self) -> bool {
+        self.write
     }
 }
 
@@ -192,7 +198,7 @@ impl BlockStore {
         }
         u.leases += 1;
         u.write_leased = write;
-        let lease = Lease { id: self.next_lease, unit: id };
+        let lease = Lease { id: self.next_lease, unit: id, write };
         self.leases.insert(lease.id, (id.0, write));
         self.next_lease += 1;
         Ok(lease)
@@ -358,7 +364,7 @@ mod tests {
         let mut s = BlockStore::new(1, false);
         let u = s.alloc().unwrap();
         let l = s.lease(u, false).unwrap();
-        let copy = Lease { id: l.id, unit: l.unit };
+        let copy = Lease { id: l.id, unit: l.unit, write: l.write };
         s.end_lease(l).unwrap();
         assert_eq!(s.end_lease(copy).unwrap_err(), BlockError::StaleLease(0));
     }

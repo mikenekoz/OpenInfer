@@ -14,10 +14,10 @@ mod store;
 
 use std::sync::Arc;
 
-use openinfer_api::cache::{CacheRef, CacheSpec, GroupKind, PoolPlacement};
-use openinfer_api::memory::{DeviceRegion, MemTag};
+use openinfer_api::cache::{CacheRef, CacheSpec, Group, GroupKind, PoolPlacement};
+use openinfer_api::memory::{DeviceRegion, HostRegion, MemTag};
 
-use crate::device::{backend, ArenaError, BackendError, DeviceArena};
+use crate::device::{backend, ArenaError, BackendError, DeviceArena, HostArena};
 
 pub use store::{BlockError, BlockStore, Lease, UnitId, UnitState};
 
@@ -31,16 +31,57 @@ pub enum PoolError {
     Backend(#[from] BackendError),
 }
 
-/// One group's region.
+/// The memory of one pool.
+#[derive(Clone, Debug)]
+pub enum PoolRegion {
+    Device(DeviceRegion),
+    /// Pinned host memory: a tier transfers copy to and from; kernels never read it.
+    Host(HostRegion),
+}
+
+impl PoolRegion {
+    /// The address, as copies take it (device and pinned host memory share one address space).
+    pub fn ptr(&self) -> u64 {
+        match self {
+            PoolRegion::Device(r) => r.ptr(),
+            PoolRegion::Host(r) => r.as_ptr() as u64,
+        }
+    }
+
+    #[allow(clippy::len_without_is_empty)] // a pool is never empty
+    pub fn len(&self) -> u64 {
+        match self {
+            PoolRegion::Device(r) => r.len(),
+            PoolRegion::Host(r) => r.len(),
+        }
+    }
+}
+
+/// The units of one group in one place.
 #[derive(Debug)]
 pub struct Pool {
-    region: DeviceRegion,
+    group: Group,
+    region: PoolRegion,
     placement: PoolPlacement,
     null_unit: bool,
 }
 
 impl Pool {
-    pub fn region(&self) -> &DeviceRegion {
+    /// Carve `units` units of `group` from pinned host memory, placed as the group's layout says
+    /// (give a copy of the group with another [`openinfer_api::cache::PoolLayout`] for a tier laid
+    /// out differently). No null unit: kernels do not read it.
+    pub fn carve_host(arena: &Arc<HostArena>, group: Group, units: u64) -> Result<Self, PoolError> {
+        let placement = place(&group, units, 1)?;
+        let region = PoolRegion::Host(arena.carve_aligned(placement.bytes, group.align(), tag(&group))?);
+        Ok(Self { group, region, placement, null_unit: false })
+    }
+
+    /// The group whose units these are.
+    pub fn group(&self) -> &Group {
+        &self.group
+    }
+
+    pub fn region(&self) -> &PoolRegion {
         &self.region
     }
 
@@ -65,6 +106,31 @@ impl Pool {
     }
 }
 
+fn is_paged(group: &Group) -> bool {
+    matches!(group.kind, GroupKind::Paged { .. })
+}
+
+fn tag(group: &Group) -> MemTag {
+    if is_paged(group) {
+        MemTag::Kv
+    } else {
+        MemTag::LinearState
+    }
+}
+
+/// Place `units` units of a group; `min` is 2 when one of them is the null unit, else 1.
+fn place(group: &Group, units: u64, min: u64) -> Result<PoolPlacement, PoolError> {
+    let name = &group.name;
+    if units < min || units > u32::MAX as u64 {
+        return Err(PoolError::Config(format!(
+            "cache group {name:?}: {units} units; needs {min}..={} ({})",
+            u32::MAX,
+            if min == 2 { "the null unit and at least one more" } else { "at least one" }
+        )));
+    }
+    group.place(units).ok_or_else(|| PoolError::Config(format!("cache group {name:?}: {units} units overflow")))
+}
+
 /// The pools of every group of one spec.
 #[derive(Debug)]
 pub struct CachePools {
@@ -86,21 +152,10 @@ impl CachePools {
         }
         let mut pools = Vec::with_capacity(units.len());
         for (g, &n) in spec.groups().iter().zip(units) {
-            let paged = matches!(g.kind, GroupKind::Paged { .. });
-            let min = if paged { 2 } else { 1 };
-            if n < min || n > u32::MAX as u64 {
-                return Err(PoolError::Config(format!(
-                    "cache group {:?}: {n} units; needs {min}..={} ({})",
-                    g.name,
-                    u32::MAX,
-                    if paged { "the null unit and at least one more" } else { "at least one" }
-                )));
-            }
-            let placement =
-                g.place(n).ok_or_else(|| PoolError::Config(format!("cache group {:?}: {n} units overflow", g.name)))?;
-            let tag = if paged { MemTag::Kv } else { MemTag::LinearState };
-            let region = arena.carve_aligned(placement.bytes, g.align(), tag)?;
-            let pool = Pool { region, placement, null_unit: paged };
+            let paged = is_paged(g);
+            let placement = place(g, n, if paged { 2 } else { 1 })?;
+            let region = PoolRegion::Device(arena.carve_aligned(placement.bytes, g.align(), tag(g))?);
+            let pool = Pool { group: g.clone(), region, placement, null_unit: paged };
             if paged {
                 // the null unit is read by padding rows: keep it zero
                 for (e, entry) in g.entries.iter().enumerate() {

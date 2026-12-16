@@ -25,6 +25,7 @@ fn decl(op: &str, name: &str, inputs: &[DType], outputs: &[DType], attrs: AttrSc
         attrs,
         inplace: vec![],
         link: vec![],
+        comm: false,
     }
 }
 

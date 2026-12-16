@@ -35,6 +35,9 @@ pub struct OpDecl {
     /// Libraries the op links against (`cublasLt` for `-lcublasLt`): names of letters, digits,
     /// `_`, `+`, `-` and `.` only.
     pub link: Vec<String>,
+    /// The op communicates: each call names a communication group ([`crate::graph::Node::comm`])
+    /// and the kernel gets that group's communicator in its context.
+    pub comm: bool,
 }
 
 /// Whether `name` may be given to the linker as `-l<name>`: it cannot be read as another flag.

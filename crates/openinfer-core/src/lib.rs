@@ -3,6 +3,7 @@
 pub use openinfer_api as api;
 
 pub mod cache;
+pub mod comm;
 pub mod config;
 pub mod device;
 pub mod engine;
@@ -11,4 +12,5 @@ pub mod graph;
 pub mod memory;
 pub mod ops;
 pub mod trace;
+pub mod transfer;
 pub mod weights;

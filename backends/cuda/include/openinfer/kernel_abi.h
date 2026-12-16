@@ -87,12 +87,21 @@ typedef struct {
     int32_t dtype;                        /* OI_DTYPE_* */
 } oi_tensor_t;
 
-typedef struct oi_comm oi_comm_t;   /* communicator created by the framework; opaque to kernels */
+/* A communication group, as the rank running the kernel sees it. Created and destroyed by the
+ * framework; kernels only use it. Every rank of the group launches the same ops in the same
+ * order, so a kernel may call NCCL collectives on its stream, during capture too. */
+typedef struct {
+    uint32_t struct_size;
+    int32_t  rank;         /* this process in the group: 0 .. size-1 */
+    int32_t  size;         /* ranks in the group, at least 2 */
+    void*    nccl;         /* ncclComm_t */
+    /* append only */
+} oi_comm_t;
 
 typedef struct {
-    uint32_t   struct_size;
-    oi_comm_t* comm;       /* created from the communication group the op declares */
-    void*      op_state;   /* private state returned by the kernel's init */
+    uint32_t         struct_size;
+    const oi_comm_t* comm;       /* the group this call names; NULL for ops declared without comm */
+    void*            op_state;   /* private state returned by the kernel's init */
     /* append only */
 } oi_context_t;
 

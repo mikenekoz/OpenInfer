@@ -102,6 +102,8 @@ pub struct Node {
     pub scope: String,
     /// The layer group; consecutive nodes with equal stage are one group.
     pub stage: String,
+    /// The communication group the call runs in: given exactly when the op declares `comm`.
+    pub comm: Option<String>,
 }
 
 /// A validated graph.
@@ -456,6 +458,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             source: op.source,
             inplace: op.inplace,
             link: op.link,
+            comm: false, // TODO(carbon): parse
         });
     }
 
@@ -591,7 +594,15 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             })
             .collect::<Result<_, _>>()?;
         decl.attrs.pack(attrs.iter().cloned()).map_err(|e| err(e.to_string()))?;
-        nodes.push(Node { op: n.op, inputs: n.inputs, outputs: n.outputs, attrs, scope: n.scope, stage: n.stage });
+        nodes.push(Node {
+            op: n.op,
+            inputs: n.inputs,
+            outputs: n.outputs,
+            attrs,
+            scope: n.scope,
+            stage: n.stage,
+            comm: None, // TODO(carbon): parse
+        });
     }
 
     for (id, t) in tensors.iter().enumerate() {
