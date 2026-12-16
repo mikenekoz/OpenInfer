@@ -72,7 +72,7 @@ pub struct ModelSource {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineSpec {
-    /// Bytes of device memory: weights, activations, inputs, then the cache pools.
+    /// Bytes of device memory: communicators, weights, activations, inputs, then the cache pools.
     pub memory: u64,
     /// Longest request (prompt and output).
     pub max_seq_len: u32,
