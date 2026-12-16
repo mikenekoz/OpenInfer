@@ -725,7 +725,7 @@ let id = transfers.submit(&host_pool, &gpu_pool, moves)?;
 for done in transfers.poll()? { /* 归还租约：end_lease(src)、end_lease(dst)，再 seal(v) */ }
 ```
 
-- **钉住由所有权保证**：提交时交出源单元的读租约和目标单元的写租约，拷贝完成后才在 `Done` 里还回来。租约不能复制，所以搬完之前谁也释放、封存或改写不了这些单元，不依赖调用方自觉。被拒绝时租约随错误一起还回来。
+- **钉住由所有权保证**：提交时交出源单元的读租约和目标单元的写租约，拷贝完成后才在 `Done` 里还回来。租约不能复制，所以搬完之前谁也释放、封存或改写不了这些单元，不依赖调用方自觉。租约还记着自己属于哪个池，把两个池传反、或混入别的池的租约，都会被拒绝。被拒绝时租约随错误一起还回来。
 - **池就是位置**：`Pool` 可以在显存（`CachePools::carve`），也可以在锁页内存（`Pool::carve_host`，没有空块，kernel 不读它）。两个池的布局可以不同，但条目和 part 必须完全一致；两边都相邻的片段合并成一次拷贝，对齐留下的空隙不拷。
 - **单独一条拷贝 stream**，可以与计算重叠。单元只在写它的 GPU 步完成之后才会被租用（与封存的条件相同），所以拷贝 stream 不需要等计算 stream。
 - **不管的事**：搬哪些、什么时候搬、搬到哪一层，是上层组件（`TierPolicy`）的事。PD 交接等跨进程、跨机器的搬运是 M2 的 `Transport` 组件，沿用同一个约定：先交租约，搬完才还。
@@ -1054,7 +1054,7 @@ h = all_reduce(h, comm=tp)
 
 **建通信器**（`build_engine(resolved, device, Some(&mut job))`）：
 
-1. **先加载 NCCL，再编译和加载算子**。算子库会绑定进程里已有的那份 `libnccl.so.2`；顺序反了，进程里会有两份 NCCL（实测）。所以 NCCL 没加载时，通信算子会被拒绝编译和加载。需要 2.30 以上，位置由 `OPENINFER_NCCL` 给出，Python 侧自动指向 pip 包 `nvidia-nccl-cu13`。图里没有通信算子就不需要 NCCL。
+1. **先加载 NCCL，再编译和加载算子**。算子库会绑定进程里已有的那份 `libnccl.so.2`；顺序反了，进程里会有两份 NCCL（实测）。所以 NCCL 没加载时，通信算子会被拒绝编译和加载。需要 2.30 以上，位置由 `OPENINFER_NCCL` 给出，Python 侧自动指向 pip 包 `nvidia-nccl-cu13`。图里没有通信算子就不需要 NCCL。单 rank 的引擎（目前的 `engine.start()` / `serve()`）遇到通信算子，在编译之前就报错。M1 接启动器时，每个 rank 进程进入 Rust 之前要自己调一次 `comm.find_library`：NCCL 的位置每台机器可能不同，不能由主控代查。
 2. 各 rank 交换并比较组成员表和 NCCL 版本，不一致就报错。不比较的话，会在 NCCL 里互相等待。
 3. 按组名顺序逐个创建通信器，各 rank 顺序相同，不会交叉等待。每建一个就跑一次 4 字节的 all_reduce，让 NCCL 把缓冲区分配完。
 4. **显存**：从 `memory` 里减去各通信器的占用（`ncclCommMemStats`），剩下的才是框架的显存区。默认设置下每个通信器约 1.1 GiB（实测，同卡两个 rank）。每个进程另有约 220–290 MiB 的固定开销，和 CUDA context 一样不计入 `memory`。

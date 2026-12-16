@@ -65,6 +65,15 @@ pub fn build_engine(
 ) -> Result<(Engine<ExecutorDevice>, BuildReport), BuildError> {
     let Resolved { archive, model, trace } = resolved;
     let Model { graph, cache, manifest, checkpoint } = model;
+    // said before anything is compiled, which would first ask for the collective library
+    if job.is_none() {
+        if let Some(n) = graph.nodes().iter().position(|n| n.comm.is_some()) {
+            return Err(config_err(format!(
+                "{} communicates with other ranks, but this engine runs as a single one",
+                graph.describe_node(n)
+            )));
+        }
+    }
     let spec = archive.engine;
     let (max_tokens, max_rows, max_seq_len) = (spec.max_tokens, spec.max_rows, spec.max_seq_len);
     let gpu_timing = trace.as_ref().map_or(GpuDetail::Step, |t| t.gpu.max(GpuDetail::Step));

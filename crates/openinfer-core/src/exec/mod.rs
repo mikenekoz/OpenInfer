@@ -209,8 +209,7 @@ impl ExecPlan {
             if let Some(group) = &node.comm {
                 let comm = comms.get(group).ok_or_else(|| {
                     ExecError::Config(format!(
-                        "{}: this rank has no communication group {group:?}; a graph with communicating ops runs \
-                         as one rank of a job",
+                        "{}: this rank has no communication group {group:?}",
                         graph.describe_node(n)
                     ))
                 })?;

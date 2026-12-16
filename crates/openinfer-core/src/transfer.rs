@@ -109,7 +109,7 @@ impl Transfers {
     /// Returns without waiting.
     ///
     /// Refused, with nothing queued, when the pools do not hold the same entries and parts (names,
-    /// order, dtypes, shapes), a unit is out of a pool's range, a source lease is a write lease, a
+    /// order, dtypes, shapes), a lease is not of its pool, a source lease is a write lease, a
     /// destination lease is a read lease, or there are no moves.
     pub fn submit(&mut self, src: &Pool, dst: &Pool, moves: Vec<Move>) -> Result<TransferId, Refused> {
         if let Err(msg) = validate(src, dst, &moves) {
@@ -248,20 +248,20 @@ fn validate(src: &Pool, dst: &Pool, moves: &[Move]) -> Result<(), String> {
             }
         }
     }
-    let (src_units, dst_units) = (src.units(), dst.units());
     for (i, m) in moves.iter().enumerate() {
         let (su, du) = (m.src.unit().0, m.dst.unit().0);
+        // a lease of the pool is also the proof that the unit exists there
+        if !src.owns(&m.src) {
+            return Err(format!("move {i}: the lease of source unit {su} is of another pool"));
+        }
+        if !dst.owns(&m.dst) {
+            return Err(format!("move {i}: the lease of destination unit {du} is of another pool"));
+        }
         if m.src.is_write() {
             return Err(format!("move {i}: source unit {su} has a write lease, expected a read lease"));
         }
         if !m.dst.is_write() {
             return Err(format!("move {i}: destination unit {du} has a read lease, expected a write lease"));
-        }
-        if u64::from(su) >= src_units {
-            return Err(format!("move {i}: source unit {su} is out of range (pool has {src_units} units)"));
-        }
-        if u64::from(du) >= dst_units {
-            return Err(format!("move {i}: destination unit {du} is out of range (pool has {dst_units} units)"));
         }
     }
     Ok(())
@@ -557,27 +557,6 @@ mod tests {
             assert!(!host_store.end_lease(m.dst).unwrap());
         }
 
-        let mut big_store = BlockStore::new(10, false);
-        let mut oob = UnitId(0);
-        for _ in 0..8 {
-            oob = big_store.alloc().unwrap();
-        }
-        let moves = vec![Move { src: big_store.lease(oob, false).unwrap(), dst: host_store.lease(v, true).unwrap() }];
-        let r = transfers.submit(dev, &host, moves).unwrap_err();
-        assert!(matches!(r.error, TransferError::Invalid(ref s) if s.contains("out of range")));
-        for m in r.moves {
-            assert!(!big_store.end_lease(m.src).unwrap());
-            assert!(!host_store.end_lease(m.dst).unwrap());
-        }
-
-        let moves = vec![Move { src: dev_store.lease(u, false).unwrap(), dst: big_store.lease(oob, true).unwrap() }];
-        let r = transfers.submit(dev, &host, moves).unwrap_err();
-        assert!(matches!(r.error, TransferError::Invalid(ref s) if s.contains("out of range")));
-        for m in r.moves {
-            assert!(!dev_store.end_lease(m.src).unwrap());
-            assert!(!big_store.end_lease(m.dst).unwrap());
-        }
-
         let mutations: [fn(&mut Group); 6] = [
             |g| g.entries.truncate(1),
             |g| g.entries.swap(0, 1),
@@ -601,6 +580,31 @@ mod tests {
         assert_eq!(transfers.in_flight(), 0);
         assert_eq!(dev_store.leases(u).unwrap(), 0);
         assert_eq!(host_store.leases(v).unwrap(), 0);
+    }
+
+    #[test]
+    fn leases_of_another_pool_are_refused() {
+        let dev_arena = DeviceArena::with_capacity(0, MIB).unwrap();
+        let host_arena = HostArena::reserve(MIB).unwrap();
+        let pools = CachePools::carve(&dev_arena, kv_spec(), &[4]).unwrap();
+        let dev = pools.pool(0);
+        let host = Pool::carve_host(&host_arena, dev.group().clone(), 4).unwrap();
+        let (mut dev_store, mut host_store) = (dev.store(), host.store());
+        let mut transfers = Transfers::new(0).unwrap();
+        let (u, v) = (dev_store.alloc().unwrap(), host_store.alloc().unwrap());
+
+        // leased for dev -> host; the pools are swapped, or the same one is given twice: every unit
+        // number exists in both, so only the leases can tell
+        for (src, dst) in [(&host, dev), (dev, dev), (&host, &host)] {
+            let moves = lease_moves(&mut dev_store, &mut host_store, &[(u, v)]);
+            let r = transfers.submit(src, dst, moves).unwrap_err();
+            assert!(matches!(r.error, TransferError::Invalid(ref s) if s.contains("another pool")), "{}", r.error);
+            for m in r.moves {
+                assert!(!dev_store.end_lease(m.src).unwrap());
+                assert!(!host_store.end_lease(m.dst).unwrap());
+            }
+        }
+        assert_eq!(transfers.in_flight(), 0);
     }
 
     #[test]

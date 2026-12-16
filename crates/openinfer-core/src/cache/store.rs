@@ -25,6 +25,7 @@
 //! the caller treats it as a bug and stops (design doc 7.10).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A unit of one pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -42,6 +43,8 @@ pub enum UnitState {
 #[must_use = "a lease pins its unit until it is ended with BlockStore::end_lease"]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Lease {
+    /// The store that gave it: unit numbers and lease ids repeat between stores.
+    store: u64,
     id: u64,
     unit: UnitId,
     write: bool,
@@ -50,6 +53,11 @@ pub struct Lease {
 impl Lease {
     pub fn unit(&self) -> UnitId {
         self.unit
+    }
+
+    /// [`BlockStore::id`] of the store that gave it.
+    pub fn store_id(&self) -> u64 {
+        self.store
     }
 
     /// Whether this is a write lease.
@@ -72,6 +80,8 @@ pub enum BlockError {
     Leased { unit: u32, leases: u32 },
     #[error("lease {0} is not active (ended twice?)")]
     StaleLease(u64),
+    #[error("the lease of unit {unit} is of another pool's block store")]
+    ForeignLease { unit: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +95,7 @@ struct Unit {
 /// Bookkeeping of one pool of `capacity` equal units.
 #[derive(Debug)]
 pub struct BlockStore {
+    id: u64,
     units: Vec<Unit>,
     /// Free units; the most recently freed is reused first.
     free: Vec<u32>,
@@ -105,7 +116,13 @@ impl BlockStore {
         };
         // pop() hands out the lowest unit first
         let free = (first..capacity).rev().collect();
-        Self { units, free, leases: HashMap::new(), next_lease: 0 }
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), units, free, leases: HashMap::new(), next_lease: 0 }
+    }
+
+    /// Unique in the process.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Units in the pool, the null unit included.
@@ -198,7 +215,7 @@ impl BlockStore {
         }
         u.leases += 1;
         u.write_leased = write;
-        let lease = Lease { id: self.next_lease, unit: id, write };
+        let lease = Lease { store: self.id, id: self.next_lease, unit: id, write };
         self.leases.insert(lease.id, (id.0, write));
         self.next_lease += 1;
         Ok(lease)
@@ -206,6 +223,9 @@ impl BlockStore {
 
     /// End a lease. Returns whether the unit became free.
     pub fn end_lease(&mut self, lease: Lease) -> Result<bool, BlockError> {
+        if lease.store != self.id {
+            return Err(BlockError::ForeignLease { unit: lease.unit.0 });
+        }
         let (i, write) = self.leases.remove(&lease.id).ok_or(BlockError::StaleLease(lease.id))?;
         let u = &mut self.units[i as usize];
         u.leases -= 1;
@@ -364,8 +384,20 @@ mod tests {
         let mut s = BlockStore::new(1, false);
         let u = s.alloc().unwrap();
         let l = s.lease(u, false).unwrap();
-        let copy = Lease { id: l.id, unit: l.unit, write: l.write };
+        let copy = Lease { store: l.store, id: l.id, unit: l.unit, write: l.write };
         s.end_lease(l).unwrap();
         assert_eq!(s.end_lease(copy).unwrap_err(), BlockError::StaleLease(0));
+    }
+
+    #[test]
+    fn lease_of_another_store() {
+        // both stores' first lease, of the same unit
+        let (mut a, mut b) = (BlockStore::new(1, false), BlockStore::new(1, false));
+        let (u, v) = (a.alloc().unwrap(), b.alloc().unwrap());
+        let (la, lb) = (a.lease(u, true).unwrap(), b.lease(v, true).unwrap());
+        assert_ne!(la, lb);
+        assert_eq!(a.end_lease(lb).unwrap_err(), BlockError::ForeignLease { unit: 0 });
+        assert_eq!(a.leases(u).unwrap(), 1, "still pinned");
+        assert!(!a.end_lease(la).unwrap());
     }
 }

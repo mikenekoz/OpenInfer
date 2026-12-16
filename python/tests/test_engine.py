@@ -18,6 +18,23 @@ def empty_checkpoint(tmp_path):
     return tmp_path
 
 
+def test_single_rank_engine_refuses_communicating_graph(empty_checkpoint, tmp_path, monkeypatch):
+    # said at once, without asking for NCCL or a compiler first
+    monkeypatch.delenv("OPENINFER_NCCL", raising=False)
+    (tmp_path / "op.cu").write_text("")
+    op = oi.register_op("all_reduce", source=tmp_path / "op.cu", inputs=[oi.i32], outputs=[oi.i32], comm=True)
+    tp = oi.CommGroup("tp", [[0, 1]], world_rank=0)
+
+    class M(oi.Module):
+        def forward(self, step):
+            return {"oi.next_ids": op(step.seq_lens, comm=tp)}
+
+    engine = oi.Engine(oi.trace(M(), inputs=oi.StepInputs(max_blocks=0)), empty_checkpoint, memory=1 << 16,
+                       max_seq_len=32, max_tokens=32, max_rows=1, executor=oi.Serial(decode_buckets=[]))
+    with pytest.raises(ValueError, match="all_reduce.*communicates with other ranks.*single"):
+        engine.start()
+
+
 @pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
 def test_checkpoint_hints_and_info(empty_checkpoint):
     state = oi.CacheGroup.state("state", checkpoint_align=4)

@@ -12,7 +12,7 @@ pub mod manager;
 pub mod resume;
 mod store;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use openinfer_api::cache::{CacheRef, CacheSpec, Group, GroupKind, PoolPlacement};
 use openinfer_api::memory::{DeviceRegion, HostRegion, MemTag};
@@ -64,6 +64,8 @@ pub struct Pool {
     region: PoolRegion,
     placement: PoolPlacement,
     null_unit: bool,
+    /// The id of the pool's block store, once taken.
+    store: OnceLock<u64>,
 }
 
 impl Pool {
@@ -73,7 +75,7 @@ impl Pool {
     pub fn carve_host(arena: &Arc<HostArena>, group: Group, units: u64) -> Result<Self, PoolError> {
         let placement = place(&group, units, 1)?;
         let region = PoolRegion::Host(arena.carve_aligned(placement.bytes, group.align(), tag(&group))?);
-        Ok(Self { group, region, placement, null_unit: false })
+        Ok(Self { group, region, placement, null_unit: false, store: OnceLock::new() })
     }
 
     /// The group whose units these are.
@@ -94,9 +96,17 @@ impl Pool {
         &self.placement
     }
 
-    /// Fresh bookkeeping for this pool's units.
+    /// The bookkeeping of this pool's units, all free. Taken once: a second store would give out
+    /// the same units, so asking again panics.
     pub fn store(&self) -> BlockStore {
-        BlockStore::new(self.placement.units as u32, self.null_unit)
+        let store = BlockStore::new(self.placement.units as u32, self.null_unit);
+        assert!(self.store.set(store.id()).is_ok(), "cache group {:?}: the pool's store is taken", self.group.name);
+        store
+    }
+
+    /// Whether `lease` pins a unit of this pool.
+    pub fn owns(&self, lease: &Lease) -> bool {
+        self.store.get() == Some(&lease.store_id())
     }
 
     /// Device address of unit `unit` of one part.
@@ -155,7 +165,7 @@ impl CachePools {
             let paged = is_paged(g);
             let placement = place(g, n, if paged { 2 } else { 1 })?;
             let region = PoolRegion::Device(arena.carve_aligned(placement.bytes, g.align(), tag(g))?);
-            let pool = Pool { group: g.clone(), region, placement, null_unit: paged };
+            let pool = Pool { group: g.clone(), region, placement, null_unit: paged, store: OnceLock::new() };
             if paged {
                 // the null unit is read by padding rows: keep it zero
                 for (e, entry) in g.entries.iter().enumerate() {
