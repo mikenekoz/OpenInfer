@@ -175,6 +175,7 @@ fn rank_process() {
             stop_tokens: Vec::new(),
             priority: 0,
             sampling: Sampling::default(),
+            inputs: Default::default(),
             trace_id: None,
         };
         assert_eq!(engine.submit(request, now as u64 + 1).unwrap(), now as u64);

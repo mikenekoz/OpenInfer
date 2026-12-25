@@ -50,6 +50,15 @@ impl Stream {
         backend::memcpy_async(dst, src, bytes, self.raw)
     }
 
+    /// Enqueue setting `bytes` bytes of device memory to `value`.
+    ///
+    /// # Safety
+    /// `dst` must be valid device memory of at least `bytes` bytes until the write has run, and
+    /// nothing else may use it meanwhile.
+    pub unsafe fn fill_async(&self, dst: u64, value: u8, bytes: u64) -> Result<()> {
+        backend::memset_async(dst, value, bytes, self.raw)
+    }
+
     /// Enqueue a write of the GPU's nanosecond timer to `dst` (8 bytes of device memory), in
     /// stream order. The first stamp in the process loads the kernel: make it outside a capture.
     ///

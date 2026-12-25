@@ -8,6 +8,7 @@ tensors; every op call becomes a node, and the result is a `Graph` exported as J
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import sys
@@ -17,7 +18,7 @@ from typing import Callable
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
 from .comm import CommGroup, find_library
-from .types import Attrs, ScalarType, check_dtype, f32, i32, i64
+from .types import Attrs, ScalarType, bool_, check_dtype, f32, i8, i32, i64, u8
 from .weights import WeightExpr, WeightManifest, weight_manifest
 
 GRAPH_VERSION = 2
@@ -293,6 +294,11 @@ class Input:
     def __init__(self, shape, dtype: ScalarType):
         self.shape = _dim.check_shape(shape, "Input")
         self.dtype = check_dtype(dtype, "Input")
+
+
+class CallOffsets:
+    """An input for `trace` of a stage's graph (`oi.Stage`): i32 `[oi.B + 1]`, call `b` of the batch
+    has the items `offsets[b] .. offsets[b + 1]`."""
 
 
 class Parameter:
@@ -635,6 +641,9 @@ class StepInputs:
     zero requests the sampled token's logprob, and a positive value also requests that
     many top alternatives.
 
+    `step.input(name, shape, dtype, default=0, after=None)` declares an input of the model's own,
+    whose values come with each request (see `Step.input`).
+
     `max_blocks` is the block table width, an int for every paged group or a dict by group
     name. The graph's sampled tokens are its output `oi.next_ids` `[B]`.
     """
@@ -658,15 +667,21 @@ class _Inputs:
         self._prefix = prefix
 
     def _input(self, name: str, shape, dtype: ScalarType = i32) -> Tensor:
-        full = self._prefix + name
+        return self._declare(self._prefix + name, shape, dtype)
+
+    def _declare(self, full: str, shape, dtype: ScalarType, **extra) -> Tensor:
         t = self._builder.inputs.get(full)
         if t is None:
-            t = self._builder.inputs[full] = self._builder.new_tensor("input", shape, dtype, name=full)
+            t = self._builder.inputs[full] = self._builder.new_tensor("input", shape, dtype, name=full, **extra)
         elif t.dtype is not dtype or [_dim.to_json(d) for d in shape] != self._builder.tensors[t.id]["shape"]:
             raise ValueError(
                 f"input {full!r} was declared as {t.dtype.name} {_fmt(t.shape)}, "
                 f"requested {dtype.name} {_fmt(shape)}"
             )
+        else:
+            before = {k: v for k, v in self._builder.tensors[t.id].items() if k in ("default", "after")}
+            if before != extra:
+                raise ValueError(f"input {full!r} was declared with {before}, requested with {extra}")
         return t
 
 
@@ -681,6 +696,40 @@ class Step(_Inputs):
     cu_seqlens_q = property(lambda self: self._input("cu_seqlens_q", [_dim.B + 1]))
     seq_lens = property(lambda self: self._input("seq_lens", [_dim.B]))
     sample_indices = property(lambda self: self._input("sample_indices", [_dim.B]))
+
+    def input(self, name: str, shape, dtype: ScalarType, *, default=0, after: str | None = None) -> Tensor:
+        """An input of the model's own: every request gives its values with the prompt.
+
+        One dimension of `shape` is `oi.T` (a value for every token, e.g. `[3, oi.T]`) or `oi.B` (a
+        value for every request); the others are constants. The framework cuts per-token values
+        along with the tokens, counts all of them in the prefix keys and keeps them until the
+        request ends; what they mean is up to the model.
+
+        `default` fills in where there is no value: a request that leaves the input out, and tokens
+        the model generates. With `after="last"` generated tokens repeat the prompt's last value.
+
+        Asking for the same input again, from another module, returns the same tensor.
+        """
+        what = f"input {name!r}"
+        if not isinstance(name, str) or not name:
+            raise TypeError(f"{what}: the name must be a non-empty string")
+        if name.startswith("oi."):
+            raise ValueError(f"{what}: names starting with 'oi.' are the framework's")
+        check_dtype(dtype, what)
+        shape = _dim.check_shape(shape, what)
+        per_token = [_dim.same(d, _dim.T) for d in shape]
+        if sum(per_token) + sum(_dim.same(d, _dim.B) for d in shape) != 1:
+            raise ValueError(f"{what}: exactly one dimension must be oi.T (a value for every token) or oi.B "
+                             f"(a value for every request), got {_fmt(shape)}")
+        if after not in (None, "last") or (after and not any(per_token)):
+            raise ValueError(f"{what}: after can only be 'last', for an input with a value for every token, "
+                             f"got {after!r}")
+        if dtype is bool_:
+            default = bool(default)
+        else:
+            default = (operator.index if dtype in (i8, u8, i32, i64) else float)(default)
+        extra = {"default": default} if after is None else {"default": default, "after": after}
+        return self._declare(name, shape, dtype, **extra)
 
     def paged(self, group) -> "PagedInputs":
         name = _group_name(group)
@@ -727,13 +776,13 @@ def _group_name(group) -> str:
 
 def trace(
     module: Module,
-    inputs: "dict[str, Input] | StepInputs",
+    inputs: "dict[str, Input | CallOffsets] | StepInputs",
     base_block_size: int | None = None,
     root: Module | None = None,
 ) -> "Graph":
     """Run `module(**inputs)` on symbolic tensors and record the graph.
 
-    `inputs`: named graph inputs (`forward(**inputs)`), or `StepInputs` (`forward(step)` with
+    `inputs`: named graph inputs (`forward(**inputs)`; `CallOffsets` only for a stage), or `StepInputs` (`forward(step)` with
     the framework-defined inputs; see `StepInputs`).
 
     `root`: the whole model, when `module` is a part of it traced on its own (an MTP head, a
@@ -762,6 +811,9 @@ def trace(
         else:
             args = {}
             for name, spec in inputs.items():
+                if isinstance(spec, CallOffsets):
+                    args[name] = b.new_tensor("input", [_dim.B + 1], i32, name="oi.cu_items")
+                    continue
                 if not isinstance(spec, Input):
                     raise TypeError(f"input {name!r}: expected oi.Input(shape, dtype), got {spec!r}")
                 if name.startswith("oi."):

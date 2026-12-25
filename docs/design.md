@@ -30,7 +30,8 @@ my-model/
 
 - **abc.py 只做选择和配置**：并行方式、KV 管理、调度、采样等都从框架内置的组件里选，填参数；不在 abc.py 里写策略。新策略是 Rust 组件，走源码级扩展（第 4 节）。
 - **算子由框架编译**：`register_op` 指向算子的源文件，框架调用 nvcc 编译（见第 5 节、7.11），用户不写构建文件，也不写注册代码。
-- **多卡由 abc.py 进程拉起**：abc.py 进程是主控，拉起各 rank 进程后只负责等待；abc.py 退出时通知所有 rank 进程退出（见 3.2）。
+- **多卡由 abc.py 进程拉起**：abc.py 进程是主控，拉起各 rank 进程；abc.py 退出时通知所有 rank 进程退出（见 3.2）。
+- **一个部署可以有多个计算**（编码器、文本模型、预处理），由用户决定各放在哪些 rank、数据怎么流，框架只管理资源：`oi.serve(run, ...)`，见 [stages.md](stages.md)。
 - **目前只做单机**：一台机器上的多卡。多机以后再扩展，仍由一个 abc.py 指挥整个集群（单控制器，见 7.12）；内核原语不区分单机和多机。
 
 ---
@@ -139,7 +140,7 @@ kv = oi.KVManager(                                            # 默认 KV 管理
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ Python：定义模型、写出组件配置树（不在请求路径上）              │
+│ Python：定义模型、写出组件配置树（不在每步循环里）              │
 └────────────────────────────┬─────────────────────────────────┘
                              │ PyO3：配置树（纯数据）交给 Rust
 ┌────────────────────────────▼─────────────────────────────────┐
@@ -197,6 +198,7 @@ python abc.py
 ```
 
 - **主控进程**：只运行用户的 abc.py 和建图，不初始化 CUDA。`engine.serve()` 阻塞到退出。
+- **`oi.serve(run, ...)` 时**（[stages.md](stages.md)）：HTTP、分词和用户的 `run` 在主控进程，rank 进程只跑计算，两边用启动时建好的 socket 通信；主控仍不碰 CUDA。上图和本节其余部分说的是单个引擎的 `engine.serve()`。
 - **rank 进程不执行用户的 Python 代码**：模型结构由主控 trace 成 JSON 发过去。用户不需要写 `if __name__ == "__main__"`，abc.py 里的副作用也不会在每个 rank 上重复发生。
 - **算子只在主控编译一次**，所有 rank 共用；启动时检查各卡架构一致，不一致则报错。
 - **退出要可靠**：rank 进程设置 `PR_SET_PDEATHSIG`，主控即使被 `kill -9` 也会随之退出，不留下占着显存的进程；任何一个 rank 进程异常退出，主控就停掉所有 rank 并以错误码退出（见 7.10）。
@@ -373,7 +375,7 @@ oi.KVManager(
 ## 7. 子系统
 
 ### 7.1 模型定义与并行
-- 模型在 Python 里定义，建图完成后控制权交给 Rust，Python 不在请求路径上。
+- 模型在 Python 里定义，建图完成后控制权交给 Rust，Python 不在每步循环里。（`oi.serve` 的 `run` 按请求串联各个计算，只传句柄，见 [stages.md](stages.md) 3.4。）
 - **显式并行模块 + `ParallelConfig`**（Megatron 式），同一份模型代码支持不同并行度。
 - 模块注册时声明：本 rank 的权重分片、通信算子及其所属通信组、本 rank 的 KV head 范围。
 - 通信也是普通算子，经 `oi_context_t` 拿到通信器，可以被 CUDA Graph 捕获。
@@ -392,7 +394,7 @@ g = oi.trace(model, inputs={"ids": oi.Input([oi.T], oi.i32)})
 g.validate(); g.shapes(T=5); g.resolve_ops()
 ```
 
-- **形状符号由框架定义**：`T`（本步 token 数）、`B`（本步序列数）、`P`（本步视觉 patch 数），执行器每步绑定。模型不声明自己的符号；其余维度都是常数。维度表达式支持 `+ - * //` 和括号。
+- **形状符号由框架定义**：`T`（本步 token 数）、`B`（本步序列数）、`P`（Stage 本批的条目数，含义由用户定，见 [stages.md](stages.md)），执行器每步绑定。模型不声明自己的符号；其余维度都是常数。维度表达式支持 `+ - * //` 和括号。
 - **图的内容**：算子声明表（来自 `register_op`）、张量表（输入 / 权重 / 激活 / 视图 / 缓存，缓存见 7.4.4）、节点表、具名输出。一个模型可以导出多张图（文本步、视觉编码器）。
 - **激活是 SSA**：每个激活张量只被一个节点写一次；只有用到的权重进入图。
 - **视图**：`view`（只用于连续张量）、`slice` 与 `unflatten`（把步长为 1 的最后一维拆成多维，可用于按行跨步的张量，如 `[T, 8192]` 切出的 `[T, 2048]` 拆成 `[T, 16, 128]`）由框架处理，不需要算子；视图总是指向根张量（偏移 + 步长），目前只读，不能作为算子输出。越界在绑定形状时检查。算子在注释里写明接受哪些布局（如“最后一维连续、行可跨步”），在 `oi_run` 里检查。
@@ -412,7 +414,7 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 - **MLP**：`gate+up` 由配方拼成 `[18432, 2560]`，一个 GEMM 后接 `silu_mul`，再 `down_proj`。
 - **lm_head**：与 embedding 共用同一个 `Parameter`；`gather_rows` 先挑出采样的行，再 final norm，再乘 embedding 的转置，logits 用 **f32**（248320 个候选在 20 附近 bf16 的间隔是 0.125，容易并列；采样也要 f32）。
 - **为 M1 的 TP 留好结构**：模型里用 `ColumnLinear(in, parts=[...])` 与 `RowLinear(...)`，每个 part 记下自己的配方、按头还是按通道切；M0 下就是一个本地 GEMM。M1 只改这两个模块：每个 part 各自切片再拼接，`RowLinear` 在加残差之前 allreduce。`conv1d.weight` 与 `in_proj_qkv` 按 q / k / v 三段同步切；KV 头只有 4 个，TP 大于 4 时要复制。各种 norm 的权重整份复制。
-- **融合推迟到 M1**：add + rmsnorm、qk_norm + rope + kv_write、更大的投影拼接，都等有了时间线再定。M1 的大头是把逐 token 的 DeltaNet 换成分块算法、注意力换成 FlashAttention 式实现。
+- **融合推迟到 M1**：add + rmsnorm、qk_norm + rope + kv_write、更大的投影拼接，都等有了时间线再定。M1 的大头是把逐 token 的 DeltaNet 换成分块算法（2026-12-25 完成）、注意力换成 FlashAttention 式实现。
 - **与 HF 对齐**：
   - GPU 机器上另建 uv 环境装 torch 与 transformers（固定 5.27.0）。16 GB 放不下两份模型：HF 跑完把中间结果与 logits 写盘再退出，OpenInfer 读入比对。
   - 模型带调试开关，把指定层的输出作为额外的具名输出导出；Python 侧有最小的同步引擎 `oi.Engine(...).start()`（加载图、配方、checkpoint，提交 token、执行一步，返回 token 与调试输出）。
@@ -532,7 +534,7 @@ self.norm = oi.Parameter([2560], oi.bf16, name="model.language_model.norm.weight
   - **存活区间**：时刻 0 在第一个节点之前，节点 i 在时刻 i+1，n+1 在最后一个节点之后。激活从写它的节点活到最后一个读它的节点（读它的视图也算），图的输出活到 n+1；workspace 只在所属节点那一刻存活。
   - **布局**：按大小降序贪心，每个放进与它存活区间重叠的已放置 buffer 之间最小的够用空隙（best fit），否则放在最后；256 字节对齐。同时给出下界（任一时刻同时存活字节数的最大值），用来衡量布局的浪费。
   - **原地算子**：`register_op(inplace={输出: 输入})` 声明 kernel 在该输出与该输入是同一块显存时也能算对（两者不同时也必须能算对）。规划器在输入之后没人再读、输入是激活（不是权重、图的输入或视图）、且这个节点的其他输入不指向同一块显存时，让两者共用槽位（并查集合并，区间取并、大小取最大）；否则各占一块，结果相同。图仍是 SSA，对模型代码来说张量不可变。
-  - **多张图共用**：在同一条 stream 上串行执行的图（文本步、视觉编码器）各自从偏移 0 规划，激活区取最大值（`shared_size`）。视觉编码器的输出要跨步保留，放在单独的 Encoder 区（做多模态时设计）。
+  - **多张图共用**：在同一条 stream 上串行执行的图（文本步、视觉编码器）各自从偏移 0 规划，激活区取最大值（`shared_size`）。Stage 的输出要跨步保留，放在它自己的按块管理的池里（`values.rs`，[stages.md](stages.md) 4.1）。
   - `Graph.memory_plan(T=, B=, P=)` 在 Python 里查看规划结果（不含 workspace）。
 - **输入区**：图的输入（token id、位置、块表……）不进激活区。主机侧的暂存区有 K 个 slot，第 s 步用 `s % K` 号 slot，每个 slot 配一个 event，slot 只在它的步结束后复用（同图形学的 frames in flight），K 默认为 2。设备侧的输入区只有一份：所有拷贝和计算在同一条 stream 上，第 k+1 步拷入设备输入区的操作排在第 k 步的 kernel 之后，不会覆盖；这样输入地址固定，每个 CUDA Graph 桶只需录一个图。以后如果用单独的拷贝 stream 让拷贝与计算重叠，再改为设备侧 K 份。由执行器管理。
 - 写 KV cache、更新线性注意力状态这类对跨步状态的修改不属于激活，留给 KV 子系统。
@@ -771,7 +773,7 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 
 #### 7.5.4 框架定义的输入
 
-模型只用这些输入（统一 `oi.` 前缀），启动时校验 dtype 和形状：
+框架定义的输入统一用 `oi.` 前缀，启动时校验 dtype 和形状。模型还可以用 `step.input` 声明自己的输入，值随请求给出（`docs/stages.md` 3.5）；图里它们带 `default`（可选 `after`），名字不能以 `oi.` 开头：
 
 | 输入 | 含义 | 补齐行 |
 |---|---|---|
@@ -782,6 +784,7 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 | `oi.cache.<g>.block_table[B, M]`、`oi.cache.<g>.write_slots[T]` | Paged 组的块表与写入位置（`unit * block_size + offset`） | 读空块 0，写 -1 |
 | `oi.cache.<g>.in_slots[B]`、`oi.cache.<g>.out_slots[B]` | State 组的读写单元，-1 表示零初始状态 / 不写 | -1 |
 | `oi.sample.temperature[B]`、`oi.sample.top_p[B]`、`oi.sample.min_p[B]`（f32），`oi.sample.top_k[B]`（i32），`oi.sample.seed[B]`（i64），`oi.sample.top_logprobs[B]`（i32） | 每请求的采样参数（见 7.7）；随机数由 seed 与 `oi.seq_lens` 派生，重新组 batch、分块、抢占都不改变抽样结果 | 不采样 |
+| 其他名字 | 模型自己的输入 | `default` |
 
 - **采样器在建图时接在主图后面**：它仍是 abc.py 里可选的组件，logits 不出显存，执行器不用改。单独成图（logits 留在显存给下一张图）等结构化输出时再做。
 - **checkpoint**（FromCheckpoint 模式）：由 kernel 在 chunk 中途写进发射前预留的单元，GPU 完成后封存发布（7.4.6）。预留不到就不写：运行中的请求永远不会因为 checkpoint 等单元（否则 State 池很紧时，每个请求都在等新单元，会互相卡死）。
@@ -793,7 +796,7 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 - `RestoreRules::checkpoint_stride()`：`every` 与恢复步长的最小公倍数。
 - `Executor::with_stream`：多个执行器共用一条 stream。
 - Python：`oi.StepInputs` / `oi.Step`，模型 `forward(step)` 用到哪个框架输入就创建哪个；示例新增 `gather_rows` 算子，Smoke 模型改用框架输入、输出 `oi.next_ids`。
-- 还没做：控制线程与设备线程分开（现在在调用线程上同步执行）、HTTP 服务、Replay 恢复模式、采样参数输入、停止字符串。
+- 还没做：控制线程与设备线程分开（现在在调用线程上同步执行）、Replay 恢复模式。
 
 #### 7.5.6 流水与以后
 
@@ -803,7 +806,7 @@ struct Row { req: ReqId, num_tokens: NonZeroU32, checkpoint_at_end: bool }
 - 重复发布（两个请求同时算出同一前缀）时，请求继续用自己的页，之后的请求获取前缀时用已缓存的那份。
 - 策略类组件（调度、KV 策略）遵循**事件驱动**约定：输入事件 + 只读状态，输出决策；内核持有权威状态。这是内部约定，不是对外 ABI。
 - **时间和随机数都作为输入**：事件带内核打的时间戳，另有周期性 `Tick` 事件；SDK 提供固定种子的 HashMap 和由事件派生种子的随机数。默认确定，先不做强制校验。
-- 为将来的多拓扑预留的不变量：每一步所有 rank 拿到同一份计划和块操作；块操作在各 rank 上的执行顺序一致。
+- 为将来的多拓扑预留的不变量：每一步同一个副本的所有 rank 拿到同一份计划和块操作；块操作在各 rank 上的执行顺序一致。
 
 ### 7.6 执行
 - 执行计划 = 线性算子序列。
@@ -1109,7 +1112,7 @@ engine.save("run.json", port=8000)                 # 或者：存档，以后 py
 | 阶段 | 内容 | 验证的是什么 |
 |---|---|---|
 | **M0 骨架** | 7 项原语 + 组合机制；统一时间线追踪；算子 C ABI + 加载器 + 注册表；Qwen3.5 算子（含采样算子）；PyO3 建图；权重运行时切分；显存规划（N 可配，跑 N=1）；decode CUDA Graph 分桶；分页 KV；分开发射的调度器；`Sampler`；请求超时与取消；Rust HTTP 服务；单卡跑通 Qwen3.5-4B（含多模态） | 整条链路；结果与 HuggingFace transformers 对齐 |
-| **M1 单机多卡** | 多 rank 启动器（原语和示例通信算子已在 M0 完成，7.12）；`ParallelConfig` + 显式并行模块；权重分片加载与预处理缓存；前缀索引 none / radix；合并式调度器（提取 `Scheduler` trait）；rank 故障检测 | 资源上下文与并行抽象；第一批提取出的组件 trait |
+| **M1 单机多卡** | 多个计算与多 rank 启动（每个副本一张卡已完成，[stages.md](stages.md)）；副本内多 rank（原语和示例通信算子已在 M0 完成，7.12）；`ParallelConfig` + 显式并行模块；权重分片加载与预处理缓存；前缀索引 none / radix；合并式调度器（提取 `Scheduler` trait）；rank 故障检测 | 资源上下文与并行抽象；第一批提取出的组件 trait |
 | M2 PD 分离 | 传输 cuda_copy / nccl / NIXL；P、D 同 TP 的交接 | 传输原语与传输抽象 |
 | M3 分层缓存与共享 | 主机内存层级、NIXL 存储层级、全局命名、跨实例前缀共享 | 存储层级抽象 |
 | M4 规模化 | EP + 双 micro-batch（N=2）、PP、PD 异构 TP 重切分 | 执行器的并发槽位与阶段切分 |
@@ -1200,7 +1203,9 @@ engine.save("run.json", port=8000)                 # 或者：存档，以后 py
 | 激活按区间上界静态规划，所有步共用一份布局 | 地址固定，兼容 CUDA Graph；区间运算保证 `T - B` 这类形状也不会越界 |
 | 原地算子由规划器在合法时采用，图仍是 SSA | 用户代码里张量不可变，不会因为原地写出错；省下残差流这类显存 |
 | 产品形态：一个文件夹（算子源码 + abc.py），`pip install openinfer` 后直接运行 | 写模型的人不需要碰框架仓库，也不需要 Rust 工具链 |
-| abc.py 只选择和配置组件，不写策略 | Python 不进入请求路径；新策略作为 Rust 组件扩展 |
+| abc.py 只选择和配置组件，不写策略 | Python 不进入每步循环；新策略作为 Rust 组件扩展 |
+| 多模态不做成内置流水线：用户用 `Stage`、`Engine`、`oi.host` 和 `run` 自己串联，框架只管显存、生命周期、合批与搬运 | 框架不绑定任何模型；编码分离、omni 都只是摆法不同（[stages.md](stages.md)，2026-12-25） |
+| 部署在启动时定死，扩容要停机重启 | 不需要代理、协议版本和跨实例的故障处理（[stages.md](stages.md)） |
 | 算子由框架编译并缓存 | 用户只写 `.cu`，不写构建文件；只为本机架构编译 |
 | abc.py 进程作为主控拉起各 rank 进程，rank 进程不执行用户 Python | 用户脚本无需 `__main__` 保护；各 rank 的图在主控统一校验；退出时由主控统一收尾 |
 | 图以 JSON 跨过 Python / Rust 边界；形状符号 T/B/P 由框架定义 | 格式可存档、可手查；Rust 侧完整校验不依赖 Python；符号由执行器绑定，模型无需声明 |

@@ -37,15 +37,15 @@ use crate::exec::{ExecConfig, ExecError, ExecPlan};
 use crate::ops::OpDef;
 use crate::trace::GpuDetail;
 
-pub(super) fn config_err(e: impl Display) -> BuildError {
+pub(crate) fn config_err(e: impl Display) -> BuildError {
     BuildError::Config(e.to_string())
 }
 
-pub(super) fn device_err(e: impl Display) -> BuildError {
+pub(crate) fn device_err(e: impl Display) -> BuildError {
     BuildError::Device(e.to_string())
 }
 
-pub(super) fn exec_err(e: ExecError) -> BuildError {
+pub(crate) fn exec_err(e: ExecError) -> BuildError {
     match e {
         ExecError::Config(_)
         | ExecError::Graph(_)

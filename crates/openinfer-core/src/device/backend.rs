@@ -161,6 +161,14 @@ mod imp {
         check("cudaMemcpyAsync", sys::oirt_memcpy_async(dst as *mut c_void, src as *const c_void, bytes, s))
     }
 
+    /// Set every byte on `s` without waiting.
+    ///
+    /// # Safety
+    /// `dst` must be a valid device address, `bytes` long, until the write has run.
+    pub unsafe fn memset_async(dst: u64, value: u8, bytes: u64, s: RawStream) -> Result<()> {
+        check("cudaMemsetAsync", sys::oirt_memset_async(dst as *mut c_void, i32::from(value), bytes, s))
+    }
+
     pub fn stream_create() -> Result<RawStream> {
         let mut s: *mut c_void = std::ptr::null_mut();
         check("cudaStreamCreateWithFlags", unsafe { sys::oirt_stream_create(&mut s) })?;
@@ -427,6 +435,15 @@ mod imp {
     /// Same as the CUDA version. Fake streams run everything at once.
     pub unsafe fn memcpy_async(dst: u64, src: u64, bytes: u64, _s: RawStream) -> Result<()> {
         memcpy(dst, src, bytes)
+    }
+
+    /// # Safety
+    /// Same as the CUDA version.
+    pub unsafe fn memset_async(dst: u64, value: u8, bytes: u64, _s: RawStream) -> Result<()> {
+        if bytes > 0 {
+            std::ptr::write_bytes(dst as *mut u8, value, bytes as usize);
+        }
+        Ok(())
     }
 
     // Fake streams run everything synchronously: a stream is just a non-null token, and an

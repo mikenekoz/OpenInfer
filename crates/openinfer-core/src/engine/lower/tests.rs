@@ -4,11 +4,14 @@ use HostInput::{F32, I32, I64};
 const SAMPLING: Sampling =
     Sampling { temperature: 0.75, top_p: 0.9, top_k: 23, min_p: 0.1, seed: u64::MAX, top_logprobs: Some(2) };
 
+static NO_INPUTS: RequestInputs = RequestInputs::NONE;
+
 #[test]
 fn packs_prefill_and_decode_across_paged_and_state_groups() {
     let layout = Layout {
         sampling: false,
         logprobs: false,
+        inputs: vec![],
         paged: vec![
             PagedLayout { group: 2, name: "wide".into(), block_size: 3, max_blocks: 3 },
             PagedLayout { group: 0, name: "narrow".into(), block_size: 2, max_blocks: 4 },
@@ -22,6 +25,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             start: 1,
             sample: true,
             sampling: &SAMPLING,
+            inputs: &NO_INPUTS,
             pages: vec![&[UnitId(7), UnitId(2)], &[UnitId(4), UnitId(1), UnitId(8)]],
             state: vec![(None, Some(UnitId(5)))],
             checkpoints: vec![(2, &[UnitId(1)]), (6, &[UnitId(2)])],
@@ -31,6 +35,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             start: 6,
             sample: true,
             sampling: &SAMPLING,
+            inputs: &NO_INPUTS,
             pages: vec![&[UnitId(3), UnitId(9), UnitId(1)], &[UnitId(6), UnitId(2), UnitId(5), UnitId(3)]],
             state: vec![(Some(UnitId(8)), None)],
             checkpoints: vec![],
@@ -61,6 +66,7 @@ fn layout() -> Layout {
     Layout {
         sampling: false,
         logprobs: false,
+        inputs: vec![],
         paged: vec![PagedLayout { group: 0, name: "kv".into(), block_size: 2, max_blocks: 2 }],
         state: vec![StateLayout { group: 1, name: "ssm".into() }],
     }
@@ -72,6 +78,7 @@ fn row() -> LowerRow<'static> {
         start: 1,
         sample: false,
         sampling: &SAMPLING,
+        inputs: &NO_INPUTS,
         pages: vec![&[UnitId(4)]],
         state: vec![(Some(UnitId(0)), Some(UnitId(3)))],
         checkpoints: vec![],

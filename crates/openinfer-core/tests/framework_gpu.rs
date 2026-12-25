@@ -668,6 +668,7 @@ fn engine_batches_and_caches_like_single_requests() {
                     stop_tokens: vec![],
                     priority: 0,
                     sampling: Default::default(),
+                    inputs: Default::default(),
                     trace_id: None,
                 };
                 e.submit(r, 0).unwrap()

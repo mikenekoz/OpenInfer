@@ -15,18 +15,21 @@
 //! | `oi.cache.<g>.write_slots[T]` | paged group `g`: `unit * block_size + offset` of each token's page slot |
 //! | `oi.cache.<g>.in_slots[B]`, `oi.cache.<g>.out_slots[B]` | state group `g`: the unit read / written, -1 for none |
 //! | `oi.cache.<g>.ckpt_slots[T]` | state group `g`: destination for the state after each token, -1 for none |
+//! | any other name | an input the model defines: the values its requests gave ([`super::inputs`]) |
 //!
 //! Padding to a captured bucket (`pad_to`): every padding row has one token. Padding rows get
 //! token 0, position 0, one token in `cu_seqlens_q`, `seq_lens` 1, `sample_indices` -1, an
-//! all-zero block table row (only the null unit), write slot -1 and state slots -1: they read
-//! nothing real and write nothing.
+//! all-zero block table row (only the null unit), write slot -1, state slots -1 and the default of
+//! the model's own inputs: they read nothing real and write nothing.
 
 use openinfer_api::cache::GroupId;
 use openinfer_api::graph::Bindings;
 use openinfer_api::prefix::Pos;
 
+use super::inputs::{ModelInput, RequestInputs};
 use super::Sampling;
 use crate::cache::UnitId;
+use crate::exec::InputContent;
 
 pub const TOKEN_IDS: &str = "oi.token_ids";
 pub const POSITIONS: &str = "oi.positions";
@@ -47,13 +50,14 @@ pub fn cache_input(group: &str, what: &str) -> String {
     format!("oi.cache.{group}.{what}")
 }
 
-/// Cache groups (in input order) and optional sampler inputs carried by a step.
+/// Cache groups (in input order), optional sampler inputs and the model's own inputs carried by a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub paged: Vec<PagedLayout>,
     pub state: Vec<StateLayout>,
     pub sampling: bool,
     pub logprobs: bool,
+    pub inputs: Vec<ModelInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +84,7 @@ pub struct LowerRow<'a> {
     pub start: Pos,
     pub sample: bool,
     pub sampling: &'a Sampling,
+    pub inputs: &'a RequestInputs,
     /// Per `Layout::paged` entry: the units of pages `0, 1, ...` covering `[0, start + tokens.len())`
     /// (exactly `ceil((start + tokens.len()) / block_size)` of them).
     pub pages: Vec<&'a [UnitId]>,
@@ -95,6 +100,8 @@ pub enum HostInput {
     I32(Vec<i32>),
     I64(Vec<i64>),
     F32(Vec<f32>),
+    /// One of the model's own.
+    Own(InputContent),
 }
 
 /// A lowered step with its shape bindings and typed framework inputs.
@@ -205,6 +212,17 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
         inputs.push((cache_input(&group.name, "in_slots"), HostInput::I32(in_slots)));
         inputs.push((cache_input(&group.name, "out_slots"), HostInput::I32(out_slots)));
         inputs.push((cache_input(&group.name, "ckpt_slots"), HostInput::I32(ckpt_slots)));
+    }
+
+    for (i, input) in layout.inputs.iter().enumerate() {
+        let mut at = 0;
+        let values = rows.iter().enumerate().map(|(b, row)| {
+            let first = if input.per_token() { at } else { b };
+            at += row.tokens.len();
+            (first, row.start as usize..row.seq_len() as usize, row.inputs)
+        });
+        let count = if input.per_token() { t } else { b };
+        inputs.push((input.name.clone(), HostInput::Own(input.pack(i, count, values))));
     }
 
     Ok(Lowered { bindings: Bindings { t: Some(t as i64), b: Some(b as i64), p: None }, inputs })

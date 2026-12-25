@@ -1,0 +1,145 @@
+"""The processes behind `oi.host`.
+
+One process is forked from the front process while that still has a single thread, with the user's
+functions loaded; it does nothing but fork workers from itself, whenever it is asked to. So the user's
+script needs no import guard, and a worker that dies (a crash in an image library, the kernel out of
+memory) costs the call it was working on and is replaced.
+"""
+
+import os
+import pickle
+import queue
+import signal
+import socket
+import struct
+import sys
+import threading
+import traceback
+from concurrent.futures import Future
+from multiprocessing.connection import Connection
+from typing import Callable
+
+
+class HostProcessDied(RuntimeError):
+    """The process running an `oi.host` function ended in the middle of a call."""
+
+
+class _RemoteTraceback(Exception):
+    def __init__(self, text: str):
+        self.text = text
+
+    def __str__(self) -> str:
+        return f'\n"""\n{self.text}"""'
+
+
+class HostPools:
+    """`functions`: name -> (function, workers). Make it before any thread is started."""
+
+    def __init__(self, functions: dict[str, tuple[Callable, int]]):
+        self._names = list(functions)
+        self._lock = threading.Lock()
+        ours, theirs = socket.socketpair()
+        parent = os.getpid()
+        self._pid = os.fork()
+        if self._pid == 0:
+            try:
+                ours.close()
+                _fork_workers(theirs, [f for f, _ in functions.values()], parent)
+            finally:
+                os._exit(0)
+        theirs.close()
+        self._forker = ours
+        self._calls = {name: queue.SimpleQueue() for name in functions}
+        for name, (_, workers) in functions.items():
+            for _ in range(workers):
+                threading.Thread(target=self._run, args=(name,), name=f"oi-host-{name}", daemon=True).start()
+
+    def submit(self, name: str, args: tuple, kwargs: dict) -> Future:
+        call = pickle.dumps((args, kwargs), protocol=5)
+        future = Future()
+        self._calls[name].put((future, call))
+        return future
+
+    def _worker(self, name: str) -> Connection:
+        ours, theirs = socket.socketpair()
+        with theirs, self._lock:
+            socket.send_fds(self._forker, [struct.pack("H", self._names.index(name))], [theirs.fileno()])
+        return Connection(ours.detach())
+
+    def _run(self, name: str) -> None:
+        """One thread per worker: hands it calls, and gets another when it dies."""
+        worker = self._worker(name)
+        while True:
+            future, call = self._calls[name].get()
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                worker.send_bytes(call)
+                ok, value, trace = pickle.loads(worker.recv_bytes())
+            except (EOFError, OSError):
+                worker.close()
+                future.set_exception(HostProcessDied(f"the process running {name!r} died"))
+                worker = self._worker(name)
+                continue
+            if ok:
+                future.set_result(value)
+            else:
+                value.__cause__ = _RemoteTraceback(trace)
+                future.set_exception(value)
+
+    def stop(self) -> None:
+        """End the processes, whatever they are doing."""
+        os.kill(self._pid, signal.SIGKILL)  # its workers follow
+        os.waitpid(self._pid, 0)
+
+
+def _end_with(parent: int) -> None:
+    """Die when the parent does. Ctrl-C is for the front process alone."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if sys.platform == "linux":
+        import ctypes
+
+        PR_SET_PDEATHSIG = 1
+        ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        if os.getppid() != parent:
+            os._exit(1)
+
+
+def _fork_workers(front: socket.socket, functions: list[Callable], parent: int) -> None:
+    _end_with(parent)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody waits for the workers
+    me = os.getpid()
+    while True:
+        data, fds, _, _ = socket.recv_fds(front, 2, 1)
+        if not data:
+            return
+        if os.fork() == 0:
+            front.close()
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            _end_with(me)
+            _work(functions[struct.unpack("H", data)[0]], Connection(fds[0]))
+            os._exit(0)
+        os.close(fds[0])
+
+
+def _work(function: Callable, front: Connection) -> None:
+    while True:
+        try:
+            call = front.recv_bytes()
+        except EOFError:
+            return
+        try:
+            args, kwargs = pickle.loads(call)
+            answer = pickle.dumps((True, function(*args, **kwargs), None), protocol=5)
+        except BaseException as e:
+            answer = pickle.dumps((False, _portable(e), traceback.format_exc()), protocol=5)
+        front.send_bytes(answer)
+
+
+def _portable(e: BaseException) -> BaseException:
+    """`e`, or something like it if it does not survive pickling."""
+    try:
+        return pickle.loads(pickle.dumps(e))
+    except BaseException:
+        return (ValueError if isinstance(e, ValueError) else RuntimeError)(f"{type(e).__name__}: {e}")

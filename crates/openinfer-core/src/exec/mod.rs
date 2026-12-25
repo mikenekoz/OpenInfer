@@ -130,6 +130,30 @@ pub struct ExecStats {
     pub eager_steps: u64,
 }
 
+/// What an input holds in a step, when it is not simply an array in host memory
+/// ([`StepInputs::set_content`]): a base with parts of it copied over from device memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputContent {
+    pub base: Base,
+    pub copies: Vec<Copy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Base {
+    /// Every byte is this one. Nothing is uploaded, and memory that holds it already is left alone.
+    Byte(u8),
+    /// The whole input, in host memory.
+    Bytes(Vec<u8>),
+}
+
+/// `bytes` bytes from device address `from` to offset `to` of the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Copy {
+    pub to: u64,
+    pub from: u64,
+    pub bytes: u64,
+}
+
 /// Memory an executor binds to, carved by the caller and possibly shared with other executors.
 pub struct Shared {
     pub weights: Arc<WeightStore>,
@@ -156,6 +180,7 @@ pub struct ExecPlan {
     output_slot_bytes: u64,
     /// Room for the most stamps a step can take, 256-byte aligned.
     stamp_area: u64,
+    outputs_on_device: bool,
 }
 
 impl ExecPlan {
@@ -271,7 +296,16 @@ impl ExecPlan {
             outputs,
             output_slot_bytes,
             stamp_area,
+            outputs_on_device: false,
         })
+    }
+
+    /// Leave the outputs in device memory instead of copying them to the host: the caller takes
+    /// them from there ([`Executor::device_output`]).
+    pub fn keep_outputs_on_device(mut self) -> Self {
+        self.outputs_on_device = true;
+        self.output_slot_bytes = self.stamp_area;
+        self
     }
 
     pub fn graph(&self) -> &Graph {
@@ -356,8 +390,18 @@ struct Entry {
     offset: u64,
 }
 
+/// What is known of an input's device memory once the queued work has run.
+#[derive(Clone, Copy, Debug)]
+struct DeviceInput {
+    /// Bytes from its start to the next input's.
+    capacity: u64,
+    /// `(value, from)`: every byte at or after offset `from` is `value`.
+    filled: Option<(u8, u64)>,
+}
+
 struct InFlight {
     seq: u64,
+    step: Bindings,
     /// Shapes of every tensor in that step.
     shapes: Vec<Vec<i64>>,
     stamps: Option<Stamps>,
@@ -398,7 +442,10 @@ pub struct Executor {
     /// [`ExecConfig::detail_groups`]: inner stamps go before the starts of groups 1...
     detail_groups: Option<Vec<usize>>,
     inputs: Vec<Entry>,
+    /// Per input, in the device input area.
+    device_inputs: Vec<DeviceInput>,
     outputs: Vec<Entry>,
+    outputs_on_device: bool,
     slots: Vec<Option<InFlight>>,
     events: Vec<Event>,
     seq: u64,
@@ -472,6 +519,7 @@ impl Executor {
             outputs,
             output_slot_bytes,
             stamp_area,
+            outputs_on_device,
         } = plan;
         let Shared { weights, activations, inputs: dev_inputs, caches, stream } = shared;
         let short = |what: &str, have: Option<&DeviceRegion>, need: u64| {
@@ -569,8 +617,17 @@ impl Executor {
             dev_stamps,
             stamp_area,
             detail_groups: cfg.detail_groups,
+            device_inputs: inputs
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let end = inputs.get(i + 1).map_or(input_slot_bytes, |next| next.offset);
+                    DeviceInput { capacity: end - e.offset, filled: None }
+                })
+                .collect(),
             inputs,
             outputs,
+            outputs_on_device,
             slots: (0..cfg.input_slots).map(|_| None).collect(),
             events,
             seq: 0,
@@ -740,7 +797,7 @@ impl Executor {
         }
         let shapes = self.graph.shapes(&step)?;
         self.plan.check(&self.graph, &shapes)?;
-        let set = vec![false; self.inputs.len()];
+        let set = vec![None; self.inputs.len()];
         Ok(StepInputs { exec: self, slot, step, shapes, set })
     }
 
@@ -753,6 +810,19 @@ impl Executor {
         self.events[ticket.slot].synchronize()?;
         let done = self.slots[ticket.slot].take().expect("checked above");
         Ok(StepOutputs { exec: self, slot: ticket.slot, shapes: done.shapes, stamps: done.stamps, graph: done.graph })
+    }
+
+    /// Where output `name` of a submitted step is in device memory, and its shape. It is there for
+    /// work queued on the stream from now until the next step is submitted to it.
+    pub fn device_output(&self, ticket: &Ticket, name: &str) -> Result<(u64, Vec<i64>), ExecError> {
+        let step = self.slots[ticket.slot].as_ref().filter(|f| f.seq == ticket.seq).ok_or(ExecError::StaleTicket)?;
+        let err = |message: &str| ExecError::Output { name: name.into(), message: message.into() };
+        let e = self.outputs.iter().find(|e| e.name == name).ok_or_else(|| err("not an output of the graph"))?;
+        let d = self.desc(e.id, &step.step, &step.shapes)?;
+        if !is_contiguous(&d) {
+            return Err(err("is a strided view; return a contiguous tensor"));
+        }
+        Ok((d.data(), step.shapes[e.id].clone()))
     }
 
     /// Read the GPU timer against `now` (a CPU clock in ns) `samples` times and keep the reading
@@ -848,20 +918,46 @@ impl Executor {
         slot: usize,
         step: &Bindings,
         shapes: &[Vec<i64>],
+        contents: &[InputSet],
         stamps: Option<Stamps>,
     ) -> Result<bool, ExecError> {
         let host_in = self.host_inputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.input_slot_bytes;
         let host_out =
             self.host_outputs.as_ref().map_or(0, |r| r.as_ptr() as u64) + slot as u64 * self.output_slot_bytes;
         let stamped = stamps.is_some();
-        let inner = self.inner(stamps);
+        let inner = self.inner(stamps).to_vec();
         self.stamp(stamped, 0)?;
-        for e in &self.inputs {
+        for (i, (e, set)) in self.inputs.iter().zip(contents).enumerate() {
             let d = self.desc(e.id, step, shapes)?;
+            let bytes = d.storage_bytes();
             // empty tensors may sit at address 0 (no region was carved): never copy them
-            if d.storage_bytes() > 0 {
-                // the slot is free (its last step was finished), so nothing else uses it
-                unsafe { self.stream.copy_async(d.data(), host_in + e.offset, d.storage_bytes())? };
+            if bytes == 0 {
+                continue;
+            }
+            let device = &mut self.device_inputs[i];
+            let copies = match set {
+                InputSet::Host(copies) => {
+                    // the slot is free (its last step was finished), so nothing else uses it
+                    unsafe { self.stream.copy_async(d.data(), host_in + e.offset, bytes)? };
+                    device.filled = device.filled.map(|(v, from)| (v, from.max(bytes)));
+                    copies
+                }
+                InputSet::Filled(value, copies) => {
+                    // the whole room the first time, then only what was written since
+                    let written = match device.filled {
+                        Some((v, from)) if v == *value => from,
+                        _ => device.capacity,
+                    };
+                    if written > 0 {
+                        unsafe { self.stream.fill_async(d.data(), *value, written)? };
+                    }
+                    device.filled = Some((*value, copies.iter().map(|c| c.to + c.bytes).max().unwrap_or(0)));
+                    copies
+                }
+            };
+            for c in copies {
+                // the caller vouched for the source, `set_content` checked the destination
+                unsafe { self.stream.copy_async(d.data() + c.to, c.from, c.bytes)? };
             }
         }
         self.stamp(stamped, 1)?;
@@ -872,19 +968,19 @@ impl Executor {
                     if inner.is_empty() { &b.graph } else { b.stamped.as_ref().expect("captured with detail groups") };
                 unsafe { g.launch(&self.stream)? };
                 if !GRAPHS_RECORD_WORK {
-                    self.run(&b.launches, inner)?;
+                    self.run(&b.launches, &inner)?;
                 }
                 true
             }
             None => {
                 let launches = self.launches(step, shapes)?;
-                self.run(&launches, inner)?;
+                self.run(&launches, &inner)?;
                 false
             }
         };
         let n = inner.len();
         self.stamp(stamped, n + 2)?;
-        for e in &self.outputs {
+        for e in self.outputs.iter().filter(|_| !self.outputs_on_device) {
             let d = self.desc(e.id, step, shapes)?;
             if !is_contiguous(&d) {
                 return Err(ExecError::Output {
@@ -919,7 +1015,16 @@ pub struct StepInputs<'a> {
     slot: usize,
     step: Bindings,
     shapes: Vec<Vec<i64>>,
-    set: Vec<bool>,
+    set: Vec<Option<InputSet>>,
+}
+
+/// Where a set input comes from, with parts to copy over it.
+#[derive(Clone, Debug)]
+enum InputSet {
+    /// The step's host slot.
+    Host(Vec<Copy>),
+    /// Every byte the same.
+    Filled(u8, Vec<Copy>),
 }
 
 impl StepInputs<'_> {
@@ -943,13 +1048,43 @@ impl StepInputs<'_> {
         self.set_bytes(name, bytes)
     }
 
+    /// Set an input that is partly, or wholly, in device memory.
+    ///
+    /// # Safety
+    /// The sources of the copies must be device memory that stays valid, and that nothing writes,
+    /// until the step has started; what writes them must be queued on the executor's stream already.
+    /// The executor must have its device input area to itself: it remembers what is in there.
+    pub unsafe fn set_content(&mut self, name: &str, content: &InputContent) -> Result<&mut Self, ExecError> {
+        let i = self.find(name)?;
+        let bytes = self.bytes(i);
+        if let Some(c) = content.copies.iter().find(|c| c.to.checked_add(c.bytes).is_none_or(|end| end > bytes)) {
+            let message = format!("has {bytes} bytes, but {} are copied to {}", c.bytes, c.to);
+            return Err(ExecError::Input { name: name.into(), message });
+        }
+        match &content.base {
+            Base::Byte(value) => self.set[i] = Some(InputSet::Filled(*value, content.copies.clone())),
+            Base::Bytes(host) => {
+                self.set_bytes(name, host)?;
+                self.set[i] = Some(InputSet::Host(content.copies.clone()));
+            }
+        }
+        Ok(self)
+    }
+
+    /// This step's size of input `i`.
+    fn bytes(&self, i: usize) -> u64 {
+        let id = self.exec.inputs[i].id;
+        let numel = self.shapes[id].iter().product::<i64>() as u64;
+        self.exec.graph.tensors()[id].dtype.storage_bytes(numel).expect("checked by Graph::shapes")
+    }
+
     /// Set an input from raw bytes: exactly this step's size of it.
     pub fn set_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<&mut Self, ExecError> {
         let i = self.find(name)?;
+        let want = self.bytes(i);
         let e = &self.exec.inputs[i];
         let t = &self.exec.graph.tensors()[e.id];
         let shape = &self.shapes[e.id];
-        let want = t.dtype.storage_bytes(shape.iter().product::<i64>() as u64).expect("checked by Graph::shapes");
         if bytes.len() as u64 != want {
             let message = format!("needs {want} bytes for shape {shape:?} ({}), got {}", t.dtype, bytes.len());
             return Err(ExecError::Input { name: name.into(), message });
@@ -961,7 +1096,7 @@ impl StepInputs<'_> {
             // SAFETY: the slot is free: its previous step was finished, the GPU no longer reads it
             unsafe { host.as_mut_slice()[at as usize..at as usize + bytes.len()].copy_from_slice(bytes) };
         }
-        self.set[i] = true;
+        self.set[i] = Some(InputSet::Host(Vec::new()));
         Ok(self)
     }
 
@@ -990,12 +1125,13 @@ impl StepInputs<'_> {
 
     fn submit_with(self, stamps: Option<Stamps>) -> Result<Ticket, ExecError> {
         let missing: Vec<&str> =
-            self.exec.inputs.iter().zip(&self.set).filter(|(_, s)| !**s).map(|(e, _)| e.name.as_str()).collect();
+            self.exec.inputs.iter().zip(&self.set).filter(|(_, s)| s.is_none()).map(|(e, _)| e.name.as_str()).collect();
         if !missing.is_empty() {
             return Err(ExecError::Input { name: missing.join(", "), message: "not set".into() });
         }
+        let contents: Vec<InputSet> = self.set.into_iter().flatten().collect();
         let exec = self.exec;
-        let graph = match exec.launch(self.slot, &self.step, &self.shapes, stamps) {
+        let graph = match exec.launch(self.slot, &self.step, &self.shapes, &contents, stamps) {
             Ok(graph) => graph,
             Err(e) => {
                 // work may already be queued with this slot: stop rather than run on in a state
@@ -1005,7 +1141,7 @@ impl StepInputs<'_> {
             }
         };
         let seq = exec.seq;
-        exec.slots[self.slot] = Some(InFlight { seq, shapes: self.shapes, stamps, graph });
+        exec.slots[self.slot] = Some(InFlight { seq, step: self.step, shapes: self.shapes, stamps, graph });
         exec.seq += 1;
         Ok(Ticket { slot: self.slot, seq })
     }

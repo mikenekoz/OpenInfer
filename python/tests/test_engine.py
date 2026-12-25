@@ -218,3 +218,80 @@ def test_qwen_generate():
             return tokens
 
     assert run(oi.HashIndex()) == run(oi.NoIndex())
+
+
+def own_inputs_engine(checkpoint, **kw):
+    """Echoes the model's own inputs; the next token is the row's length."""
+    class M(oi.Module):
+        def forward(self, step):
+            return {"oi.next_ids": step.seq_lens,
+                    "offset": step.input("offset", [3, oi.T], oi.i32, after="last"),
+                    "media": step.input("media", [oi.T, 2], oi.bf16),
+                    "scale": step.input("scale", [oi.B], oi.f32, default=1)}
+
+    graph = oi.trace(M(), inputs=oi.StepInputs(max_blocks=0))
+    return oi.Engine(graph, checkpoint, memory=1 << 16, max_seq_len=16, max_rows=2,
+                     executor=oi.Serial(decode_buckets=[1, 2]), **{"max_tokens": 4, **kw})
+
+
+def test_own_inputs_reach_the_graph(empty_checkpoint, tmp_path):
+    if _core.CUDA and not has_gpu():
+        pytest.skip("no NVIDIA GPU available")
+    np = pytest.importorskip("numpy")
+    # through an archive too: it carries the declarations
+    own_inputs_engine(empty_checkpoint).save(tmp_path / "run.json")
+    with oi.Engine.load(tmp_path / "run.json").start() as e:
+        offset = np.arange(18).reshape(3, 6)
+        media = np.array([[t + 0.5, 1 + 2**-8] for t in range(6)])  # 1 + 2^-8 is a tie: rounds to 1
+        req = e.submit(list(range(6)), 3, inputs={"offset": offset, "media": media, "scale": 0.25})
+
+        def step():
+            events, out = e.step(), e.last_outputs()
+            return events, out["offset"].tolist(), out["media"].tolist(), out["scale"].tolist()
+
+        # the prompt takes two steps, then come the generated tokens
+        assert step() == ([], offset[:, :4].tolist(), [[t + 0.5, 1.0] for t in range(4)], [0.25])
+        assert step() == ([(req, 6, None)], offset[:, 4:].tolist(), [[4.5, 1.0], [5.5, 1.0]], [0.25])
+        assert step() == ([(req, 7, None)], offset[:, 5:].tolist(), [[0.0, 0.0]], [0.25])
+        # requests with and without values in one step
+        assert e.generate([[1, 2], [3]], 1, inputs=[{"offset": [[1, 2]] * 3}, None]) == [[2], [1]]
+        assert e.last_outputs()["offset"].tolist() == [[1, 2, 0]] * 3
+        assert e.last_outputs()["scale"].tolist() == [1.0, 1.0]
+
+
+def test_wrong_own_input_values(empty_checkpoint):
+    if _core.CUDA and not has_gpu():
+        pytest.skip("no NVIDIA GPU available")
+    pytest.importorskip("numpy")
+    with own_inputs_engine(empty_checkpoint).start() as e:
+        for inputs, error, match in [
+            ({"offset": [[1, 2]] * 3}, ValueError, r'"offset" is i32 \[3, 3\] for 3 prompt tokens, got i32 \[3, 2\]'),
+            ({"offset": [[0.5] * 3] * 3}, TypeError, "'offset' is i32, got float64"),
+            ({"offset": [[2**40] * 3] * 3}, ValueError, "do not fit"),
+            ({"scale": [1.0]}, ValueError, r'"scale" is f32 \[\], got f32 \[1\]'),
+            ({"other": 1}, ValueError, r"no input 'other' \(its own inputs: \['media', 'offset', 'scale'\]\)"),
+        ]:
+            with pytest.raises(error, match=match):
+                e.submit([1, 2, 3], 1, inputs=inputs)
+        with pytest.raises(ValueError, match="2 prompts but inputs for 1"):
+            e.generate([[1], [2]], 1, inputs=[None])
+        assert e.pending() == 0
+
+
+def test_undeclared_input_is_refused(empty_checkpoint):
+    class M(oi.Module):
+        def forward(self, x):
+            return {"oi.next_ids": x}
+
+    graph = oi.trace(M(), inputs={"x": oi.Input([oi.B], oi.i32)})
+    with pytest.raises(ValueError, match="'?\"x\"'? is not a framework-defined input.*step.input"):
+        oi.Engine(graph, empty_checkpoint, memory=1 << 16, max_seq_len=8)
+
+
+def test_bf16_rounding():
+    np = pytest.importorskip("numpy")
+    ulp = 2.0**-7  # of bf16 in [1, 2)
+    values = [1 + ulp / 2, 1 + 1.5 * ulp, 1 + ulp / 2 + 2**-20, -1 - ulp / 2, 3.4e38, float("inf"), float("nan"), -0.0, 0]
+    out = np.frombuffer(_core.bf16_from_f32(np.array(values, np.float32).tobytes()), np.uint16)
+    # ties go to even; what is past the largest bf16 to infinity
+    assert [hex(x) for x in out] == ["0x3f80", "0x3f82", "0x3f81", "0xbf80", "0x7f80", "0x7f80", "0x7fc0", "0x8000", "0x0"]

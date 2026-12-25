@@ -18,10 +18,11 @@ use std::time::Instant;
 
 use openinfer_api::cache::{CacheSpec, GroupId};
 use openinfer_api::graph::Bindings;
-use openinfer_api::prefix::{NamespaceKey, Pos, RequestPath};
+use openinfer_api::prefix::{ExtraSpan, NamespaceKey, Pos, RequestPath};
 use openinfer_api::trace::{self, intern_site, IntoArg, Site, SiteKind, Tag, Tracer, Track};
 use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
 
+use super::inputs::{InputValue, ModelInput, RequestInputs};
 use super::lower::{cache_input, lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, StateLayout};
 use super::sched::{
     place_checkpoints, Checkpoint, Decision, Event, GroupBudget, Limits, ReqStatus, ReqView, Row, SplitScheduler,
@@ -32,6 +33,7 @@ use crate::cache::manager::{CacheError, CheckpointOutcome, KvManager, PublishOut
 use crate::cache::resume::{GroupResume, GroupRule, Recipe, ReplayBase, RestoreRules, StateRestore};
 use crate::cache::{Lease, UnitId, UnitState};
 use crate::trace::{Capture, CaptureId, CaptureSpec, CaptureState, CaptureStatus, GpuDetail, TraceError};
+use crate::values::{SharedValues, ValueId, Values};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceCapabilities {
@@ -98,6 +100,10 @@ pub trait Device {
     }
     /// Whether the graph has this input.
     fn has_input(&self, name: &str) -> bool;
+    /// The inputs the model defines itself.
+    fn model_inputs(&self) -> &[ModelInput] {
+        &[]
+    }
     /// The width of the block table input of paged group `group`, if the graph has it.
     fn block_table_width(&self, group: &str) -> Option<u32>;
     /// The smallest captured decode bucket (`T == B`) with at least `rows` rows.
@@ -205,6 +211,8 @@ pub struct NewRequest {
     pub stop_tokens: Vec<u32>,
     pub priority: i32,
     pub sampling: Sampling,
+    /// Values of the model's own inputs, by name; one left out holds its default.
+    pub inputs: BTreeMap<String, InputValue>,
     /// The request's track on the timeline (`Track::Request(id)`): the HTTP request number when
     /// served; `None`: its [`ReqId`].
     pub trace_id: Option<u64>,
@@ -243,6 +251,9 @@ pub struct Output {
 struct Request {
     trace_id: u64,
     path: RequestPath,
+    inputs: RequestInputs,
+    /// Some value it reads is not ready: the scheduler does not know the request yet.
+    blocked: bool,
     max_new_tokens: u32,
     stop: Vec<u32>,
     sampling: Sampling,
@@ -346,6 +357,8 @@ pub struct Engine<D: Device> {
     round_shape: Option<RoundShape>,
     /// `decode B=<rows>` sites, by rows.
     decode_sites: Vec<Option<&'static Site>>,
+    /// The rank's values, which requests can read ([`InputValue::Rows`]).
+    values: SharedValues,
 }
 
 /// A round that ran a step with both one-token (decode) and longer (prefill) rows.
@@ -438,7 +451,9 @@ impl<D: Device> Engine<D> {
             |group| device.block_table_width(group),
         )?;
         let caps = device.capabilities();
-        let layout = Layout { paged, state, sampling: caps.sampling, logprobs: caps.max_top_logprobs.is_some() };
+        let inputs = device.model_inputs().to_vec();
+        let layout =
+            Layout { paged, state, sampling: caps.sampling, logprobs: caps.max_top_logprobs.is_some(), inputs };
         let group_tags = spec.groups().iter().map(|g| tracer.tag(&g.name)).collect();
         let finish_tags = ["stop", "length", "cancelled", "error"].map(|f| tracer.tag(f));
         Ok(Self {
@@ -462,7 +477,14 @@ impl<D: Device> Engine<D> {
             engine_thread: None,
             round_shape: None,
             decode_sites: Vec::new(),
+            values: Values::shared(),
         })
+    }
+
+    /// Read values from `values`, the store of the engine's rank. Before the first request.
+    pub fn share_values(&mut self, values: SharedValues) {
+        assert!(self.requests.is_empty(), "requests refer to the store they were submitted with");
+        self.values = values;
     }
 
     pub fn tracer(&self) -> &Tracer {
@@ -558,8 +580,20 @@ impl<D: Device> Engine<D> {
         req.sampling.validate(self.capabilities())?;
         let base = self.kv.rules().base_block_size();
         let hash = self.kv.needs_block_keys() || (!self.layout.state.is_empty() && self.kv.prefix_cache_enabled());
-        let mut path = RequestPath::new(self.cfg.namespace, base, hash);
-        path.extend(&req.prompt, &[]).map_err(|e| EngineError::Request(e.to_string()))?;
+        let mut store = self.values.borrow_mut();
+        let mut inputs = RequestInputs::new(&self.layout.inputs, req.inputs, req.prompt.len(), &store)
+            .map_err(EngineError::Request)?;
+        let mut path = RequestPath::new(inputs.namespace(&self.layout.inputs, self.cfg.namespace), base, hash);
+        let spans = self.input_spans(&inputs, 0..req.prompt.len() as Pos);
+        path.extend(&req.prompt, &spans).map_err(|e| EngineError::Request(e.to_string()))?;
+        // a request holds all its values while it waits for them: too many would wait forever
+        store.fit_together(&inputs.held().collect::<Vec<_>>()).map_err(|(have, need)| {
+            EngineError::Request(format!("its values take {need} bytes, but their stage has {have} for outputs"))
+        })?;
+        // nothing below fails: the request ends with `end`, which lets go of the values
+        inputs.held().for_each(|value| store.hold(value).expect("checked"));
+        let blocked = !inputs.resolve(&self.layout.inputs, &mut store);
+        drop(store);
         let id = self.next_req;
         self.next_req += 1;
         let trace_id = req.trace_id.unwrap_or(id);
@@ -570,6 +604,8 @@ impl<D: Device> Engine<D> {
             Request {
                 trace_id,
                 path,
+                inputs,
+                blocked,
                 max_new_tokens: req.max_new_tokens,
                 checkpoint_hints,
                 written_checkpoints: Vec::new(),
@@ -588,8 +624,33 @@ impl<D: Device> Engine<D> {
                 restore: vec![None; ns],
             },
         );
-        self.event(now, Event::Arrived(id));
+        if !blocked {
+            self.event(now, Event::Arrived(id));
+        }
         Ok(id)
+    }
+
+    /// Let the scheduler know the requests whose values have become ready.
+    fn unblock(&mut self, now: Tick) {
+        let mut store = self.values.borrow_mut();
+        let mut ready = Vec::new();
+        for (&id, r) in self.requests.iter_mut().filter(|(_, r)| r.blocked) {
+            r.blocked = !r.inputs.resolve(&self.layout.inputs, &mut store);
+            if !r.blocked {
+                ready.push(id);
+            }
+        }
+        drop(store);
+        ready.into_iter().for_each(|id| self.event(now, Event::Arrived(id)));
+    }
+
+    /// What the values of the model's own inputs add to the prefix keys of `tokens`.
+    fn input_spans(&self, inputs: &RequestInputs, tokens: std::ops::Range<Pos>) -> Vec<ExtraSpan> {
+        if self.kv.prefix_cache_enabled() {
+            inputs.spans(&self.layout.inputs, tokens)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Drop a request: it releases its units and is never scheduled again.
@@ -597,7 +658,7 @@ impl<D: Device> Engine<D> {
         let mut req = self.requests.remove(&id).ok_or(EngineError::NoRequest(id))?;
         self.release_all(&mut req)?;
         self.event(now, Event::Cancelled(id));
-        self.trace_finish(&req, Finish::Cancelled);
+        self.end(&req, Finish::Cancelled);
         Ok(Output {
             req: id,
             token: None,
@@ -641,6 +702,7 @@ impl<D: Device> Engine<D> {
     }
 
     fn round(&mut self, now: Tick, stop: &mut dyn FnMut(ReqId, u32) -> bool) -> Result<Vec<Output>, EngineError> {
+        self.unblock(now);
         let events = std::mem::take(&mut self.events);
         let view = EngineView::new(&self.cfg, &self.kv, &self.layout, &self.requests);
         self.trace_counters(&view);
@@ -652,8 +714,9 @@ impl<D: Device> Engine<D> {
         let preempted = !decision.preempt.is_empty();
         let steps = self.device_steps;
         let outputs = self.apply(decision, now, stop)?;
-        // an idle engine is not stalled: polling it must not count against the next request
-        let progressed = self.requests.is_empty() || preempted || self.device_steps != steps;
+        // an idle engine is not stalled, nor is one whose requests all wait for values: polling it
+        // must not count against the next request
+        let progressed = self.requests.is_empty() || self.waits_for_values() || preempted || self.device_steps != steps;
         self.stalled = if progressed { 0 } else { self.stalled.saturating_add(1) };
         Ok(outputs)
     }
@@ -698,7 +761,15 @@ impl<D: Device> Engine<D> {
         );
     }
 
-    fn trace_finish(&self, req: &Request, finish: Finish) {
+    /// The last of a request: the values it read are free to go.
+    fn end(&self, req: &Request, finish: Finish) {
+        let mut store = self.values.borrow_mut();
+        for value in req.inputs.held() {
+            if !req.blocked {
+                store.unpin(value);
+            }
+            store.release(value).expect("held");
+        }
         trace_end!(
             self.tracer,
             trace::REQUEST,
@@ -706,6 +777,16 @@ impl<D: Device> Engine<D> {
             tokens = req.generated,
             finish = self.finish_tags[finish_index(finish)],
         );
+    }
+
+    /// What each request that waits for values reads, the oldest first ([`crate::rank::Rank::unstick`]).
+    pub fn waiting_values(&self) -> impl Iterator<Item = Vec<ValueId>> + '_ {
+        self.requests.values().filter(|r| r.blocked).map(|r| r.inputs.held().collect())
+    }
+
+    /// Whether there are requests, and all of them wait for values.
+    pub fn waits_for_values(&self) -> bool {
+        !self.requests.is_empty() && self.requests.values().all(|r| r.blocked)
     }
 
     /// Steps in a row that neither ran the device nor preempted a request. One is normal: a
@@ -1075,6 +1156,7 @@ impl<D: Device> Engine<D> {
                     start: r.start,
                     sample: r.end == req.path.len(),
                     sampling: &req.sampling,
+                    inputs: &req.inputs,
                     pages: self
                         .layout
                         .paged
@@ -1167,7 +1249,8 @@ impl<D: Device> Engine<D> {
         for (r, out) in rows.iter().zip(&mut outputs) {
             let mut req = self.requests.remove(&r.req).expect("row");
             if let Some(token) = out.token {
-                req.path.extend(&[token], &[]).map_err(|e| EngineError::Request(e.to_string()))?;
+                let spans = self.input_spans(&req.inputs, req.path.len()..req.path.len() + 1);
+                req.path.extend(&[token], &spans).map_err(|e| EngineError::Request(e.to_string()))?;
                 req.generated += 1;
                 req.cached_tokens = None;
                 if req.stop.contains(&token) || stop(r.req, token) {
@@ -1179,7 +1262,7 @@ impl<D: Device> Engine<D> {
             if let Some(finish) = out.finish {
                 self.release_all(&mut req)?;
                 self.event(now, Event::Finished(r.req));
-                self.trace_finish(&req, finish);
+                self.end(&req, finish);
             } else {
                 self.requests.insert(r.req, req);
             }
@@ -1251,6 +1334,7 @@ impl<'a> EngineView<'a> {
     fn new(cfg: &'a EngineConfig, kv: &'a KvManager, layout: &'a Layout, reqs: &'a BTreeMap<ReqId, Request>) -> Self {
         let requests = reqs
             .iter()
+            .filter(|(_, r)| !r.blocked)
             .map(|(&id, r)| {
                 let running = r.status == ReqStatus::Running;
                 ReqView {

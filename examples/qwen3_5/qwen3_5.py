@@ -98,6 +98,15 @@ gather_rows = oi.register_op(
     "gather_rows_bf16", source="kernel/gather_rows.cu", inputs=[BF16, I32], outputs=[BF16],
     shape=lambda x, indices: [[indices[0], x[1]]],
 )
+# image and video inputs: their vectors in place of the placeholder tokens' embeddings, and the
+# tokens' positions on the three mRoPE axes
+merge_media = oi.register_op(
+    "merge_media_bf16", source="kernel/merge_media.cu", inputs=[BF16, BF16, I32], outputs=[BF16], inplace={0: 0},
+)
+mrope_positions = oi.register_op(
+    "mrope_positions", source="kernel/mrope_positions.cu", inputs=[I32, I32], outputs=[I32], inplace={0: 1},
+    shape=lambda positions, offset: [offset],
+)
 # full attention
 rope = oi.register_op(
     "rope_bf16", source="kernel/rope.cu", inputs=[BF16, BF16, I32], outputs=[BF16, BF16],
@@ -127,7 +136,7 @@ gdn_gates = oi.register_op(
 )
 gated_delta_rule = oi.register_op(
     "gated_delta_rule_bf16", source="kernel/gated_delta_rule.cu",
-    inputs=[BF16, BF16, BF16, F32, F32, I32, I32, I32, I32], outputs=[BF16, F32],
+    inputs=[BF16, BF16, BF16, F32, F32, I32, I32, I32, I32, I32], outputs=[BF16, F32],
     attrs=oi.Attrs(scale=F32, l2norm_qk=I32), writes=[1], shape=lambda q, k, v, *rest, **attrs: [v],
 )
 rmsnorm_gated = oi.register_op(
@@ -275,13 +284,13 @@ class Attention(oi.Module):
         part = lambda: oi.CachePart([BLOCK, hk, d], BF16)  # noqa: E731
         self.cache = kv.entry(layers=[layer], k=part(), v=part())
 
-    def forward(self, x, step: oi.Step):
+    def forward(self, x, step: oi.Step, positions):
         c = self.cfg
         h, hk, d = c.heads, c.kv_heads, c.head_dim
         q = self.q_norm(self.q(x).view(oi.T, h, d))
         k = self.k_norm(self.k(x).view(oi.T, hk, d))
         v = self.v(x).view(oi.T, hk, d)
-        q, k = rope(q, k, step.positions, theta=c.rope_theta, rotary_dim=c.rotary_dim,
+        q, k = rope(q, k, positions, theta=c.rope_theta, rotary_dim=c.rotary_dim,
                     mrope_section=list(c.mrope_section), mrope_interleaved=int(c.mrope_interleaved))
         pages = step.paged(self.kv)
         kv_write(k, v, pages.write_slots, out=[self.cache.k, self.cache.v])
@@ -334,8 +343,8 @@ class GatedDeltaNet(oi.Module):
         k = y.slice(1, hk * dk, hk * dk).unflatten(1, [hk, dk])
         v = y.slice(1, 2 * hk * dk, hv * dv).unflatten(1, [hv, dv])
         g, beta = gdn_gates(self.a(x), self.b(x), self.A_log, self.dt_bias)
-        o = gated_delta_rule(q, k, v, g, beta, step.cu_seqlens_q, st.in_slots, st.out_slots, st.ckpt_slots,
-                             scale=dk ** -0.5, l2norm_qk=1, out=[self.cache.ssm])
+        o = gated_delta_rule(q, k, v, g, beta, step.cu_seqlens_q, step.seq_lens, st.in_slots, st.out_slots,
+                             st.ckpt_slots, scale=dk ** -0.5, l2norm_qk=1, out=[self.cache.ssm])
         o = rmsnorm_gated(o, self.z(x).view(oi.T, hv, dv), self.norm, eps=c.eps)
         return self.out(o.view(oi.T, hv * dv))
 
@@ -449,8 +458,9 @@ class Layer(oi.Module):
         self.post_norm = RMSNorm(cfg.hidden, f"{p}.post_attention_layernorm.weight", cfg.eps)
         self.mlp = SparseMoE(cfg, layer) if cfg.experts else MLP(cfg, layer)
 
-    def forward(self, h, step: oi.Step, trace: dict | None = None):
-        h = add(h, self.mixer(self.input_norm(h), step))
+    def forward(self, h, step: oi.Step, positions, trace: dict | None = None):
+        x = self.input_norm(h)
+        h = add(h, self.mixer(x, step, positions) if isinstance(self.mixer, Attention) else self.mixer(x, step))
         x = self.post_norm(h)
         return add(h, self.mlp(x, trace) if isinstance(self.mlp, SparseMoE) else self.mlp(x))
 
@@ -458,10 +468,15 @@ class Layer(oi.Module):
 class Qwen3_5(oi.Module):
     """The text model. `debug=True` also outputs every layer's hidden state (`hidden.<i>`) and
     the logits, and for MoE layers the block's input, routing and output (`moe.in.<i>`,
-    `moe.ids.<i>`, `moe.weights.<i>`, `moe.out.<i>`), for comparing with a reference."""
+    `moe.ids.<i>`, `moe.weights.<i>`, `moe.out.<i>`), for comparing with a reference.
 
-    def __init__(self, cfg: Config = Config(), debug: bool = False):
-        self.cfg, self.debug = cfg, debug
+    `media=True` adds inputs for images and videos, given with a request (`LocalEngine.submit`):
+    - `is_media [T]`: 1 at placeholder tokens (`<|image_pad|>`, `<|video_pad|>`)
+    - `media [T, hidden]`: the vision encoder's output for those tokens
+    - `position_offset [3, T]`: each token's mRoPE position (time, height, width) less its index"""
+
+    def __init__(self, cfg: Config = Config(), debug: bool = False, media: bool = False):
+        self.cfg, self.debug, self.media = cfg, debug, media
         kv = oi.CacheGroup.paged("full_kv", block_size=BLOCK)
         state = oi.CacheGroup.state("delta_state", checkpoint_align=CHECKPOINT_ALIGN)
         self.embed_tokens = oi.Parameter([cfg.vocab, cfg.hidden], BF16, name=f"{HF}.embed_tokens.weight")
@@ -474,9 +489,14 @@ class Qwen3_5(oi.Module):
     def forward(self, step: oi.Step):
         with oi.scope("embed"):
             h = embedding(step.token_ids, self.embed_tokens)
+            positions = step.positions
+            if self.media:
+                h = merge_media(h, step.input("media", [oi.T, self.cfg.hidden], BF16), step.input("is_media", [oi.T], I32))
+                # text after an image is a constant offset away, generated tokens too
+                positions = mrope_positions(positions, step.input("position_offset", [3, oi.T], I32, after="last"))
         hidden, moe = {}, {}
         for i, layer in enumerate(self.layers):
-            h = layer(h, step, moe if self.debug else None)
+            h = layer(h, step, positions, moe if self.debug else None)
             hidden[f"hidden.{i}"] = h
         # the head only on each sequence's sampling row
         h = self.final_norm(gather_rows(h, step.sample_indices))
@@ -489,7 +509,7 @@ class Qwen3_5(oi.Module):
         return out
 
 
-def trace(cfg: Config = Config(), max_blocks: int = 256, debug: bool = False) -> oi.Graph:
+def trace(cfg: Config = Config(), max_blocks: int = 256, debug: bool = False, media: bool = False) -> oi.Graph:
     """The text step graph; `max_blocks` KV blocks per sequence (BLOCK tokens each)."""
-    return oi.trace(Qwen3_5(cfg, debug), inputs=oi.StepInputs(max_blocks=max_blocks))
+    return oi.trace(Qwen3_5(cfg, debug, media), inputs=oi.StepInputs(max_blocks=max_blocks))
 

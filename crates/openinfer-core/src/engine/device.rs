@@ -18,11 +18,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use openinfer_api::dtype::DType;
-use openinfer_api::graph::{Bindings, Expr, Graph, Sym, TensorId};
+use openinfer_api::graph::{Bindings, Expr, Graph, Sym, TensorId, TensorKind};
 use openinfer_api::trace::{self, intern_site, IntoArg, Site, SiteKind, Tag, Tracer, Track};
 use openinfer_api::{trace_instant, trace_span};
 
 use super::core::{Device, DeviceCapabilities, EngineError, StepResult, TopLogprobs};
+use super::inputs::{HostTensor, ModelInput};
 use super::lower::{cache_input, HostInput, Lowered, MIN_P, NEXT_IDS, SEED, TEMPERATURE, TOP_K, TOP_LOGPROBS, TOP_P};
 use crate::exec::{Executor, Stamps};
 use crate::trace::GpuDetail;
@@ -245,8 +246,10 @@ pub struct ExecutorDevice {
     exec: Executor,
     capabilities: DeviceCapabilities,
     input_names: Vec<String>,
+    model_inputs: Vec<ModelInput>,
     debug_outputs: Vec<(String, DType)>,
-    last_outputs: BTreeMap<String, HostOutput>,
+    /// By name, including any bucket padding.
+    last_outputs: BTreeMap<String, HostTensor>,
     tracer: Tracer,
     /// The named track of the GPU spans.
     gpu_track: Tag,
@@ -260,16 +263,9 @@ pub struct ExecutorDevice {
     graph_sites: Vec<Option<&'static Site>>,
 }
 
-/// A named output of the last device step, including any bucket padding.
-pub struct HostOutput {
-    pub shape: Vec<i64>,
-    pub dtype: DType,
-    pub bytes: Vec<u8>,
-}
-
 impl ExecutorDevice {
-    /// `exec`'s graph must output `oi.next_ids` and take only framework-defined inputs. `tracer`
-    /// is the engine's. `gpu_timing` is the GPU detail prepared (at least `Step`); layer or op
+    /// `exec`'s graph must output `oi.next_ids` and take only the framework's inputs and the model's
+    /// own. `tracer` is the engine's. `gpu_timing` is the GPU detail prepared (at least `Step`); layer or op
     /// detail needs `exec` built with the matching [`detail_groups`].
     pub fn new(exec: Executor, tracer: Tracer, gpu_timing: GpuDetail) -> Result<Self, EngineError> {
         let graph = exec.graph();
@@ -283,6 +279,7 @@ impl ExecutorDevice {
         let detail = (gpu_timing >= GpuDetail::Layer).then(|| DetailPlan::new(graph, gpu_timing, &tracer));
         let capabilities = check_graph(graph)?;
         let input_names = graph.inputs().map(|(name, _)| name.to_owned()).collect();
+        let model_inputs = ModelInput::of_graph(graph);
         let debug_outputs = graph
             .outputs()
             .iter()
@@ -294,6 +291,7 @@ impl ExecutorDevice {
             exec,
             capabilities,
             input_names,
+            model_inputs,
             debug_outputs,
             last_outputs: BTreeMap::new(),
             tracer,
@@ -311,14 +309,14 @@ impl ExecutorDevice {
     }
 
     /// Extra graph outputs from the last run. Empty before the first run.
-    pub fn last_outputs(&self) -> &BTreeMap<String, HostOutput> {
+    pub fn last_outputs(&self) -> &BTreeMap<String, HostTensor> {
         &self.last_outputs
     }
 }
 
 /// Check what an executor-backed engine needs from a graph, without building anything: it
-/// outputs `oi.next_ids`, takes only framework-defined inputs (a `ckpt_slots` input is i32 of
-/// shape `[T]`), and its sampler and logprob packs are complete. Returns what it can sample.
+/// outputs `oi.next_ids`, takes only the framework's inputs (a `ckpt_slots` input is i32 of
+/// shape `[T]`) and ones the model declared with a default, and its sampler and logprob packs are complete. Returns what it can sample.
 pub fn check_graph(graph: &Graph) -> Result<DeviceCapabilities, EngineError> {
     for (name, id) in graph.inputs() {
         if name.starts_with("oi.cache.") && name.ends_with(".ckpt_slots") {
@@ -343,11 +341,16 @@ pub fn graph_block_table_width(graph: &Graph, group: &str) -> Option<u32> {
 fn sampler_capabilities(graph: &Graph) -> Result<DeviceCapabilities, EngineError> {
     let inputs: BTreeMap<_, _> = graph.inputs().collect();
     let outputs = graph.outputs();
-    for &name in inputs.keys() {
+    for (&name, &id) in &inputs {
+        if matches!(graph.tensors()[id].kind, TensorKind::Input { fill: Some(_), .. }) {
+            continue;
+        }
         let unknown_sampler =
             name.starts_with("oi.sample.") && name != TOP_LOGPROBS && !SAMPLING_INPUTS.iter().any(|&(n, _)| n == name);
         if !name.starts_with("oi.") || unknown_sampler {
-            return Err(EngineError::Config(format!("graph input {name:?} is not a framework-defined input")));
+            return Err(EngineError::Config(format!(
+                "graph input {name:?} is not a framework-defined input (declare the model's own with step.input)"
+            )));
         }
     }
     let shape = |name: &str, id: Option<&TensorId>, dtype: DType| {
@@ -404,6 +407,10 @@ impl Device for ExecutorDevice {
 
     fn has_input(&self, name: &str) -> bool {
         self.input_names.iter().any(|n| n == name)
+    }
+
+    fn model_inputs(&self) -> &[ModelInput] {
+        &self.model_inputs
     }
 
     fn block_table_width(&self, group: &str) -> Option<u32> {
@@ -474,6 +481,9 @@ impl Device for ExecutorDevice {
                 }
                 HostInput::I64(values) => inputs.set(name, values),
                 HostInput::F32(values) => inputs.set(name, values),
+                // SAFETY: the engine holds the values the copies read, and their stage filled them on
+                // this same stream
+                HostInput::Own(content) => unsafe { inputs.set_content(name, content) },
             }
             .map_err(err)?;
         }
@@ -507,7 +517,7 @@ impl Device for ExecutorDevice {
             emit_gpu_step(&self.tracer, track, clock, stamps, detail, shape, n, &step.bindings);
         }
         for (name, dtype) in &self.debug_outputs {
-            let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostOutput {
+            let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostTensor {
                 shape: Vec::new(),
                 dtype: *dtype,
                 bytes: Vec::new(),

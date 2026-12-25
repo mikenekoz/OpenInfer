@@ -2,7 +2,6 @@
 //! config tree ([`crate::config::EngineSpec`]).
 
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use openinfer_api::dtype::DType;
@@ -20,10 +19,11 @@ use super::sched::Limits;
 use super::{Engine, EngineConfig};
 use crate::comm::{CommError, CommGroups, Job};
 use crate::config::{Model, Resolved};
-use crate::device::{self, DeviceArena, HostArena, Stream};
+use crate::device::{self, DeviceArena, HostArena};
 use crate::exec::{Executor, Shared};
 use crate::graph::resolve_ops;
 use crate::ops::{Compiler, OpDef, OpError, OpRegistry};
+use crate::rank::Rank;
 use crate::trace::GpuDetail;
 use crate::weights::{load, Checkpoint, LoadConfig, LoadReport, WeightError, WeightStore};
 
@@ -63,6 +63,16 @@ pub fn build_engine(
     device: u32,
     job: Option<&mut Job>,
 ) -> Result<(Engine<ExecutorDevice>, BuildReport), BuildError> {
+    build_engine_on(&Rank::new(device), resolved, job)
+}
+
+/// [`build_engine`] on a rank it shares with stages: its requests can read their values.
+pub fn build_engine_on(
+    rank: &Rank,
+    resolved: Resolved,
+    job: Option<&mut Job>,
+) -> Result<(Engine<ExecutorDevice>, BuildReport), BuildError> {
+    let device = rank.device();
     let Resolved { archive, model, trace } = resolved;
     let Model { graph, cache, manifest, checkpoint } = model;
     // said before anything is compiled, which would first ask for the collective library
@@ -122,7 +132,7 @@ pub fn build_engine(
     let mut ctx = KvCtx { env, arena: &arena, spec: &cache, start, max_rows, max_seq_len };
     let BuiltKv { kv, pools } = spec.kv.build(&mut ctx)?;
 
-    let stream = Rc::new(Stream::new(device).map_err(device_err)?);
+    let stream = rank.stream().map_err(device_err)?;
     let load = load(&manifest, &checkpoint, &weights, &stream, &LoadConfig::default()).map_err(|e| match &e {
         WeightError::Weight { name, .. } if name == "<staging>" => device_err(e),
         _ => config_err(e),
@@ -139,7 +149,8 @@ pub fn build_engine(
         namespace: NamespaceKey([0; 32]),
     };
     let device = ExecutorDevice::new(exec, tracer.clone(), gpu_timing).map_err(config_err)?;
-    let engine = Engine::new(config, kv, sched, device, tracer).map_err(config_err)?;
+    let mut engine = Engine::new(config, kv, sched, device, tracer).map_err(config_err)?;
+    engine.share_values(rank.values().clone());
     let exec = engine.device().executor();
     let cache_groups = pools
         .spec()

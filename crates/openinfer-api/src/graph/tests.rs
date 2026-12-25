@@ -308,3 +308,57 @@ fn comm_ops_and_nodes() {
     let e = err_of(&extra);
     assert!(e.contains("node sets comm group \"tp\", but op does not declare comm"), "{e}");
 }
+
+#[test]
+fn inputs_of_the_models_own() {
+    let with = |input: serde_json::Value| {
+        let mut v = json!({"version": 2, "ops": [], "nodes": [], "outputs": {"y": 0},
+            "tensors": [{"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "i32"}]});
+        for (k, x) in input.as_object().unwrap() {
+            v["tensors"][0][k] = x.clone();
+        }
+        v
+    };
+    let fill = |input| match &parse(&with(input)).unwrap().tensors()[0].kind {
+        TensorKind::Input { fill, .. } => fill.clone(),
+        other => panic!("{other:?}"),
+    };
+    // without a default it is one of the framework's
+    assert_eq!(fill(json!({})), None);
+    assert_eq!(
+        fill(json!({"shape": [3, "T"], "default": -2, "after": "last"})),
+        Some(InputFill { axis: 1, per: Sym::T, default: (-2i32).to_le_bytes().to_vec(), repeat_last: true })
+    );
+    assert_eq!(
+        fill(json!({"shape": ["B", 4], "dtype": "bf16", "default": 1})),
+        Some(InputFill { axis: 0, per: Sym::B, default: vec![0x80, 0x3f], repeat_last: false })
+    );
+    for (dtype, default, bytes) in [
+        ("f32", json!(0.5), vec![0, 0, 0, 0x3f]),
+        ("f16", json!(0.5), vec![0, 0x38]),
+        ("i64", json!(-1), vec![0xff; 8]),
+        ("i8", json!(-1), vec![0xff]),
+        ("u8", json!(255), vec![0xff]),
+        ("bool", json!(true), vec![1]),
+    ] {
+        assert_eq!(fill(json!({"dtype": dtype, "default": default})).unwrap().default, bytes, "{dtype}");
+    }
+
+    for (input, want) in [
+        (json!({"after": "last"}), "no default"),
+        (json!({"default": 0, "after": "zero"}), "can only be \"last\""),
+        (json!({"default": 0, "after": "last", "shape": ["B"]}), "value per token"),
+        (json!({"default": 0, "name": "oi.x"}), "are the framework's"),
+        (json!({"default": 0.5}), "0.5 is not a i32 value"),
+        (json!({"default": 256, "dtype": "u8"}), "256 is not a u8 value"),
+        (json!({"default": 0, "dtype": "i4"}), "0 is not a i4 value"),
+        (json!({"default": 0, "shape": [3]}), "exactly one dimension"),
+        (json!({"default": 0, "shape": ["T", "B"]}), "exactly one dimension"),
+        (json!({"default": 0, "shape": ["T*2"]}), "exactly one dimension"),
+        (json!({"default": 0, "shape": ["T", "T+1"]}), "must be a positive constant"),
+        (json!({"default": 0, "shape": ["T", 0]}), "must be a positive constant"),
+    ] {
+        let e = err_of(&with(input.clone()));
+        assert!(e.contains(want), "{input}: expected {want:?} in: {e}");
+    }
+}

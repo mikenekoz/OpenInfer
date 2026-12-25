@@ -1,6 +1,7 @@
 //! The OpenAI-compatible wire format: requests, their validation into engine parameters, and
 //! responses, stream chunks and errors (docs/design.md 7.9).
 
+use base64::prelude::{Engine as _, BASE64_STANDARD as BASE64};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -205,6 +206,18 @@ pub struct ChatInput {
     pub messages: Value,
     pub tools: Option<Value>,
     pub template_kwargs: Map<String, Value>,
+    /// Taken out of the messages, in their order; a part `{"type": kind}` is left in place of each.
+    pub media: Vec<Media>,
+}
+
+/// An image, video or sound in a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    /// `"image"`, `"video"` or `"audio"`.
+    pub kind: &'static str,
+    /// As the client says: a media type (`image/png`), or for audio a format (`wav`).
+    pub format: String,
+    pub data: Vec<u8>,
 }
 
 /// Validate a `/v1/completions` request into prompt input and engine parameters.
@@ -251,13 +264,19 @@ pub fn validate_completion(
 }
 
 /// Validate and normalize a `/v1/chat/completions` request into template inputs and parameters.
-pub fn validate_chat(req: ChatRequest, defaults: &SamplingDefaults) -> Result<(ChatInput, GenParams), ApiError> {
+/// `media`: messages can have more than text.
+pub fn validate_chat(
+    req: ChatRequest,
+    defaults: &SamplingDefaults,
+    media: bool,
+) -> Result<(ChatInput, GenParams), ApiError> {
     if req.messages.is_empty() {
         return Err(ApiError::invalid("messages", "messages must not be empty"));
     }
     let mut messages = req.messages;
+    let mut found = media.then(Vec::new);
     for msg in &mut messages {
-        normalize_message(msg)?;
+        normalize_message(msg, found.as_mut())?;
     }
     if req.tool_choice.as_ref().is_some_and(|v| !matches!(v.as_str(), Some("auto" | "none"))) {
         return Err(ApiError::invalid("tool_choice", "only tool_choice \"auto\" or \"none\" is supported"));
@@ -299,10 +318,38 @@ pub fn validate_chat(req: ChatRequest, defaults: &SamplingDefaults) -> Result<(C
     let params = validate_common(req.common, defaults, max_tokens, logprobs)?;
     // "none": the model is not offered the tools at all
     let tools = req.tools.filter(|_| req.tool_choice.as_ref().and_then(Value::as_str) != Some("none"));
-    Ok((ChatInput { messages: Value::Array(messages), tools, template_kwargs }, params))
+    let media = found.unwrap_or_default();
+    Ok((ChatInput { messages: Value::Array(messages), tools, template_kwargs, media }, params))
 }
 
-fn normalize_message(msg: &mut Value) -> Result<(), ApiError> {
+/// Take the medium out of a content part of `type` `kind`; `None`: it is not one.
+fn take_media(kind: &str, part: &Map<String, Value>) -> Option<Result<Media, ApiError>> {
+    let invalid = |message: String| ApiError::invalid("messages", message);
+    let field = part.get(kind);
+    let decode = |data: &str| BASE64.decode(data).map_err(|e| invalid(format!("{kind}: invalid base64: {e}")));
+    let from_url = |kind_name: &'static str| {
+        let url = field.and_then(|f| f.as_str().or_else(|| f.get("url")?.as_str()));
+        let url = url.ok_or_else(|| invalid(format!("{kind} content part must have {kind}.url")))?;
+        // fetching what a client names would let it reach what this machine can reach
+        let data = url.strip_prefix("data:").and_then(|d| d.split_once(";base64,"));
+        let (format, data) =
+            data.ok_or_else(|| invalid(format!("{kind}: only data:<type>;base64,<data> URLs are supported")))?;
+        Ok(Media { kind: kind_name, format: format.into(), data: decode(data)? })
+    };
+    Some(match kind {
+        "image_url" => from_url("image"),
+        "video_url" => from_url("video"),
+        "input_audio" => (|| {
+            let text = |name| field.and_then(|f| f.get(name)?.as_str());
+            let missing = || invalid("input_audio content part must have input_audio.data and .format".into());
+            let (data, format) = text("data").zip(text("format")).ok_or_else(missing)?;
+            Ok(Media { kind: "audio", format: format.into(), data: decode(data)? })
+        })(),
+        _ => return None,
+    })
+}
+
+fn normalize_message(msg: &mut Value, mut media: Option<&mut Vec<Media>>) -> Result<(), ApiError> {
     let Some(obj) = msg.as_object_mut() else {
         return Err(ApiError::invalid("messages", "each message must be an object"));
     };
@@ -313,13 +360,22 @@ fn normalize_message(msg: &mut Value) -> Result<(), ApiError> {
             return Err(ApiError::invalid("messages", "message role must be system, user, assistant, or tool"));
         }
     };
-    match obj.get("content") {
+    match obj.get_mut("content") {
         None | Some(Value::Null | Value::String(_)) => {}
         Some(Value::Array(parts)) => {
             for part in parts {
                 let Some(part_obj) = part.as_object() else {
                     return Err(ApiError::invalid("messages", "content part must be an object"));
                 };
+                if let Some(media) = media.as_deref_mut() {
+                    let kind = part_obj.get("type").and_then(Value::as_str).unwrap_or_default();
+                    if let Some(found) = take_media(kind, part_obj) {
+                        let found = found?;
+                        *part = json!({ "type": found.kind });
+                        media.push(found);
+                        continue;
+                    }
+                }
                 if part_obj.get("type").and_then(Value::as_str) != Some("text") {
                     return Err(ApiError::invalid("messages", "only text content is supported"));
                 }
@@ -653,7 +709,7 @@ mod tests {
 
     fn parse_chat(v: Value) -> Result<(ChatInput, GenParams), ApiError> {
         let req: ChatRequest = serde_json::from_value(v).expect("deserialize chat");
-        validate_chat(req, &SamplingDefaults::default())
+        validate_chat(req, &SamplingDefaults::default(), false)
     }
 
     fn assert_invalid(err: ApiError, param: &str) {
@@ -821,7 +877,7 @@ mod tests {
         }"#;
         let req: ChatRequest = serde_json::from_str(raw).unwrap();
         assert_eq!(req.model.as_deref(), Some("Qwen/Qwen3.5-4B"));
-        let (chat, params) = validate_chat(req, &SamplingDefaults::default()).unwrap();
+        let (chat, params) = validate_chat(req, &SamplingDefaults::default(), false).unwrap();
         assert_eq!(
             chat.messages[1]["content"],
             json!([

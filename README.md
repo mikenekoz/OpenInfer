@@ -147,6 +147,7 @@ class Qwen3(oi.Module):
   | `step.sample_indices` | `[B]` | 每个请求参与采样的行下标，`-1` 表示当前步不采样 |
   | `step.paged(kv).block_table` | `[B, max_blocks]` | 每个请求的 KV 块表 |
   | `step.paged(kv).write_slots` | `[T]` | 每个 token 写入 KV cache 的槽位，`-1` 表示跳过写入 |
+  | `step.input(name, shape, dtype)` | 含 `T` 或 `B` | 模型自己的输入，值随请求给出（如图片向量、多轴位置） |
   | `step.sample.*` | `[B]` | 采样参数（`temperature`、`top_p`、`top_k`、`min_p`、`seed`） |
 
 - `forward` 返回字典，必须包含 `oi.next_ids`。其他具名 key 可用于导出中间结果做精度对齐。
@@ -215,6 +216,23 @@ engine = oi.Engine(
 ```
 
 运行 `python -m openinfer components` 可以列出当前构建里的全部组件和默认参数。
+
+## 多个计算：图片输入等
+
+一个部署可以由几部分组成，比如视觉编码器、文本模型和 CPU 上的预处理。`oi.Stage` 是调用一次跑一次的图，`oi.host` 是在单独进程里跑的 Python 函数；`run` 决定每个请求怎么走，各部分放在哪些卡上由 `ranks=` 指定：
+
+```python
+async def run(p, req):
+    if not req.media:
+        return p.lm.generate(req.tokens)
+    x = await p.prepare(req.tokens, req.media)
+    media = [p.vision(**image).at(first) for image, first in zip(x.images, x.firsts)]   # 立刻返回句柄
+    return p.lm.generate(x.tokens, media=media, position_offset=x.position_offset)
+
+oi.serve(run, prepare=oi.host(prepare, workers=2), vision=vision, lm=lm, port=8000)
+```
+
+完整的例子见 [Qwen3.5-4B-vision.py](examples/qwen3_5/Qwen3.5-4B-vision.py)，设计见 [docs/stages.md](docs/stages.md)。
 
 ## 调试与性能分析
 

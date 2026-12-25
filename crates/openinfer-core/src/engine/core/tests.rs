@@ -20,6 +20,9 @@ use crate::engine::lower::{
     cache_input, HostInput, CU_SEQLENS_Q, POSITIONS, SAMPLE_INDICES, SEED, SEQ_LENS, TEMPERATURE, TOKEN_IDS,
     TOP_LOGPROBS,
 };
+use crate::engine::{HostTensor, PlacedRows};
+use crate::exec::Base;
+use crate::values::{PoolId, ValueId, ValueInfo, UNIT};
 
 const VOCAB: u64 = 1000;
 const BLOCK: u32 = 4;
@@ -109,6 +112,26 @@ impl Device for RefDevice {
         });
         let [tokens, cu, lens, sample] =
             [TOKEN_IDS, CU_SEQLENS_Q, SEQ_LENS, SAMPLE_INDICES].map(|name| i32s(name).unwrap());
+        // a model with the inputs of [`own_inputs`] sees each token with their values added
+        let own = |name: &str| match inputs.get(name) {
+            Some(HostInput::Own(content)) => {
+                let mut bytes = match &content.base {
+                    Base::Byte(b) => vec![*b; 4 * tokens.len()],
+                    Base::Bytes(bytes) => bytes.clone(),
+                };
+                for c in &content.copies {
+                    // device memory of the CPU backend
+                    let from = unsafe { std::slice::from_raw_parts(c.from as *const u8, c.bytes as usize) };
+                    bytes[c.to as usize..][..from.len()].copy_from_slice(from);
+                }
+                bytes.chunks_exact(4).map(|v| i32::from_le_bytes(v.try_into().unwrap())).collect()
+            }
+            _ => vec![0; tokens.len()],
+        };
+        let (extra, bias, placed) = (own("extra"), own("bias"), own("placed"));
+        let row_of = |t: usize| cu.iter().filter(|&&end| end as usize <= t).count() - 1;
+        let tokens: Vec<i32> =
+            tokens.iter().enumerate().map(|(t, &x)| x + extra[t] + placed[t] + bias[row_of(t)]).collect();
         let table = i32s(&cache_input("kv", "block_table")).unwrap();
         let slots = i32s(&cache_input("kv", "write_slots")).unwrap();
         let positions = i32s(POSITIONS).unwrap();
@@ -266,6 +289,7 @@ fn request(prompt: &[u32], n: u32) -> NewRequest {
         stop_tokens: vec![],
         priority: 0,
         sampling: Sampling::default(),
+        inputs: Default::default(),
         trace_id: None,
     }
 }
@@ -1241,4 +1265,218 @@ fn first_tokens_are_marked_before_the_commit_work() {
     assert_eq!(firsts.len(), 2);
     let hook = named(&events, "test.first_hook")[0]["ts"].as_f64().unwrap();
     assert!(firsts.iter().all(|&t| t <= hook), "first tokens {firsts:?}, first hook call {hook}");
+}
+
+/// `extra [T]` (generated tokens repeat its last value), `bias [B]` and `placed [T]`, all added to
+/// the tokens.
+fn own_inputs(e: &mut Engine<RefDevice>) {
+    let input = |id: u32, name: &str, dim: &str| json!({"kind": "input", "id": id, "name": name, "shape": [dim], "dtype": "i32", "default": 0});
+    let mut tensors = [input(0, "extra", "T"), input(1, "bias", "B"), input(2, "placed", "T")];
+    tensors[0]["after"] = json!("last");
+    let graph = json!({"version": 2, "ops": [], "nodes": [], "outputs": {"y": 0}, "tensors": tensors});
+    let graph = openinfer_api::graph::Graph::from_json(&graph.to_string()).unwrap();
+    e.layout.inputs = ModelInput::of_graph(&graph);
+}
+
+fn i32_tensor(shape: &[i64], values: &[i32]) -> HostTensor {
+    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    HostTensor { shape: shape.to_vec(), dtype: openinfer_api::dtype::DType::I32, bytes }
+}
+
+fn request_with(prompt: &[u32], n: u32, extra: &[i32], bias: i32) -> NewRequest {
+    let inputs = [("extra", i32_tensor(&[extra.len() as i64], extra)), ("bias", i32_tensor(&[], &[bias]))];
+    NewRequest { inputs: inputs.map(|(name, t)| (name.to_owned(), t.into())).into(), ..request(prompt, n) }
+}
+
+/// [`expected`] of a model with [`own_inputs`].
+fn expected_with(prompt: &[u32], n: usize, state: bool, extra: &[i32], bias: i32) -> Vec<u32> {
+    let last = *extra.last().unwrap();
+    let seen = |i: usize, t: u32| (t as i32 + extra.get(i).copied().unwrap_or(last) + bias) as u32;
+    let mut seq: Vec<u32> = prompt.iter().enumerate().map(|(i, &t)| seen(i, t)).collect();
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let token = oracle(&seq, state);
+        out.push(token);
+        seq.push(seen(seq.len(), token));
+    }
+    out
+}
+
+#[test]
+fn own_inputs_follow_their_tokens_through_chunks_batches_and_preemption() {
+    for state in [false, true] {
+        // prompts take several steps, and the units are too few for all requests (as in
+        // `memory_pressure_preempts_and_still_matches`)
+        let mut e = engine_with(state, 13, 3, true, 6, DeviceCapabilities::default());
+        own_inputs(&mut e);
+        let cases: Vec<(Vec<u32>, Vec<i32>, i32)> = (0..4)
+            .map(|i| (prompt(i, 10 + i), (0..10 + i as i32).map(|t| 100 * t + i as i32).collect(), 1000 * i as i32))
+            .collect();
+        let ids: Vec<ReqId> =
+            cases.iter().map(|(p, extra, bias)| e.submit(request_with(p, 20, extra, *bias), 0).unwrap()).collect();
+        let mut preempted = false;
+        let out = run_steps(&mut e, |e, now| {
+            let outputs = e.step(now)?;
+            preempted |= e.requests.values().any(|req| req.status == ReqStatus::Preempted);
+            Ok(outputs)
+        });
+        assert!(preempted, "state: {state}");
+        for ((p, extra, bias), id) in cases.iter().zip(&ids) {
+            let got: Vec<u32> = out[id].iter().filter_map(|o| o.token).collect();
+            assert_eq!(got, expected_with(p, 20, state, extra, *bias), "state: {state}");
+        }
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
+fn prefixes_are_shared_by_equal_values_only() {
+    for state in [false, true] {
+        let mut e = engine(state, 200, 30, true);
+        own_inputs(&mut e);
+        let p = prompt(1, 25);
+        let mut ask = |p: &[u32], extra: &[i32], bias: i32| {
+            let id = e.submit(request_with(p, 9, extra, bias), 0).unwrap();
+            let out = run_steps(&mut e, Engine::step).remove(&id).unwrap();
+            let tokens: Vec<u32> = out.iter().filter_map(|o| o.token).collect();
+            assert_eq!(tokens, expected_with(p, 9, state, extra, bias), "state: {state}");
+            (out[0].cached_tokens.unwrap(), tokens)
+        };
+        let mut extra = vec![0; 25];
+        extra[8..].fill(5);
+        let (cached, reply) = ask(&p, &extra, 0);
+        assert_eq!(cached, 0);
+        assert_eq!(ask(&p, &extra, 0).0, 24);
+        // the same tokens: other values from token 8, or 12, or for the whole request
+        let mut later = extra.clone();
+        later[12..].fill(6);
+        let limit = |shared: u32| if state { 0..=shared } else { shared..=shared };
+        assert!(limit(8).contains(&ask(&p, &[0; 25], 0).0));
+        assert!(limit(12).contains(&ask(&p, &later, 0).0));
+        assert_eq!(ask(&p, &extra, 7).0, 0);
+        // the next turn spells out what the generated tokens repeated, and finds them
+        if !state {
+            let turn: Vec<u32> = [&p[..], &reply, &[3, 4]].concat();
+            extra.resize(turn.len(), 5);
+            assert_eq!(ask(&turn, &extra, 0).0, 32);
+        }
+        // leaving an input out is giving its default (the state's checkpoints are sparser than pages)
+        let explicit = ask(&p, &[0; 25], 0).0;
+        assert!(if state { explicit > 0 } else { explicit == 24 }, "state: {state}, {explicit}");
+        let id = e.submit(request(&p, 1), 0).unwrap();
+        assert_eq!(run_steps(&mut e, Engine::step)[&id][0].cached_tokens, Some(explicit), "state: {state}");
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
+fn values_that_do_not_fit_are_a_request_error() {
+    let mut e = engine(false, 40, 0, true);
+    own_inputs(&mut e);
+    let err = e.submit(request_with(&prompt(1, 5), 1, &[0; 4], 0), 0).unwrap_err();
+    assert!(matches!(&err, EngineError::Request(m) if m.contains("\"extra\" is i32 [5]")), "{err}");
+    assert_eq!(e.pending(), 0);
+}
+
+/// Room for `units` values.
+fn value_pool(e: &mut Engine<RefDevice>, units: u64) -> PoolId {
+    let arena = DeviceArena::with_capacity(0, units * UNIT).unwrap();
+    let region = arena.carve(units * UNIT, openinfer_api::memory::MemTag::Encoder).unwrap();
+    e.values.borrow_mut().add_pool(region)
+}
+
+/// A value of i32 rows named by `digest`, held once and not filled yet.
+fn open_value(e: &Engine<RefDevice>, pool: PoolId, digest: u8, rows: usize) -> ValueId {
+    let (shape, bytes) = (vec![rows as i64], 4 * rows as u64);
+    let info = ValueInfo { digest: [digest; 32], shape, dtype: openinfer_api::dtype::DType::I32, bytes };
+    let (id, new) = e.values.borrow_mut().open(pool, info);
+    assert!(new);
+    id
+}
+
+fn fill_value(e: &Engine<RefDevice>, id: ValueId, rows: &[i32]) {
+    let mut values = e.values.borrow_mut();
+    assert!(values.allocate(&[id]));
+    let [(ptr, len)] = values.segments(id, 0..4 * rows.len() as u64).unwrap()[..] else { panic!("one unit") };
+    unsafe { std::slice::from_raw_parts_mut(ptr as *mut i32, len as usize / 4) }.copy_from_slice(rows);
+    values.fill(id);
+}
+
+/// Rows `0..len` of `value` at tokens `token..`.
+fn request_placing(prompt: &[u32], n: u32, value: ValueId, token: u32, len: u32) -> NewRequest {
+    let rows = InputValue::Rows(vec![PlacedRows { value, token, row: 0, len }]);
+    NewRequest { inputs: [("placed".to_owned(), rows)].into(), ..request(prompt, n) }
+}
+
+/// [`expected_with`] rows at `token..`, which must leave the prompt's last token alone.
+fn expected_placing(prompt: &[u32], n: usize, state: bool, rows: &[i32], token: usize) -> Vec<u32> {
+    let mut extra = vec![0; prompt.len()];
+    extra[token..token + rows.len()].copy_from_slice(rows);
+    assert_eq!(extra.last(), Some(&0));
+    expected_with(prompt, n, state, &extra, 0)
+}
+
+#[test]
+fn requests_wait_for_their_values_and_hold_nobody_up() {
+    let mut e = engine(true, 40, 8, true);
+    own_inputs(&mut e);
+    let pool = value_pool(&mut e, 2);
+    let (p, rows) = (prompt(1, 13), [100, 200, 300, 400, 500]);
+    let value = open_value(&e, pool, 1, rows.len());
+    let waiting = e.submit(request_placing(&p, 6, value, 3, 5), 0).unwrap();
+    let dropped = e.submit(request_placing(&p, 6, value, 3, 5), 0).unwrap();
+    // the caller lets go of it: the requests still hold it
+    e.values.borrow_mut().release(value).unwrap();
+    let plain = e.submit(request(&p, 6), 0).unwrap();
+
+    let mut out = Vec::new();
+    for now in 1..20 {
+        out.extend(e.step(now).unwrap());
+        assert_eq!(e.stalled_steps(), 0);
+    }
+    assert!(out.iter().all(|o| o.req == plain) && out.last().unwrap().finish == Some(Finish::Length));
+    assert_eq!(out.iter().filter_map(|o| o.token).collect::<Vec<_>>(), expected(&p, 6, true));
+    assert_eq!(e.pending(), 2);
+    assert_eq!(e.cancel(dropped, 20).unwrap().finish, Some(Finish::Cancelled));
+
+    fill_value(&e, value, &rows);
+    assert_eq!(run(&mut e, &[waiting]), [expected_placing(&p, 6, true, &rows, 3)]);
+    assert!(!e.values.borrow().is_held(value));
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn placed_rows_survive_chunks_and_preemption_and_tell_prefixes_apart() {
+    for state in [false, true] {
+        // as in `own_inputs_follow_their_tokens_through_chunks_batches_and_preemption`
+        let mut e = engine_with(state, 13, 3, true, 6, DeviceCapabilities::default());
+        own_inputs(&mut e);
+        let pool = value_pool(&mut e, 4);
+        // equal tokens, other values: a prefix taken from another request would show
+        let p = prompt(5, 12);
+        let rows: Vec<Vec<i32>> = (0..4).map(|i| (0..8).map(|r| 1000 * i + 10 * r + 7).collect()).collect();
+        let values: Vec<ValueId> = (0..4).map(|i| open_value(&e, pool, i as u8, 8)).collect();
+        let ids: Vec<ReqId> = values.iter().map(|&v| e.submit(request_placing(&p, 20, v, 2, 8), 0).unwrap()).collect();
+        for (&v, rows) in values.iter().zip(&rows) {
+            fill_value(&e, v, rows);
+            e.values.borrow_mut().release(v).unwrap();
+        }
+        let mut preempted = false;
+        let out = run_steps(&mut e, |e, now| {
+            preempted |= e.requests.values().any(|req| req.status == ReqStatus::Preempted);
+            e.step(now)
+        });
+        assert!(preempted, "state: {state}");
+        for (id, rows) in ids.iter().zip(&rows) {
+            let got: Vec<u32> = out[id].iter().filter_map(|o| o.token).collect();
+            assert_eq!(got, expected_placing(&p, 20, state, rows, 2), "state: {state}");
+        }
+        assert!(values.iter().all(|&v| !e.values.borrow().is_held(v)));
+
+        // the value is still there, and so is the prefix it makes
+        let again = e.submit(request_placing(&p, 1, values[3], 2, 8), 0).unwrap();
+        let cached = run_steps(&mut e, Engine::step)[&again][0].cached_tokens.unwrap();
+        assert!(state || cached > 0, "nothing reused");
+        assert_no_leaks(&mut e);
+    }
 }

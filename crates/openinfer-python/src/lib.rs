@@ -5,11 +5,16 @@
 //! (`openinfer_core::config`).
 
 mod engine;
+#[cfg(unix)]
+mod program;
+mod rank;
 mod serve;
 mod summary;
 
+use pyo3::buffer::{PyBuffer, ReadOnlyCell};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 use openinfer_core::api::cache::CacheSpec;
 use openinfer_core::api::graph::{Bindings, Graph};
@@ -125,6 +130,24 @@ fn plan_memory(
     Ok((plan.size, plan.lower_bound, slots, pairs))
 }
 
+/// f32 values as bf16, rounded to nearest, ties to even (numpy has no bf16). `data`: their bytes.
+#[pyfunction]
+fn bf16_from_f32<'py>(py: Python<'py>, data: PyBuffer<u8>) -> PyResult<Bound<'py, PyBytes>> {
+    let convert = |x: &[ReadOnlyCell<u8>; 4]| {
+        let x = u32::from_le_bytes(x.each_ref().map(ReadOnlyCell::get));
+        // the upper half, rounded; a NaN could round into another number
+        let nan = (x & 0x7fff_ffff) > 0x7f80_0000;
+        let rounded = (x.wrapping_add(0x7fff + ((x >> 16) & 1)) >> 16) as u16;
+        if nan { 0x7fc0 } else { rounded }.to_le_bytes()
+    };
+    let data = data.as_slice(py).ok_or_else(|| PyValueError::new_err("the values must be contiguous"))?;
+    let data = data.as_chunks::<4>().0;
+    PyBytes::new_with(py, 2 * data.len(), |out| {
+        out.as_chunks_mut::<2>().0.iter_mut().zip(data).for_each(|(to, x)| *to = convert(x));
+        Ok(())
+    })
+}
+
 #[cfg(feature = "pymodule")]
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -137,6 +160,18 @@ pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("CUDA", cfg!(feature = "cuda"))?;
     m.add_class::<engine::LocalEngine>()?;
+    m.add_class::<rank::Rank>()?;
+    #[cfg(unix)]
+    {
+        m.add_class::<program::Front>()?;
+        m.add_class::<program::Request>()?;
+        m.add_function(wrap_pyfunction!(program::check_program, m)?)?;
+        m.add_function(wrap_pyfunction!(program::run_program_rank, m)?)?;
+        m.add("PROGRAM_VERSION", openinfer_server::program::PROGRAM_VERSION)?;
+    }
+    m.add_function(wrap_pyfunction!(rank::resolve_stage, m)?)?;
+    m.add_function(wrap_pyfunction!(bf16_from_f32, m)?)?;
+    m.add("STAGE_VERSION", openinfer_core::stage::STAGE_VERSION)?;
     m.add("ARCHIVE_VERSION", openinfer_core::config::ARCHIVE_VERSION)?;
     m.add_function(wrap_pyfunction!(resolve_config, m)?)?;
     m.add_function(wrap_pyfunction!(list_components, m)?)?;

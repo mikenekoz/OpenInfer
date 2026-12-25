@@ -54,6 +54,7 @@ fn cached_tokens(name: &str, index: Value) -> u32 {
             stop_tokens: Vec::new(),
             priority: 0,
             sampling: Sampling::default(),
+            inputs: Default::default(),
             trace_id: None,
         };
         engine.submit(request, now).unwrap();

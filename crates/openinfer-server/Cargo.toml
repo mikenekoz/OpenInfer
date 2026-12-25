@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 openinfer-core.workspace = true
 axum = "0.8"
+base64 = "0.22"
 crossbeam-channel = "0.5"
 futures-util = { version = "0.3", default-features = false }
 minijinja = { version = "2", features = ["builtins", "macros", "adjacent_loop_items", "preserve_order", "json"] }

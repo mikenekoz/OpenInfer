@@ -826,3 +826,52 @@ def test_comm_errors(tmp_path):
         run(lambda x: cop(x, comm=tp1))
     with pytest.raises(ValueError, match="'tp'"):
         run(lambda x: cop(cop(x, comm=tp), comm=tp_other))
+
+
+def own_input_graph(*calls):
+    class M(oi.Module):
+        def forward(self, step):
+            return {str(i): step.input(*args, **kw) for i, (args, kw) in enumerate(calls)}
+
+    graph = oi.trace(M(), inputs=oi.StepInputs(max_blocks=0))
+    graph.validate()
+    return graph
+
+
+def test_own_inputs():
+    graph = own_input_graph(
+        (("offset", [3, oi.T], oi.i32), dict(after="last")),
+        (("media", [oi.T, 8], oi.bf16), {}),
+        (("flag", [oi.B], oi.bool_), dict(default=1)),
+        (("offset", [3, oi.T], oi.i32), dict(after="last")),  # again: the same tensor
+    )
+    assert [{k: v for k, v in t.items() if k not in ("kind", "id")} for t in graph.data["tensors"]] == [
+        {"name": "offset", "default": 0, "after": "last", "shape": [3, "T"], "dtype": "i32"},
+        {"name": "media", "default": 0.0, "shape": ["T", 8], "dtype": "bf16"},
+        {"name": "flag", "default": True, "shape": ["B"], "dtype": "bool"},
+    ]
+    assert graph.data["outputs"] == {"0": 0, "1": 1, "2": 2, "3": 0}
+
+
+@pytest.mark.parametrize(("args", "kw", "error", "match"), [
+    (("oi.x", [oi.T], oi.i32), {}, ValueError, "are the framework's"),
+    (("", [oi.T], oi.i32), {}, TypeError, "non-empty string"),
+    (("x", [3], oi.i32), {}, ValueError, "exactly one dimension"),
+    (("x", [oi.T, oi.B], oi.i32), {}, ValueError, "exactly one dimension"),
+    (("x", [oi.T * 2], oi.i32), {}, ValueError, "exactly one dimension"),
+    (("x", [oi.B], oi.i32), dict(after="last"), ValueError, "for an input with a value for every token"),
+    (("x", [oi.T], oi.i32), dict(after="first"), ValueError, "after can only be 'last'"),
+    (("x", [oi.T], oi.i32), dict(default=0.5), TypeError, "integer"),
+    (("x", [oi.T], oi.u8), dict(default=256), ValueError, "256 is not a u8 value"),
+])
+def test_wrong_own_inputs(args, kw, error, match):
+    with pytest.raises(error, match=match):
+        own_input_graph((args, kw))
+
+
+def test_conflicting_own_inputs():
+    x = ("x", [oi.T], oi.i32)
+    with pytest.raises(ValueError, match="'x' was declared as i32"):
+        own_input_graph((x, {}), (("x", [oi.T], oi.f32), {}))
+    with pytest.raises(ValueError, match="'x' was declared with .*'default': 0.*requested with .*'default': 1"):
+        own_input_graph((x, {}), (x, dict(default=1)))

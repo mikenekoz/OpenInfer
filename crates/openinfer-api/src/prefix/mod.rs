@@ -42,7 +42,8 @@ pub struct BoundaryId {
     pub generation: u32,
 }
 
-/// Non-token content inside the token range `[start, end)` (an image, audio, ...). Its digest
+/// Non-token content inside the token range `[start, end)` (an image, audio, the values of an input
+/// the model defines, ...). Its digest
 /// enters the key of every base block the span overlaps, so equal placeholder tokens of
 /// different images never share a cache entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

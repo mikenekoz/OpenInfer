@@ -7,8 +7,10 @@ from .comm import CommGroup
 from .config import Component, HashIndex, KVManager, NoIndex, Serial, SplitScheduler, StateCheckpoints
 from .dim import B, Dim, P, T
 from .weights import WeightExpr, WeightManifest, concat, src, weight_manifest
-from .graph import Graph, Input, MemoryPlan, Module, ModuleList, Op, Parameter, Step, StepInputs, Tensor, register_op, scope, trace
+from .graph import CallOffsets, Graph, Input, MemoryPlan, Module, ModuleList, Op, Parameter, Step, StepInputs, Tensor, register_op, scope, trace
 from .engine import Engine, LocalEngine
+from .stage import Handle, LocalStage, Program, Stage, start
+from .program import Medium, Request, host, serve
 from .timeline import Trace
 from .types import (
     Attrs,
@@ -38,7 +40,8 @@ def components() -> list[dict]:
 
 
 __all__ = [
-    "__version__", "Engine", "LocalEngine",
+    "__version__", "Engine", "LocalEngine", "Stage", "LocalStage", "Handle", "Program", "start",
+    "serve", "host", "Request", "Medium",
     "Component", "SplitScheduler", "KVManager", "HashIndex", "NoIndex", "Serial", "StateCheckpoints",
     "components",
     "Trace", "TraceSummary", "summarize_trace",
@@ -46,7 +49,7 @@ __all__ = [
     "WeightExpr", "WeightManifest", "concat", "src", "weight_manifest",
     "CacheGroup", "CachePart", "CacheEntry", "CacheSpec",
     "CommGroup",
-    "Graph", "Input", "MemoryPlan", "Module", "ModuleList", "Op", "Parameter", "Step", "StepInputs", "Tensor",
+    "CallOffsets", "Graph", "Input", "MemoryPlan", "Module", "ModuleList", "Op", "Parameter", "Step", "StepInputs", "Tensor",
     "register_op", "scope", "trace",
     "Attrs", "array",
     "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f8e8m0", "f4e2m1",

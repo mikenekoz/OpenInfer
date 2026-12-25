@@ -27,11 +27,14 @@ class Engine:
     - `scheduler` (`oi.SplitScheduler()`), `kv` (`oi.KVManager()`), `executor` (`oi.Serial()`): the
       components; `oi.Component(name, ...)` selects any registered one.
     - `trace`: an `oi.Trace`, armed when the engine is ready (building it is not traced).
+    - `ranks`: where `oi.serve` puts it: a list of replicas, each the list of its ranks (so far one
+      rank each). Not kept by `save()`.
     """
 
     def __init__(self, graph: Graph, checkpoint, *, memory: int, max_seq_len: int, max_tokens: int = _UNSET,
                  max_rows: int = _UNSET, scheduler: Component = _UNSET, kv: Component = _UNSET,
-                 executor: Component = _UNSET, trace: Trace | None = None):
+                 executor: Component = _UNSET, trace: Trace | None = None, ranks=((0,),)):
+        self.ranks = _check_ranks(ranks)
         cache = graph.cache if graph.cache is not None else CacheSpec.build([])
         engine = dict(memory=memory, max_seq_len=max_seq_len, max_tokens=max_tokens, max_rows=max_rows,
                       scheduler=scheduler, kv=kv, executor=executor)
@@ -65,6 +68,7 @@ class Engine:
     def _from(cls, archive: dict) -> "Engine":
         engine = cls.__new__(cls)
         engine._archive = _resolve(archive)
+        engine.ranks = [[0]]
         return engine
 
     def to_dict(self) -> dict:
@@ -122,6 +126,15 @@ class Engine:
     info = last_outputs = trace_status = stop_trace = _not_running
 
 
+def _check_ranks(ranks) -> list[list[int]]:
+    out = [list(replica) if isinstance(replica, (list, tuple)) else replica for replica in ranks]
+    if not out or any(not isinstance(r, list) or not r or any(not isinstance(x, int) or x < 0 for x in r) for r in out):
+        raise ValueError(f"ranks is a list of replicas, each a list of rank numbers, such as [[0], [1]]; got {ranks!r}")
+    if any(len(r) > 1 for r in out):
+        raise NotImplementedError(f"replicas of several ranks (tensor parallelism) cannot be served yet: {out}")
+    return out
+
+
 def _gpu_index(device: int) -> int:
     # not part of the archive, so nothing has checked it before the engine is built
     if device < 0:
@@ -138,8 +151,21 @@ class LocalEngine:
     started it. Use it as a context manager, or `close()` it, to free its GPU memory."""
 
     def __init__(self, archive_json: str, *, device: int):
-        self._engine = _core.LocalEngine(archive_json, device=device)
+        self._run(_core.LocalEngine(archive_json, device=device), archive_json)
+
+    @classmethod
+    def _on(cls, rank, archive_json: str) -> "LocalEngine":
+        """An engine sharing `rank` (`_core.Rank`) with stages."""
+        engine = cls.__new__(cls)
+        engine._run(rank.build_engine(archive_json), archive_json)
+        return engine
+
+    def _run(self, engine, archive_json: str) -> None:
+        self._engine = engine
         self._deferred = []
+        # the model's own inputs (`step.input`): name -> dtype
+        self._inputs = {t["name"]: t["dtype"] for t in json.loads(archive_json)["model"]["graph"]["tensors"]
+                        if t["kind"] == "input" and "default" in t}
 
     def close(self) -> None:
         """Free the engine and its memory now. Any other call fails from here on."""
@@ -153,16 +179,29 @@ class LocalEngine:
 
     def submit(self, prompt: list[int], max_new_tokens: int, stop=(), priority: int = 0, *,
                temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0, min_p: float = 0.0,
-               seed: int = 0, top_logprobs: int | None = None, checkpoint_hints: Sequence[int] = ()) -> int:
+               seed: int = 0, top_logprobs: int | None = None, checkpoint_hints: Sequence[int] = (),
+               inputs: dict | None = None) -> int:
         """Submit a prompt. Set top_logprobs=0 for the sampled logprob or k for k alternatives.
 
         checkpoint_hints are absolute token counts where saving the state may help a later
         request resume. The engine rounds them down to its checkpoint grid and saves them
         when space permits.
+
+        inputs holds values of the model's own inputs (`step.input`) by name, as numpy arrays or
+        anything numpy can read: for an input declared `[3, oi.T]` an array of shape
+        `[3, len(prompt)]`, for `[oi.B, 4]` one of shape `[4]`. Floats are rounded to the input's
+        dtype. An input left out holds its default. With stages (`oi.start`), an input declared
+        `[oi.T, ...]` also takes rows of their outputs: `handle.at(tokens)`, or a list of those in
+        order of tokens. The request waits for them, without holding up others, and other tokens
+        hold the default.
         """
+        inputs = inputs or {}
+        if unknown := sorted(set(inputs) - set(self._inputs)):
+            raise ValueError(f"the model has no input {unknown[0]!r} (its own inputs: {sorted(self._inputs)})")
+        inputs = {name: _request_input(name, value, self._inputs[name]) for name, value in inputs.items()}
         return self._engine.submit(prompt, max_new_tokens, stop, priority, temperature=temperature,
                                    top_p=top_p, top_k=top_k, min_p=min_p, seed=seed, top_logprobs=top_logprobs,
-                                   checkpoint_hints=checkpoint_hints)
+                                   checkpoint_hints=checkpoint_hints, inputs=inputs)
 
     def step(self) -> list[tuple[int, int | None, str | None]]:
         """Run one scheduling round and return (request id, token, finish reason) events."""
@@ -206,32 +245,24 @@ class LocalEngine:
 
     def last_outputs(self) -> dict:
         """Extra named outputs of the last device step, including any bucket padding."""
-        try:
-            import numpy as np
-        except ImportError as e:
-            raise ImportError("Install numpy to read debug outputs with LocalEngine.last_outputs()") from e
+        return {name: _to_numpy(dtype, shape, raw)
+                for name, (shape, dtype, raw) in self._engine.last_outputs().items()}
 
-        dtypes = {"bf16": np.uint16, "f32": np.float32, "i32": np.int32, "f16": np.float16,
-                  "i64": np.int64, "i8": np.int8, "u8": np.uint8, "bool": np.bool_}
-        outputs = {}
-        for name, (shape, dtype, raw) in self._engine.last_outputs().items():
-            if dtype not in dtypes:
-                raise ValueError(f"unsupported debug output dtype {dtype!r} for {name!r}")
-            values = np.frombuffer(raw, dtype=dtypes[dtype])
-            if dtype == "bf16":
-                values = (values.astype(np.uint32) << 16).view(np.float32)
-            outputs[name] = values.reshape(shape)
-        return outputs
-
-    def generate(self, prompts: list[list[int]], max_new_tokens: int, stop=()) -> list[list[int]]:
-        """Generate in prompt order. Both step methods can retrieve events for other requests."""
+    def generate(self, prompts: list[list[int]], max_new_tokens: int, stop=(), *,
+                 inputs: Sequence[dict | None] | None = None) -> list[list[int]]:
+        """Generate in prompt order. Both step methods can retrieve events for other requests.
+        `inputs`: for each prompt, the values of the model's own inputs (see `submit`), or None."""
+        if inputs is None:
+            inputs = [None] * len(prompts)
+        elif len(inputs) != len(prompts):
+            raise ValueError(f"{len(prompts)} prompts but inputs for {len(inputs)}")
         tokens = []
         active = {}
         deferred = []
         failed = None
         try:
-            for prompt in prompts:
-                req = self.submit(prompt, max_new_tokens, stop)
+            for prompt, values in zip(prompts, inputs):
+                req = self.submit(prompt, max_new_tokens, stop, inputs=values)
                 active[req] = []
                 tokens.append(active[req])
             while active:
@@ -253,3 +284,55 @@ class LocalEngine:
             for req in active:
                 self.cancel(req)
         return tokens
+
+
+def _numpy(what: str):
+    try:
+        import numpy
+    except ImportError as e:
+        raise ImportError(f"Install numpy to {what}") from e
+    return numpy
+
+
+def _to_numpy(dtype: str, shape, raw: bytes):
+    """A host array from `_core`; bf16 as f32."""
+    np = _numpy("read tensors")
+    dtypes = {"bf16": np.uint16, "f32": np.float32, "i32": np.int32, "f16": np.float16,
+              "i64": np.int64, "i8": np.int8, "u8": np.uint8, "bool": np.bool_}
+    if dtype not in dtypes:
+        raise ValueError(f"numpy has no type for {dtype}")
+    values = np.frombuffer(raw, dtype=dtypes[dtype])
+    if dtype == "bf16":
+        values = (values.astype(np.uint32) << 16).view(np.float32)
+    return values.reshape(shape)
+
+
+def _request_input(name: str, value, dtype: str):
+    """What a request gives for the model's input `name`: an array, or rows of handles."""
+    from .stage import Handle, Placement
+
+    placed = [value] if isinstance(value, Placement) else value
+    if isinstance(placed, (list, tuple)) and any(isinstance(p, Placement) for p in placed):
+        if not all(isinstance(p, Placement) for p in placed):
+            raise TypeError(f"input {name!r}: a list of placements cannot hold anything else")
+        return [(p.handle._value, *run) for p in placed for run in p.runs]
+    if isinstance(value, Handle):
+        raise TypeError(f"input {name!r}: say which tokens the handle's rows are for, with handle.at(...)")
+    return _host_tensor(name, value, dtype)
+
+
+def _host_tensor(name: str, value, dtype: str) -> tuple[str, list[int], bytes]:
+    """`value` as the (dtype, shape, bytes) of input `name`; Rust checks the shape."""
+    np = _numpy("give inputs")
+    a = np.asarray(value)
+    floats = {"f32": np.float32, "f16": np.float16, "bf16": np.float32}
+    ints = {"i64": np.int64, "i32": np.int32, "i8": np.int8, "u8": np.uint8, "bool": np.bool_}
+    if a.dtype.kind not in ("fiub" if dtype in floats else "iub"):
+        raise TypeError(f"input {name!r} is {dtype}, got {a.dtype} values")
+    with np.errstate(over="ignore"):
+        out = a.astype({**floats, **ints}[dtype], copy=False)
+        if dtype in ints and (out != a).any():
+            raise ValueError(f"input {name!r} is {dtype}: some values do not fit")
+    if dtype != "bf16" or not out.size:
+        return dtype, list(a.shape), out.tobytes()
+    return dtype, list(a.shape), _core.bf16_from_f32(np.ascontiguousarray(out).reshape(-1).data.cast("B"))

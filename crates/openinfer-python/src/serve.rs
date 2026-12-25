@@ -20,7 +20,7 @@ use super::engine::value_err;
 /// The `serve` block of an archive: the HTTP server's settings.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServeSpec {
+pub(crate) struct ServeSpec {
     #[serde(default = "default_host")]
     host: String,
     #[serde(default = "default_port")]
@@ -82,7 +82,7 @@ impl Sampling {
 
 impl ServeSpec {
     /// Parse and check an archive's `serve` block (null: all defaults).
-    fn parse(value: Option<&Value>) -> Result<Self, ConfigError> {
+    pub(crate) fn parse(value: Option<&Value>) -> Result<Self, ConfigError> {
         let empty = Value::Object(Map::new());
         let at = |path: &str, message: String| ConfigError { path: path.to_owned(), message };
         let spec: Self = parse_value(&Registry::new(), value.unwrap_or(&empty).clone()).map_err(|e| {
@@ -95,6 +95,23 @@ impl ServeSpec {
             at("serve.timeout", format!("must be a positive number of seconds, got {}", spec.timeout))
         })?;
         Ok(spec)
+    }
+
+    /// The server's settings, with the checkpoint's own sampling defaults.
+    pub(crate) fn config(self, checkpoint: PathBuf, max_seq_len: u32) -> PyResult<ServeConfig> {
+        Ok(ServeConfig {
+            defaults: sampling_defaults(&checkpoint, &self.sampling_defaults)?,
+            timeout: self.timeout().expect("checked by ServeSpec::parse"),
+            model: self.model.unwrap_or_else(|| {
+                checkpoint.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned())
+            }),
+            host: self.host,
+            port: self.port,
+            checkpoint,
+            max_seq_len,
+            max_pending: self.max_pending.get(),
+            body_memory: 1 << 30,
+        })
     }
 
     fn timeout(&self) -> Option<Duration> {
@@ -123,19 +140,7 @@ pub fn serve_worker(py: Python<'_>, archive_json: &str, parent_pid: Option<u32>,
     }
     let resolved = resolve(archive_json).map_err(value_err)?;
     let s = ServeSpec::parse(resolved.archive.serve.as_ref()).map_err(value_err)?;
-    let checkpoint: PathBuf = resolved.model.checkpoint.clone();
-    let serve_cfg = ServeConfig {
-        defaults: sampling_defaults(&checkpoint, &s.sampling_defaults)?,
-        timeout: s.timeout().expect("checked by ServeSpec::parse"),
-        model: s.model.unwrap_or_else(|| {
-            checkpoint.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned())
-        }),
-        host: s.host,
-        port: s.port,
-        checkpoint,
-        max_seq_len: resolved.archive.engine.max_seq_len,
-        max_pending: s.max_pending.get(),
-    };
+    let serve_cfg = s.config(resolved.model.checkpoint.clone(), resolved.archive.engine.max_seq_len)?;
     py.detach(move || {
         serve(serve_cfg, move || {
             let trace = resolved.trace.clone();
@@ -181,7 +186,7 @@ fn sampling_defaults(checkpoint: &Path, given: &Sampling) -> PyResult<SamplingDe
 }
 
 /// The worker dies with the process that started it (Linux), even if that one was killed.
-fn exit_with_parent(parent: u32) {
+pub(crate) fn exit_with_parent(parent: u32) {
     #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);

@@ -5,7 +5,8 @@
 //! to concrete values per step, for memory planning, or per CUDA Graph bucket.
 //!
 //! Tensors come in five kinds:
-//! - `input`: fed by the executor every step (token ids, positions, ...)
+//! - `input`: fed by the executor every step (token ids, positions, ...). The framework's are named
+//!   `oi.*`; one with an [`InputFill`] is the model's own, its values given with each request
 //! - `weight`: model parameters, filled by the weight loader by name
 //! - `activation`: written by exactly one node (SSA), memory assigned by the planner
 //! - `view`: a strided window into a non-view tensor; no kernel, no memory of its own.
@@ -68,6 +69,8 @@ pub struct TensorInfo {
 pub enum TensorKind {
     Input {
         name: String,
+        /// Set for the inputs the model defines itself.
+        fill: Option<InputFill>,
     },
     Weight {
         name: String,
@@ -88,6 +91,19 @@ pub enum TensorKind {
         entry: String,
         part: String,
     },
+}
+
+/// An input the model defines: requests give its values, along with their prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputFill {
+    /// The dimension that is `per`. The others are positive constants.
+    pub axis: usize,
+    /// [`Sym::T`]: a value for every token. [`Sym::B`]: a value for every request.
+    pub per: Sym,
+    /// What it holds where no value was given: one element, in the input's dtype.
+    pub default: Vec<u8>,
+    /// Generated tokens repeat the last value given instead (with [`Sym::T`]).
+    pub repeat_last: bool,
 }
 
 /// One kernel call.
@@ -165,7 +181,7 @@ impl Graph {
 
     fn named(&self, pick: impl Fn(&TensorKind) -> bool) -> impl Iterator<Item = (&str, TensorId)> {
         self.tensors.iter().enumerate().filter(move |(_, t)| pick(&t.kind)).map(|(id, t)| match &t.kind {
-            TensorKind::Input { name } | TensorKind::Weight { name } => (name.as_str(), id),
+            TensorKind::Input { name, .. } | TensorKind::Weight { name } => (name.as_str(), id),
             _ => unreachable!(),
         })
     }
@@ -346,11 +362,44 @@ enum RawAttrType {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RawTensor {
-    Input { id: TensorId, name: String, shape: Vec<RawDim>, dtype: String },
-    Weight { id: TensorId, name: String, shape: Vec<RawDim>, dtype: String },
-    Activation { id: TensorId, shape: Vec<RawDim>, dtype: String },
-    View { id: TensorId, of: TensorId, offset: RawDim, shape: Vec<RawDim>, strides: Vec<RawDim>, dtype: String },
-    Cache { id: TensorId, group: String, entry: String, part: String, shape: Vec<RawDim>, dtype: String },
+    /// `default` (and `after`, which only `"last"` can be) make it an input of the model's own.
+    Input {
+        id: TensorId,
+        name: String,
+        shape: Vec<RawDim>,
+        dtype: String,
+        #[serde(default)]
+        default: Option<serde_json::Value>,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    Weight {
+        id: TensorId,
+        name: String,
+        shape: Vec<RawDim>,
+        dtype: String,
+    },
+    Activation {
+        id: TensorId,
+        shape: Vec<RawDim>,
+        dtype: String,
+    },
+    View {
+        id: TensorId,
+        of: TensorId,
+        offset: RawDim,
+        shape: Vec<RawDim>,
+        strides: Vec<RawDim>,
+        dtype: String,
+    },
+    Cache {
+        id: TensorId,
+        group: String,
+        entry: String,
+        part: String,
+        shape: Vec<RawDim>,
+        dtype: String,
+    },
 }
 
 /// `2560` or `"T*2"`
@@ -419,6 +468,57 @@ fn attr_value(v: &serde_json::Value) -> Option<AttrValue> {
     })
 }
 
+/// `value` as one element of `dtype`; `None` if it is not one (4-bit and FP8 types have none).
+fn element(dtype: DType, value: &serde_json::Value) -> Option<Vec<u8>> {
+    let int = || value.as_i64();
+    let float = || value.as_f64().map(|v| v as f32).filter(|v| v.is_finite());
+    Some(match dtype {
+        DType::F32 => float()?.to_le_bytes().to_vec(),
+        DType::F16 => half::f16::from_f32(float()?).to_le_bytes().to_vec(),
+        DType::BF16 => half::bf16::from_f32(float()?).to_le_bytes().to_vec(),
+        DType::I64 => int()?.to_le_bytes().to_vec(),
+        DType::I32 => i32::try_from(int()?).ok()?.to_le_bytes().to_vec(),
+        DType::I8 => i8::try_from(int()?).ok()?.to_le_bytes().to_vec(),
+        DType::U8 => u8::try_from(int()?).ok()?.to_le_bytes().to_vec(),
+        DType::Bool => vec![u8::from(value.as_bool()?)],
+        _ => return None,
+    })
+}
+
+fn input_fill(
+    name: &str,
+    shape: &[Expr],
+    dtype: DType,
+    default: Option<serde_json::Value>,
+    after: Option<String>,
+) -> Result<Option<InputFill>, String> {
+    let Some(default) = default else {
+        return if after.is_some() { Err(format!("input {name:?} has \"after\" but no default")) } else { Ok(None) };
+    };
+    if name.starts_with("oi.") {
+        return Err(format!("input {name:?}: names starting with \"oi.\" are the framework's, which have no default"));
+    }
+    let bytes = element(dtype, &default).ok_or_else(|| format!("input {name:?}: {default} is not a {dtype} value"))?;
+    let mut axes = shape.iter().enumerate().filter_map(|(i, d)| match d {
+        Expr::Sym(s @ (Sym::T | Sym::B)) => Some((i, *s)),
+        _ => None,
+    });
+    let constant = |d: &Expr| d.eval(&Bindings::default()).is_ok_and(|v| v > 0);
+    let (Some((axis, per)), None) = (axes.next(), axes.next()) else {
+        return Err(format!("input {name:?}: exactly one dimension must be T (a value per token) or B (per request)"));
+    };
+    if let Some(d) = shape.iter().enumerate().find_map(|(i, d)| (i != axis && !constant(d)).then_some(d)) {
+        return Err(format!("input {name:?}: dimension {d} must be a positive constant"));
+    }
+    let repeat_last = match after.as_deref() {
+        None => false,
+        Some("last") if per == Sym::T => true,
+        Some("last") => return Err(format!("input {name:?}: \"after\" is for inputs with a value per token")),
+        Some(other) => return Err(format!("input {name:?}: \"after\" can only be \"last\", got {other:?}")),
+    };
+    Ok(Some(InputFill { axis, per, default: bytes, repeat_last }))
+}
+
 fn build(raw: RawGraph) -> Result<Graph, GraphError> {
     // ops
     let mut ops = Vec::with_capacity(raw.ops.len());
@@ -472,8 +572,12 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
     let mut names = HashSet::new();
     let mut caches = HashSet::new();
     for (index, t) in raw.tensors.into_iter().enumerate() {
+        let mut own = (None, None);
         let (id, kind, shape, dtype) = match t {
-            RawTensor::Input { id, name, shape, dtype } => (id, Ok(TensorKind::Input { name }), shape, dtype),
+            RawTensor::Input { id, name, shape, dtype, default, after } => {
+                own = (default, after);
+                (id, Ok(TensorKind::Input { name, fill: None }), shape, dtype)
+            }
             RawTensor::Weight { id, name, shape, dtype } => (id, Ok(TensorKind::Weight { name }), shape, dtype),
             RawTensor::Activation { id, shape, dtype } => {
                 (id, Ok(TensorKind::Activation { producer: UNPRODUCED }), shape, dtype)
@@ -494,11 +598,14 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
         if id != index {
             return Err(err(format!("tensor ids must be 0, 1, 2, ... in order; found {id} at position {index}")));
         }
-        let kind = kind.map_err(|e| err(e.to_string()))?;
+        let mut kind = kind.map_err(|e| err(e.to_string()))?;
         let shape: Vec<Expr> = shape.iter().map(parse_dim).collect::<Result<_, _>>().map_err(|e| err(e.to_string()))?;
         let dtype: DType = dtype.parse().map_err(|e: crate::dtype::UnknownDType| err(e.to_string()))?;
+        if let TensorKind::Input { name, fill } = &mut kind {
+            *fill = input_fill(name, &shape, dtype, own.0, own.1).map_err(err)?;
+        }
         match &kind {
-            TensorKind::Input { name } | TensorKind::Weight { name } => {
+            TensorKind::Input { name, .. } | TensorKind::Weight { name } => {
                 let what = if matches!(kind, TensorKind::Input { .. }) { "input" } else { "weight" };
                 if !names.insert((what, name.clone())) {
                     return Err(err(format!("{what} name {name:?} is used twice")));

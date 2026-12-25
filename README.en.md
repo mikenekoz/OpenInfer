@@ -147,6 +147,7 @@ Key differences from PyTorch:
   | `step.sample_indices` | `[B]` | row index to sample from for each request (`-1` if not sampling this step) |
   | `step.paged(kv).block_table` | `[B, max_blocks]` | KV block table per request |
   | `step.paged(kv).write_slots` | `[T]` | KV cache slot index for each token (`-1` to skip writing) |
+  | `step.input(name, shape, dtype)` | has `T` or `B` | the model's own inputs, given with each request (e.g. image vectors, multi-axis positions) |
   | `step.sample.*` | `[B]` | sampling parameters (`temperature`, `top_p`, `top_k`, `min_p`, `seed`) |
 
 - `forward` returns a dict that must contain `oi.next_ids`. Additional named keys can be returned to inspect intermediate tensors during debugging.
@@ -215,6 +216,23 @@ engine = oi.Engine(
 ```
 
 Run `python -m openinfer components` to list all built-in components and their default parameters.
+
+## Several Computations: Image Input and More
+
+A deployment can have several parts, such as a vision encoder, a text model and preprocessing on the CPU. An `oi.Stage` is a graph that runs once per call, an `oi.host` a Python function in processes of its own; `run` decides what each request goes through, and `ranks=` which GPUs each part is on:
+
+```python
+async def run(p, req):
+    if not req.media:
+        return p.lm.generate(req.tokens)
+    x = await p.prepare(req.tokens, req.media)
+    media = [p.vision(**image).at(first) for image, first in zip(x.images, x.firsts)]   # handles, at once
+    return p.lm.generate(x.tokens, media=media, position_offset=x.position_offset)
+
+oi.serve(run, prepare=oi.host(prepare, workers=2), vision=vision, lm=lm, port=8000)
+```
+
+See [Qwen3.5-4B-vision.py](examples/qwen3_5/Qwen3.5-4B-vision.py) for a complete example and [docs/stages.md](docs/stages.md) for the design (in Chinese).
 
 ## Debugging & Profiling
 

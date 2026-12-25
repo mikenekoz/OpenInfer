@@ -95,6 +95,7 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>, capture: Option<Captu
         max_seq_len: MAX_SEQ_LEN,
         max_pending,
         timeout: Duration::from_secs(30),
+        body_memory: 1 << 30,
     };
     let server = Server::new(cfg, move || {
         let spec = json!({"version": 1, "base_block_size": BLOCK, "groups": [{
