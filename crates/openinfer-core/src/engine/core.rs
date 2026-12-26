@@ -102,13 +102,17 @@ pub trait Device {
     }
     /// Whether the graph has this input.
     fn has_input(&self, name: &str) -> bool;
-    /// The inputs the model defines itself.
+    /// Can this entry populate every group needed to restore a shared prefix?
+    fn writes_prefix(&self, _entry: usize, _layout: &Layout) -> bool {
+        true
+    }
     fn local_state(&self, _name: &str) -> bool {
         false
     }
     fn writes_state(&self, _entry: usize, _name: &str) -> bool {
         true
     }
+    /// The inputs the model defines itself.
     fn model_inputs(&self) -> &[ModelInput] {
         &[]
     }
@@ -299,6 +303,9 @@ struct Request {
 
 impl Request {
     fn placement(&self, kv: &KvManager, recipe: &Recipe) -> Vec<Checkpoint> {
+        if !self.program.publish() {
+            return vec![];
+        }
         if let Some(stride) = kv.rules().checkpoint_stride().filter(|_| kv.prefix_cache_enabled()) {
             let prompt_len = self.path.len() - self.generated;
             place_checkpoints(
@@ -610,7 +617,7 @@ impl<D: Device> Engine<D> {
                 self.cfg.max_seq_len, req.max_new_tokens
             )));
         }
-        let program = Program::new(&self.device, ops, len as u32, self.cfg.limits.max_tokens)?;
+        let program = Program::new(&self.device, &self.layout, ops, len as u32, self.cfg.limits.max_tokens)?;
         req.sampling.validate(self.capabilities())?;
         let base = self.kv.rules().base_block_size();
         let hash = self.kv.needs_block_keys() || (!self.layout.state.is_empty() && self.kv.prefix_cache_enabled());

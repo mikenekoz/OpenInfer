@@ -673,6 +673,20 @@ impl Device for ExecutorDevice {
         self.runners.iter().find_map(|r| graph_block_table_width(r.exec.graph(), group))
     }
 
+    fn writes_prefix(&self, entry: usize, layout: &super::lower::Layout) -> bool {
+        let inputs = &self.runners[entry].input_names;
+        // Some kernels address pages directly from the block table. If the
+        // model declares write slots, require them on the publishing entry.
+        layout.paged.iter().all(|p| {
+            let slots = cache_input(&p.name, "write_slots");
+            inputs.contains(&slots)
+                || (!self.has_input(&slots) && inputs.contains(&cache_input(&p.name, "block_table")))
+        }) && layout
+            .state
+            .iter()
+            .all(|s| self.local_state(&s.name) || inputs.contains(&cache_input(&s.name, "ckpt_slots")))
+    }
+
     fn local_state(&self, name: &str) -> bool {
         let out = cache_input(name, "out_slots");
         self.runners.iter().any(|r| r.reuse && r.input_names.contains(&out))

@@ -216,6 +216,20 @@ fn multi_entry_archive_supports_non_sampling_and_reuse_entries() {
     assert_eq!(resolved.model.entries[1].args, ["hidden"]);
     assert_eq!(resolved.model.entries[2].name, "advance");
     assert!(resolved.model.entries[2].samples());
+
+    let mut invalid = a.clone();
+    invalid["model"]["entries"][1]["positions"] = json!("append");
+    assert!(resolve(&invalid.to_string()).unwrap_err().to_string().contains("append entry"));
+    invalid["model"]["entries"][1]["positions"] = json!("reuse");
+    invalid["model"]["entries"][1]["args"] = json!([]);
+    assert!(resolve(&invalid.to_string()).unwrap_err().to_string().contains("one intermediate tensor"));
+    invalid["model"]["entries"][1]["graph"]["tensors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": 3, "kind": "input", "name": "extra", "shape": ["T",8], "dtype":"bf16", "default":0}));
+    invalid["model"]["entries"][1]["args"] = json!(["hidden", "extra"]);
+    assert!(resolve(&invalid.to_string()).unwrap_err().to_string().contains("one intermediate tensor"));
+
     for i in [0, 1] {
         let ts = a["model"]["entries"][i]["graph"]["tensors"].as_array_mut().unwrap();
         ts.push(

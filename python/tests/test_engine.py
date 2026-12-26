@@ -503,3 +503,33 @@ def test_each_entry_uses_its_own_output_type_and_bucket(empty_checkpoint):
         assert e.step() == [(req, 4, "length")]
         assert e.last_outputs()["data"].dtype == np.float32
         assert e.last_outputs()["data"].tolist() == [2.5]
+
+
+def test_only_entries_that_write_checkpoints_publish_them(empty_checkpoint):
+    if _core.CUDA and not has_gpu():
+        pytest.skip("no NVIDIA GPU available")
+    state = oi.CacheGroup.state("state", checkpoint_align=4)
+
+    class Model(oi.Module):
+        def __init__(self):
+            self.cache = state.entry(s=oi.CachePart([1], oi.i32))
+
+        @oi.entry(chunkable=True)
+        def with_state(self, step):
+            return {"oi.next_ids": step.seq_lens, "slots": step.state(state).ckpt_slots}
+
+        @oi.entry(chunkable=True)
+        def without_state(self, step):
+            return {"oi.next_ids": step.seq_lens}
+
+    desc = oi.Engine(Model(), empty_checkpoint, memory=1 << 20, max_seq_len=32, max_tokens=16, max_rows=1,
+                     kv=oi.KVManager(state_units=8), executor=oi.Serial(buckets=[]))
+    with desc.start() as e:
+        for index in (1, 0):
+            ops = json.dumps([
+                {"entry": index, "op": "scan", "start": 0, "end": 14, "source": None},
+                {"entry": index, "op": "loop", "start": 0, "end": 0, "source": 0},
+            ])
+            e.submit(list(range(14)), 1, plan_json=ops, checkpoint_hints=[5])
+            e.step()
+            assert e.info()["checkpoints_reserved"] == 1 - index

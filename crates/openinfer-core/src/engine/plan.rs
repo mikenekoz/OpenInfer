@@ -37,13 +37,20 @@ pub struct Transfer {
 pub(super) struct Program {
     ops: Vec<Operation>,
     cursor: usize,
+    shared_prefix: bool,
     pub resume_limit: u32,
     pub retained: u32,
     slots: Vec<u32>,
 }
 
 impl Program {
-    pub fn new(device: &impl Device, ops: Option<Vec<Operation>>, len: u32, limit: u32) -> Result<Self, EngineError> {
+    pub fn new(
+        device: &impl Device,
+        layout: &super::lower::Layout,
+        ops: Option<Vec<Operation>>,
+        len: u32,
+        limit: u32,
+    ) -> Result<Self, EngineError> {
         let ops = ops.unwrap_or_else(|| {
             vec![
                 Operation { entry: 0, op: Op::Scan, start: 0, end: len, source: None },
@@ -63,9 +70,6 @@ impl Program {
                 if op.source.is_some() || op.start != 0 || op.end != len {
                     return Err(bad("first operation must cover the input"));
                 }
-                if op.op == Op::Call {
-                    resume_limit = 0;
-                }
             } else if op.op == Op::Loop {
                 if op.source != Some(i - 1) || op.start != 0 || op.end != 0 {
                     return Err(bad("loop needs the preceding sample"));
@@ -84,7 +88,13 @@ impl Program {
             }
             device.validate_operation(op, op.source.map(|s| ops[s].entry), i + 2 >= ops.len())?;
         }
-        let mut plan = Self { ops, cursor: 0, resume_limit, retained: 0, slots: Vec::new() };
+        // Whole-prompt calls may depend on tokens beyond a prefix boundary.
+        // An entry that omits a group cannot publish a complete prefix either.
+        let shared_prefix = ops[0].op == Op::Scan && device.writes_prefix(ops[0].entry, layout);
+        if !shared_prefix {
+            resume_limit = 0;
+        }
+        let mut plan = Self { ops, cursor: 0, shared_prefix, resume_limit, retained: 0, slots: Vec::new() };
         for i in 0..plan.ops.len() - 2 {
             for (a, b) in plan.ranges(i) {
                 plan.retained = plan
@@ -130,7 +140,7 @@ impl Program {
         self.cursor + 2 == self.ops.len() && end == self.current().end && known == self.ops[0].end
     }
     pub fn publish(&self) -> bool {
-        self.cursor == 0 || (self.ops.len() == 2 && self.ops[0].entry == self.ops[1].entry)
+        self.shared_prefix && (self.cursor == 0 || (self.ops.len() == 2 && self.ops[0].entry == self.ops[1].entry))
     }
     pub fn namespace(&self, base: NamespaceKey) -> NamespaceKey {
         let first = self.ops[0].entry;

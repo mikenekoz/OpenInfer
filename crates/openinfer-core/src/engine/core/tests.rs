@@ -1598,7 +1598,7 @@ fn retained_tail_limits_checkpoint_resume() {
 #[test]
 fn retention_scales_with_the_consumed_tail() {
     let e = engine(false, 40, 0, true);
-    let plan = Program::new(e.device(), Some(three_entries(100_000, 128)), 100_000, 2048).unwrap();
+    let plan = Program::new(e.device(), &e.layout, Some(three_entries(100_000, 128)), 100_000, 2048).unwrap();
     assert_eq!(plan.retained * 4096 * 2, 1 << 20);
     assert_eq!(plan.resume_limit, 99_872);
 }
@@ -1630,4 +1630,28 @@ fn scan_samples_once_regardless_of_chunk_size() {
         );
         assert_no_leaks(&mut e);
     }
+}
+
+#[test]
+fn whole_prompt_calls_never_exchange_pages_for_a_shared_prefix() {
+    let mut e = engine(true, 32, 12, true);
+    let prompts = [prompt(1, 10), [prompt(1, 8), prompt(2, 2)].concat()];
+    let ids = prompts.each_ref().map(|p| {
+        let ops = vec![
+            Operation { entry: 4, op: Op::Call, start: 0, end: 10, source: None },
+            Operation { entry: 4, op: Op::Loop, start: 0, end: 0, source: Some(0) },
+        ];
+        e.submit_plan(request(p, 4), vec![8], 0, Some(ops)).unwrap()
+    });
+    assert_eq!(e.step(1).unwrap().len(), 2);
+    let a = &e.requests[&ids[0]];
+    let b = &e.requests[&ids[1]];
+    // A full-prompt operation can write values that depend on the suffix.
+    assert_ne!(a.pages[0][0], b.pages[0][0]);
+    assert_eq!(e.stats().checkpoints_reserved, 0);
+    e.step(2).unwrap();
+    e.step(3).unwrap();
+    assert_eq!(e.requests[&ids[0]].sealed, vec![0]);
+    e.step(4).unwrap();
+    assert_no_leaks(&mut e);
 }
