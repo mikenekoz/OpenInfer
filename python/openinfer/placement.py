@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
 from typing import NamedTuple
 
 from . import types as _t
 from .cache import CacheSpec
-from .graph import Graph, Module, ModuleList, _state, Tensor
+from .graph import Entry, Graph, Module, ModuleList, Tensor, _state
 
 ALL = "oi.ranks"  # the group of every rank of an engine
 _KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -62,23 +63,44 @@ def broadcast(x: Tensor) -> Tensor:
 
 def place(graph: Graph, rank: int, size: int) -> tuple[Graph, list[Move]]:
     """The part of `graph` that rank `rank` of `size` runs, and the copies between all ranks. A graph in
-    which nothing says where it runs comes back as it is: it all runs on all ranks. With a graph for
-    prefill, the copies are those of the steps that are not prefill."""
-    if all(r is None for g in filter(None, (graph, graph.prefill)) for r in g.ranks):
+    which nothing says where it runs comes back as it is: it all runs on all ranks."""
+    if all(r is None for r in graph.ranks):
         return graph, []
     caches: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {}
     out, moves = _place(graph, rank, size, caches)
-    parts = out.data["tensors"]
-    if graph.prefill is not None:
-        out.prefill, _ = _place(graph.prefill, rank, size, caches)
-        parts = parts + out.prefill.data["tensors"]
-    out.cache = _cache(graph.cache, parts, set(caches), rank)
+    out.cache = _cache(graph.cache, out.data["tensors"], set(caches), rank)
     return out, moves
 
 
-def _place(graph: Graph, rank: int, size: int, caches: dict) -> tuple[Graph, list[Move]]:
+def place_entries(entries: Sequence[Entry], rank: int, size: int) -> tuple[list[Entry], list[Move]]:
+    """Place every entry of a model for `rank` of `size`, checking cache ownership across all
+    entries and pruning the rank's cache spec only after collecting every entry's cache uses."""
+    if all(r is None for e in entries for r in e.graph.ranks):
+        return list(entries), []
+    caches: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {}
+    placed: list[Entry] = []
+    moves: list[Move] = []
+    for e in entries:
+        g, ms = _place(e.graph, rank, size, caches, frozenset(e.args))
+        placed.append(Entry(e.name, g, chunkable=e.chunkable, positions=e.positions, args=e.args))
+        moves.extend(ms)
+    spec = next((e.graph.cache for e in entries if e.graph.cache is not None), None)
+    tensors = [t for e in placed for t in e.graph.data["tensors"]]
+    cache = _cache(spec, tensors, set(caches), rank)
+    for e in placed:
+        e.graph.cache = cache
+    return placed, moves
+
+
+def _place(
+    graph: Graph,
+    rank: int,
+    size: int,
+    caches: dict,
+    entry_args: frozenset[str] = frozenset(),
+) -> tuple[Graph, list[Move]]:
     """`caches`: the cache entries that any rank uses, the ranks that do, and the modules; filled in. What one
-    graph of a model writes the other reads."""
+    entry of a model writes another may read."""
     data, everyone = graph.data, tuple(range(size))
     tensors, nodes = data["tensors"], data["nodes"]
     where = lambda n: nodes[n]["scope"] or "the model"  # noqa: E731
@@ -139,8 +161,10 @@ def _place(graph: Graph, rank: int, size: int, caches: dict) -> tuple[Graph, lis
 
     for t, info in enumerate(tensors):
         # rank 0 makes the steps, so it has every input that one of the ranks reads; what says where the
-        # units of a cache are goes with the cache, which every rank has
-        if info["kind"] == "input" and (rank == 0 or info["name"].startswith("oi.cache.")):
+        # units of a cache are goes with the cache, which every rank has, as do declared entry args
+        if info["kind"] == "input" and (
+            rank == 0 or info["name"].startswith("oi.cache.") or info["name"] in entry_args
+        ):
             local(t)
     lengths = next((t for t, info in enumerate(tensors) if info.get("name") == "oi.seq_lens"), None)
     lengths = part.tensor({"kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}) \
@@ -164,8 +188,12 @@ def _place(graph: Graph, rank: int, size: int, caches: dict) -> tuple[Graph, lis
             elif rank == target:
                 part.node(_exchange("recv", dtype), {**shown, "inputs": [], "outputs": [local(t)],
                                                      "attrs": {"peer": source}})
-    # Only what rank 0 samples counts. The others still have to name something.
-    outputs = {k: local(t) for k, t in data["outputs"].items()} if rank == 0 else {"oi.next_ids": lengths}
+    # Only what rank 0 produces or samples counts. The others still name a placeholder tensor.
+    outputs = (
+        {k: local(t) for k, t in data["outputs"].items()}
+        if rank == 0
+        else {"oi.next_ids" if "oi.next_ids" in data["outputs"] else "oi.seq_lens": lengths}
+    )
 
     used = {info["name"] for info in part.tensors if info["kind"] == "weight"}
     out = Graph({"version": data["version"], "ops": part.ops, "tensors": part.tensors, "nodes": part.nodes,
