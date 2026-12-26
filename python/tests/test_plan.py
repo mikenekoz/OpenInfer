@@ -874,15 +874,16 @@ def test_host_single_dict_and_no_out(tmp_path):
         prog = ServedProgram(parts, _Call(), plan)
         op_ref = prog.audit("never-runs")
         assert side_effects == []  # never ran eagerly!
+        with pytest.raises(TypeError, match="truth value"):
+            bool(op_ref)
         for action in (
             lambda: op_ref.shape,
             lambda: op_ref.dtype,
             lambda: len(op_ref),
             lambda: op_ref[0:1],
             lambda: op_ref.at(0),
-            lambda: bool(op_ref),
             lambda: prog.enc(x=op_ref, tag=0),
-            lambda: prog.lm.generate([1, 2], pos=op_ref),
+            lambda: plan.finalize(prog.lm.generate([1, 2], pos=op_ref)),
         ):
             with pytest.raises(TypeError, match="no 'out' shape specification"):
                 action()
@@ -1262,44 +1263,47 @@ def test_cancellation_preserves_shared_stage_result_of_other_request(tmp_path):
             extra = p.wait("a" if r.tokens[0] == 1 else "b")
             return p.lm.generate(r.tokens, media=s.at(0), extra=extra)
 
-        with _Runs(run, parts) as runs:
-            req_a = FakeRequest([1, 2])
-            req_b = FakeRequest([2, 2])
-            call_a = runs.start(req_a)
-            call_b = runs.start(req_b)
-            assert started_a.wait(timeout=5)
-            assert started_b.wait(timeout=5)
+        try:
+            with _Runs(run, parts) as runs:
+                req_a = FakeRequest([1, 2])
+                req_b = FakeRequest([2, 2])
+                call_a = runs.start(req_a)
+                call_b = runs.start(req_b)
+                assert started_a.wait(timeout=5)
+                assert started_b.wait(timeout=5)
 
-            # Wait until both stage calls have been submitted (sharing the same digest, refcount == 2).
-            deadline = time.monotonic() + 5
-            while len(front.calls) < 2 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            active_before = front.active_handles()
-            assert len(active_before) == 2
-            for vid in active_before:
-                assert front.digest_refcount(vid) == 2
+                # Wait until both stage calls have been submitted (sharing the same digest, refcount == 2).
+                deadline = time.monotonic() + 5
+                while len(front.calls) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                active_before = front.active_handles()
+                assert len(active_before) == 2
+                for vid in active_before:
+                    assert front.digest_refcount(vid) == 2
 
-            # Cancel request A while B is still waiting.
-            call_a.cancel()
-            deadline = time.monotonic() + 5
-            while len(front.active_handles()) > 1 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            # Only A's handle was released; B's handle is still held with refcount == 1!
-            active_after = front.active_handles()
-            assert len(active_after) == 1
-            remaining_vid = next(iter(active_after))
-            assert front.digest_refcount(remaining_vid) == 1
-            assert req_a.generated is None and req_a.failed is None
+                # Cancel request A while B is still waiting.
+                call_a.cancel()
+                deadline = time.monotonic() + 5
+                while len(front.active_handles()) > 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                # Only A's handle was released; B's handle is still held with refcount == 1!
+                active_after = front.active_handles()
+                assert len(active_after) == 1
+                remaining_vid = next(iter(active_after))
+                assert front.digest_refcount(remaining_vid) == 1
+                assert req_a.generated is None and req_a.failed is None
 
-            # Now let B finish: B succeeds with its still-alive handle.
-            release_b.set()
-            assert req_b.done.wait(timeout=5)
-            assert req_b.failed is None and req_b.generated is not None
-            keep_b = req_b.generated[3]
-            assert len(keep_b) == 1 and keep_b[0]._value == remaining_vid
-            assert front.digest_refcount(remaining_vid) == 1
+                # Now let B finish: B succeeds with its still-alive handle.
+                release_b.set()
+                assert req_b.done.wait(timeout=5)
+                assert req_b.failed is None and req_b.generated is not None
+                keep_b = req_b.generated[3]
+                assert len(keep_b) == 1 and keep_b[0]._value == remaining_vid
+                assert front.digest_refcount(remaining_vid) == 1
 
-            # Releasing B's handle brings refcount to 0.
-            keep_b[0].release()
-            assert front.active_handles() == set()
+                # Releasing B's handle brings refcount to 0.
+                keep_b[0].release()
+                assert front.active_handles() == set()
+        finally:
             release_a.set()
+            release_b.set()
