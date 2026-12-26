@@ -22,12 +22,25 @@ VISION = dataclasses.replace(vision.VisionConfig(), max_pixels=MAX_ITEMS * 32 * 
                              video_max_pixels=MAX_ITEMS * 2 * 32 * 32)
 
 
-def run(p, req):
-    if not req.media:
-        return p.lm.generate(req.tokens)
-    x, position_offset = p.prepare(req.tokens, req.media)
-    media = [p.vision(**call.inputs).at(call.first) for call in x.calls]
-    return p.lm.generate(x.tokens, media=media, is_media=x.is_media, position_offset=position_offset)
+def make_run(cfg: vision.VisionConfig, tokenizer, **video_options):
+    layout = vision.prompt_layout(cfg, tokenizer)
+
+    def run(p, req):
+        if not req.media:
+            return oi.generate(p.lm.forward, req.tokens)
+        layout.check(req.tokens, req.media)
+        specs = [vision.probe(cfg, medium, **video_options) for medium in req.media]
+        features = []
+        for medium, spec in zip(req.media, specs):
+            cut = p.decode(medium, spec)
+            features.append([p.vision(patches=cut["patches"][s:e], hw=cut["hw"][s:e])
+                             for s, e in vision.group_items(cfg, spec)])
+        x = layout(req.tokens, specs, features)
+        media = [call.inputs["out"].at(call.first) for call in x.calls]
+        return oi.generate(p.lm.forward, x.tokens, media=media, is_media=x.is_media,
+                           position_offset=vision.position_offset(x))
+
+    return run
 
 
 if __name__ == "__main__":
@@ -40,7 +53,8 @@ if __name__ == "__main__":
     a = ap.parse_args()
     n, apart = len(a.gpus), a.vision_gpu is not None
 
-    prepare = vision.preparation(VISION, oi.Tokenizer(a.checkpoint), fps=2, min_frames=4, max_frames=64)
+    cut, cut_out = vision.cutter(VISION)
+    run = make_run(VISION, oi.Tokenizer(a.checkpoint), fps=2, min_frames=4, max_frames=64)
     text = qwen3_5.Config.from_checkpoint(a.checkpoint)
     stage = oi.Stage(vision.trace(VISION), a.checkpoint, memory=3 << 29, max_items=MAX_ITEMS,
                      ranks=[[n]] if apart else [[0]])
@@ -51,7 +65,7 @@ if __name__ == "__main__":
         max_tokens=256,
         kv=oi.KVManager(state_units=32, checkpoints=oi.StateCheckpoints(per_request=2, spacing=256)))
     raise SystemExit(oi.serve(
-        run, prepare=oi.host(prepare, workers=2), vision=stage, lm=lm,
+        run, decode=oi.host(cut, out=cut_out, workers=2), vision=stage, lm=lm,
         devices=[*a.gpus, a.vision_gpu] if apart else a.gpus,
         port=a.port, served_model_name="Qwen/Qwen3.5-4B",
         sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20},

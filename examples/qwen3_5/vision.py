@@ -8,6 +8,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 
@@ -41,6 +42,10 @@ class VisionConfig:
     max_pixels: int = 16777216
     video_min_pixels: int = 4096  # of all frames of a video together
     video_max_pixels: int = 25165824
+
+    @property
+    def side(self) -> int:
+        return self.patch * self.merge
 
     @property
     def per_item(self) -> int:
@@ -127,47 +132,193 @@ def trace(cfg: VisionConfig = VisionConfig(), debug: bool = False) -> oi.Graph:
 
 
 # ---------------------------------------------------------------------------
-# on the CPU
+# metadata probing, CPU patch-cutting, prompt layout and mRoPE positions
+
+
+def probe(cfg: VisionConfig, medium: oi.Medium, **video_options) -> oi.media.ImageSpec | oi.media.VideoSpec:
+    """Read `medium`'s header and packet timestamps without decoding pixels."""
+    if medium.kind == "image":
+        return oi.media.probe_image(medium, multiple=cfg.side, min_pixels=cfg.min_pixels, max_pixels=cfg.max_pixels)
+    if medium.kind == "video":
+        return oi.media.probe_video(medium, multiple=cfg.side, min_pixels=cfg.video_min_pixels,
+                                    max_pixels=cfg.video_max_pixels, group=cfg.frames, **video_options)
+    raise ValueError(f"unsupported medium kind {medium.kind!r}")
+
+
+def group_items(cfg: VisionConfig, spec: oi.media.ImageSpec | oi.media.VideoSpec) -> list[tuple[int, int]]:
+    """`(start, end)` item slices of `spec` for the vision stage: one for an image, one per frame group for a video."""
+    side = cfg.side
+    if spec.size[0] % side or spec.size[1] % side:
+        raise ValueError(f"{spec.size[1]} x {spec.size[0]} pixels are not whole items of {side} x {side}")
+    per_group = (spec.size[0] // side) * (spec.size[1] // side)
+    groups = 1 if isinstance(spec, oi.media.ImageSpec) else len(spec.groups)
+    return [(i * per_group, (i + 1) * per_group) for i in range(groups)]
+
+
+def cutter(cfg: VisionConfig):
+    """`(cut, out)` for `oi.host(cut, out=out)`: decode a medium once on the CPU and cut its groups into items."""
+    def out(medium: oi.Medium, spec: oi.media.ImageSpec | oi.media.VideoSpec) -> dict[str, oi.Input]:
+        if medium.kind != spec.kind:
+            raise ValueError(f"expected {spec.kind}, got {medium.kind}")
+        if isinstance(spec, oi.media.VideoSpec) and spec.group != cfg.frames:
+            raise ValueError(f"expected video group of {cfg.frames} frames, got {spec.group}")
+        items = int(group_items(cfg, spec)[-1][1])
+        return {
+            "patches": oi.Input([items, int(cfg.per_item), int(cfg.patch_values)], BF16),
+            "hw": oi.Input([items, int(cfg.per_item), 2], I32),
+        }
+
+    def cut(medium: oi.Medium, spec: oi.media.ImageSpec | oi.media.VideoSpec) -> dict[str, np.ndarray]:
+        expected = out(medium, spec)
+        if isinstance(spec, oi.media.ImageSpec):
+            pixels = oi.media.decode_image(medium, spec)
+            patches, hw = oi.media.patches(np.stack([pixels] * cfg.frames), cfg.patch, merge=cfg.merge)
+        else:
+            clip = oi.media.decode_video(medium, spec)
+            parts = [oi.media.patches(frames, cfg.patch, merge=cfg.merge) for frames, _ in clip.groups()]
+            patches = np.concatenate([p for p, _ in parts], axis=0)
+            hw = np.concatenate([w for _, w in parts], axis=0)
+        if list(patches.shape) != expected["patches"].shape or list(hw.shape) != expected["hw"].shape:
+            raise ValueError("cut patches shape does not match its planned shape")
+        return {"patches": patches, "hw": hw}
+
+    return cut, out
+
+
+def video_timestamp(seconds: float) -> str:
+    """The timestamp header Qwen3.5 places before each video frame group."""
+    return f"<{seconds:.1f} seconds>"
+
+
+def unwrap_video_tokens(tokens: list[int], start: int, pad: int, end: int) -> list[int]:
+    """Strip the chat template's `<|vision_start|><|video_pad|><|vision_end|>` around each video placeholder
+    so each video group supplies its own wrapper while images keep theirs."""
+    if pad not in tokens:
+        return list(tokens)
+    prompt = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] == start and tokens[i: i + 3] == [start, pad, end]:
+            prompt.append(pad)
+            i += 3
+        else:
+            prompt.append(tokens[i])
+            i += 1
+    return prompt
+
+
+class _PlannedMedium(NamedTuple):
+    kind: str
+    spec: oi.media.ImageSpec | oi.media.VideoSpec
+    outputs: list
+
+
+def _output_grid(size: tuple[int, int], side: int, rows_out: int) -> tuple[int, int]:
+    if rows_out < 1:
+        raise ValueError(f"vision output must have positive rows, got {rows_out}")
+    h, w = size[0] // side, size[1] // side
+    if h * w == rows_out:
+        return (h, w)
+    if (h * w) % rows_out == 0:
+        scale = math.isqrt((h * w) // rows_out)
+        if scale * scale * rows_out == h * w and h % scale == 0 and w % scale == 0:
+            return (h // scale, w // scale)
+    return (1, rows_out)
+
+
+def _unpack_output(item) -> tuple[dict, int]:
+    if isinstance(item, int):
+        return {}, item
+    if isinstance(item, dict) and "patches" in item:
+        return item, int(item["patches"].shape[0])
+    return {"out": item}, int(item.shape[0])
+
+
+class PromptLayout:
+    """Lays a Qwen3.5 prompt out from probed sampling plans and the vision stage's output dimensions."""
+
+    def __init__(self, cfg: VisionConfig, tokenizer):
+        self.cfg = cfg
+        side = cfg.side
+        tokens = {mark: tokenizer.encode(mark)
+                  for mark in ("<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>")}
+        for mark, ids in tokens.items():
+            if len(ids) != 1:
+                raise ValueError(f"{mark!r} is not one token but {len(ids)}")
+        self._start = tokens["<|vision_start|>"][0]
+        self._end = tokens["<|vision_end|>"][0]
+        self._video_pad = tokens["<|video_pad|>"][0]
+
+        def on_image(planned: _PlannedMedium):
+            if len(planned.outputs) != 1:
+                raise ValueError(f"an image takes 1 vision call, got {len(planned.outputs)}")
+            inputs, rows = _unpack_output(planned.outputs[0])
+            yield oi.media.Call(_output_grid(planned.spec.size, side, rows), inputs)
+
+        def on_video(planned: _PlannedMedium):
+            seconds = planned.spec.group_seconds()
+            if len(planned.outputs) != len(seconds):
+                raise ValueError(f"video has {len(seconds)} groups, got {len(planned.outputs)} vision outputs")
+            for item, sec in zip(planned.outputs, seconds):
+                inputs, rows = _unpack_output(item)
+                yield f"{video_timestamp(sec)}<|vision_start|>"
+                yield oi.media.Call(_output_grid(planned.spec.size, side, rows), inputs)
+                yield "<|vision_end|>"
+
+        self._prompt = oi.media.Prompt(tokenizer, image=("<|image_pad|>", on_image),
+                                       video=("<|video_pad|>", on_video))
+
+    def unwrap(self, tokens: list[int]) -> list[int]:
+        return unwrap_video_tokens(tokens, self._start, self._video_pad, self._end)
+
+    def check(self, tokens: list[int], media) -> None:
+        self._prompt.check(self.unwrap(tokens), media)
+
+    def __call__(self, tokens: list[int], specs, features=None) -> oi.media.Layout:
+        if features is None:
+            features = [[e - s for s, e in group_items(self.cfg, spec)] for spec in specs]
+        if len(specs) != len(features):
+            raise ValueError(f"{len(specs)} media specs, got {len(features)} feature lists")
+        planned = [_PlannedMedium(spec.kind, spec, list(group)) for spec, group in zip(specs, features)]
+        return self._prompt(self.unwrap(tokens), planned)
+
+
+def prompt_layout(cfg: VisionConfig, tokenizer) -> PromptLayout:
+    """Create a `PromptLayout` that arranges timestamps and visual placeholders without decoding pixels."""
+    return PromptLayout(cfg, tokenizer)
 
 
 def preparation(cfg: VisionConfig, tokenizer: oi.Tokenizer, **video_options):
-    """The function that lays a request's prompt out around its images and videos and says what to encode, and
-    where the tokens are on the text model's three position axes (its input `position_offset`)."""
-    side = cfg.patch * cfg.merge
+    """Direct CPU helper: decode, cut patches, lay out a prompt and compute `position_offset`."""
+    side = cfg.side
+    layout = PromptLayout(cfg, tokenizer)
 
     def encode(frames):
         patches, hw = oi.media.patches(frames, cfg.patch, merge=cfg.merge)
-        return oi.media.Call((frames.shape[1] // side, frames.shape[2] // side), {"patches": patches, "hw": hw})
-
-    def image(data):
-        pixels = oi.media.read_image(data, multiple=side, min_pixels=cfg.min_pixels, max_pixels=cfg.max_pixels)
-        yield encode(np.stack([pixels] * cfg.frames))
-
-    def video(data):
-        clip = oi.media.read_video(data, multiple=side, min_pixels=cfg.video_min_pixels,
-                                   max_pixels=cfg.video_max_pixels, group=cfg.frames, **video_options)
-        for frames, seconds in clip.groups():
-            yield f"<{seconds:.1f} seconds><|vision_start|>"
-            yield encode(frames)
-            yield "<|vision_end|>"
-
-    layout = oi.media.Prompt(tokenizer, image=("<|image_pad|>", image), video=("<|video_pad|>", video))
-    start, pad, end = (tokenizer.encode(mark)[0] for mark in ("<|vision_start|>", "<|video_pad|>", "<|vision_end|>"))
+        return {"patches": patches, "hw": hw}
 
     def prepare(tokens, media):
-        # Each video group supplies its own wrapper. Images keep the chat template's wrapper.
-        if pad in tokens:
-            prompt = []
-            i = 0
-            while i < len(tokens):
-                if tokens[i] == start and tokens[i:i + 3] == [start, pad, end]:
-                    prompt.append(pad)
-                    i += 3
-                else:
-                    prompt.append(tokens[i])
-                    i += 1
-            tokens = prompt
-        x = layout(tokens, media)
+        layout.check(tokens, media)
+        specs, outputs = [], []
+        for medium in media:
+            if medium.kind == "image":
+                pixels = oi.media.read_image(medium.data, multiple=side, min_pixels=cfg.min_pixels,
+                                             max_pixels=cfg.max_pixels)
+                specs.append(oi.media.ImageSpec(size=pixels.shape[:2]))
+                outputs.append([encode(np.stack([pixels] * cfg.frames))])
+            else:
+                clip = oi.media.read_video(medium.data, multiple=side, min_pixels=cfg.video_min_pixels,
+                                           max_pixels=cfg.video_max_pixels, group=cfg.frames, **video_options)
+                groups = list(clip.groups())
+                room = len(clip.frames)
+                specs.append(oi.media.VideoSpec(
+                    size=clip.frames.shape[1:3], turns=0, indices=tuple(range(room)),
+                    seconds=tuple(float(s) for s in clip.seconds),
+                    groups=tuple((i, i + clip.group) for i in range(0, room, clip.group)),
+                    group=clip.group, total=room,
+                ))
+                outputs.append([encode(frames) for frames, _ in groups])
+        x = layout(tokens, specs, outputs)
         return x, position_offset(x)
 
     return prepare
