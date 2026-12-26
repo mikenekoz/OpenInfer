@@ -1,5 +1,7 @@
 # 前缀缓存在服务链路上的测试结论与待解决问题
 
+> 历史实验记录。文中设计章节对应 `git show 452c9ed:docs/design.md`，当前检查点机制见[状态检查点](state-checkpoints.md)。
+
 2026-12-12，Qwen3.5-35B-A3B，RTX PRO 6000，`examples/qwen3_5/check_prefix_serving.py` 经 HTTP 测试正在运行的服务（greedy，前缀缓存开启）。
 
 ## 1. 测了什么

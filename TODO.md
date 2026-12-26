@@ -2,7 +2,7 @@
 
 以后要支持的功能和已知的缺口。做完就勾掉，设计有变就改这里。
 
-- 阶段划分（M0–M4）见 [docs/design.md](docs/design.md) 第 9 节，Stage 的完整设计见 [docs/stages.md](docs/stages.md)，这里不重复细节。
+- 本轮范围以[产品形态](docs/product.md)和[实施方案](docs/plan.md)为准。下面保留历史进度和候选需求，旧里程碑见 `git show 452c9ed:docs/design.md` 第 9 节。
 - 标「建议」的做法还没有最终确认。
 
 ## 1. Stage：用户摆放计算，框架管理资源
@@ -59,9 +59,9 @@
 
 ## 5. 文档
 
-- [x] `docs/design.md` 按 `docs/stages.md` 第 8 节修改；7.5.5 过时的“还没做”已更正。
+- [x] 整理[现有架构](docs/design.md)和[程序与 Stage](docs/stages.md)，区分已实现行为与产品目标。
 - [ ] `docs/stages.md` 补上 8 卡 PD 分离部署的完整示例，以及“哪个 rank 执行哪些算子、什么时候需要通信算子”的说明。
 
 ## 更远
 
-M2 的跨机传输、M3 的分层缓存、M4 的规模化，以及多机的单控制器（`docs/design.md` 7.12），到时再拆成条目。
+跨机传输、分层缓存、规模化部署和多机单控制器，到时再拆成条目。
