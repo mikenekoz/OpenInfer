@@ -7,16 +7,22 @@ use super::*;
 /// An op-free model with a state group and a paged group, and only the required engine parameters.
 fn archive() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "model": {
-            "graph": {
-                "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 0},
-                "tensors": [
-                    {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
-                    {"id": 1, "kind": "input", "name": "oi.cache.state.ckpt_slots", "shape": ["T"], "dtype": "i32"},
-                    {"id": 2, "kind": "input", "name": "oi.cache.kv.block_table", "shape": ["B", 4], "dtype": "i32"},
-                ],
-            },
+            "entries": [{
+                "name": "forward",
+                "graph": {
+                    "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 0},
+                    "tensors": [
+                        {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+                        {"id": 1, "kind": "input", "name": "oi.cache.state.ckpt_slots", "shape": ["T"], "dtype": "i32"},
+                        {"id": 2, "kind": "input", "name": "oi.cache.kv.block_table", "shape": ["B", 4], "dtype": "i32"},
+                    ],
+                },
+                "chunkable": true,
+                "positions": "append",
+                "args": [],
+            }],
             "cache": {"version": 1, "base_block_size": 4, "groups": [
                 {"name": "state", "kind": "state", "checkpoint_align": 4,
                  "entries": [{"name": "s", "parts": [{"name": "s", "shape": [1], "dtype": "i32"}]}]},
@@ -83,10 +89,10 @@ fn given_parameters_are_kept() {
 
 #[test]
 fn the_version_is_checked_before_anything_else() {
-    assert_eq!(
-        resolve(r#"{"version": 2, "new_field": 0}"#).unwrap_err().to_string(),
-        "version: archive version 2 is not supported (expected 1)"
-    );
+    let old = resolve(r#"{"version": 1, "model": {"graph": {}}}"#).unwrap_err().to_string();
+    assert!(old.starts_with("version: archive version 1 is not supported (expected 2)"), "{old}");
+    let future = resolve(r#"{"version": 3, "new_field": 0}"#).unwrap_err().to_string();
+    assert!(future.starts_with("version: archive version 3 is not supported (expected 2)"), "{future}");
     assert!(resolve("{}").unwrap_err().to_string().starts_with("version: missing"));
     assert!(resolve("not json").is_err());
 }
@@ -123,14 +129,14 @@ fn limits_are_checked() {
 
 #[test]
 fn the_graph_must_fit_the_engine() {
-    let tensor = "/model/graph/tensors";
+    let tensor = "/model/entries/0/graph/tensors";
     assert_eq!(
         error_with("/engine/max_seq_len", json!(17)),
         r#"engine.kv: group "kv": 4 blocks of 4 tokens cannot hold 17 tokens"#
     );
     assert_eq!(
         error_with(&format!("{tensor}/1/shape"), json!(["B"])),
-        r#"model.graph: "oi.cache.state.ckpt_slots" must be i32 with symbolic shape [T]"#
+        r#"model.entries[0].graph: "oi.cache.state.ckpt_slots" must be i32 with symbolic shape [T]"#
     );
     assert_eq!(
         error_with(&format!("{tensor}/1/name"), json!("oi.positions")),
@@ -140,7 +146,8 @@ fn the_graph_must_fit_the_engine() {
         error_with(&format!("{tensor}/2/name"), json!("oi.positions")),
         r#"engine.kv: the graph has no block table for group "kv""#
     );
-    assert!(error_with(&format!("{tensor}/2/name"), json!("mine")).starts_with("model.graph: graph input \"mine\""));
+    let e = error_with(&format!("{tensor}/2/name"), json!("mine"));
+    assert!(e.starts_with("model.entries[0].graph: graph input \"mine\""), "{e}");
     assert!(error_with("/model/cache/version", json!(9)).starts_with("model.cache: "));
     assert!(error_with("/model/manifest/version", json!(9)).starts_with("model.manifest: "));
 }
@@ -149,4 +156,249 @@ fn the_graph_must_fit_the_engine() {
 fn the_trace_spec_is_checked() {
     let e = error_with("/trace", json!({"path": "t.json", "steps": [0, 0]}));
     assert!(e.starts_with("trace: ") && e.contains("count"), "{e}");
+}
+
+#[test]
+fn multi_entry_archive_supports_non_sampling_and_reuse_entries() {
+    let mut a = archive();
+    a["model"]["entries"] = json!([
+        {
+            "name": "read",
+            "graph": {
+                "version": 2, "ops": [], "nodes": [], "outputs": {"output": 1},
+                "tensors": [
+                    {"id": 0, "kind": "input", "name": "oi.cache.kv.block_table", "shape": ["B", 4], "dtype": "i32"},
+                    {"id": 1, "kind": "input", "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+                ],
+            },
+            "chunkable": true,
+            "positions": "append",
+            "args": [],
+        },
+        {
+            "name": "refine",
+            "graph": {
+                "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 0},
+                "tensors": [
+                    {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+                    {"id": 1, "kind": "input", "name": "oi.cache.state.ckpt_slots", "shape": ["T"], "dtype": "i32"},
+                    {"id": 2, "kind": "input", "name": "hidden", "shape": ["T", 8], "dtype": "bf16", "default": 0},
+                ],
+            },
+            "chunkable": false,
+            "positions": "reuse",
+            "args": ["hidden"],
+        },
+        {
+            "name": "advance",
+            "graph": {
+                "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 0},
+                "tensors": [
+                    {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+                ],
+            },
+            "chunkable": true,
+            "positions": "append",
+            "args": [],
+        },
+    ]);
+    let resolved = resolve(&a.to_string()).unwrap();
+    assert_eq!(resolved.model.entries.len(), 3);
+    assert_eq!(resolved.model.graphs().count(), 3);
+    assert_eq!(resolved.model.entries[0].name, "read");
+    assert!(!resolved.model.entries[0].samples());
+    assert!(resolved.model.entries[0].chunkable);
+    assert_eq!(resolved.model.entries[0].positions, Positions::Append);
+    assert_eq!(resolved.model.entries[1].name, "refine");
+    assert!(resolved.model.entries[1].samples());
+    assert!(!resolved.model.entries[1].chunkable);
+    assert_eq!(resolved.model.entries[1].positions, Positions::Reuse);
+    assert_eq!(resolved.model.entries[1].args, ["hidden"]);
+    assert_eq!(resolved.model.entries[2].name, "advance");
+    assert!(resolved.model.entries[2].samples());
+}
+
+#[test]
+fn invalid_entries_are_rejected() {
+    assert_eq!(error_with("/model/entries", json!([])), "model.entries: must have at least one entry");
+    assert_eq!(error_with("/model/entries/0/name", json!("")), "model.entries[0].name: entry name must not be empty");
+    let e = error_with("/model/entries/0/positions", json!("rewind"));
+    assert!(e.starts_with("model.entries[0].positions:"), "{e}");
+
+    // duplicate names
+    let mut a = archive();
+    let entry = a["model"]["entries"][0].clone();
+    a["model"]["entries"].as_array_mut().unwrap().push(entry);
+    assert_eq!(
+        resolve(&a.to_string()).unwrap_err().to_string(),
+        r#"model.entries[1].name: duplicate entry name "forward""#
+    );
+
+    // no sampling entry
+    let mut a = archive();
+    a["model"]["entries"][0]["graph"]["outputs"] = json!({"output": 1});
+    assert!(resolve(&a.to_string()).unwrap_err().to_string().contains("at least one sampling entry"));
+
+    // non-sampling entry with wrong output name, extra output, wrong shape, or strided view
+    let non_sampling = |outputs: Value, extra_tensors: Vec<Value>| {
+        let mut a = archive();
+        let mut tensors = vec![
+            json!({"id": 0, "kind": "input", "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"}),
+            json!({"id": 1, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}),
+        ];
+        tensors.extend(extra_tensors);
+        a["model"]["entries"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "name": "read",
+                "graph": {"version": 2, "ops": [], "nodes": [], "tensors": tensors, "outputs": outputs},
+                "chunkable": true,
+                "positions": "append",
+                "args": [],
+            }),
+        );
+        resolve(&a.to_string()).unwrap_err().to_string()
+    };
+    assert!(non_sampling(json!({"h": 0}), vec![]).contains("\"output\""));
+    assert!(non_sampling(json!({"output": 0, "extra": 0}), vec![]).contains("only \"output\""));
+    assert!(non_sampling(json!({"output": 1}), vec![]).contains("[T, ...]"));
+    let strided = non_sampling(
+        json!({"output": 3}),
+        vec![
+            json!({"id": 2, "kind": "input", "name": "x", "shape": ["T", 4], "dtype": "i32", "default": 0}),
+            json!({"id": 3, "kind": "view", "of": 2, "offset": 0, "shape": ["T", 2], "strides": [4, 1], "dtype": "i32"}),
+        ],
+    );
+    assert!(strided.contains("strided view"), "{strided}");
+
+    // mismatched sampling capabilities across sampling entries
+    let mut a = archive();
+    a["model"]["entries"].as_array_mut().unwrap().push(json!({
+        "name": "sample",
+        "graph": {
+            "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 2},
+            "tensors": [
+                {"id": 0, "kind": "input", "name": "oi.sample.temperature", "shape": ["B"], "dtype": "f32"},
+                {"id": 1, "kind": "input", "name": "oi.sample.top_p", "shape": ["B"], "dtype": "f32"},
+                {"id": 2, "kind": "input", "name": "oi.sample.top_k", "shape": ["B"], "dtype": "i32"},
+                {"id": 3, "kind": "input", "name": "oi.sample.min_p", "shape": ["B"], "dtype": "f32"},
+                {"id": 4, "kind": "input", "name": "oi.sample.seed", "shape": ["B"], "dtype": "i64"},
+            ],
+        },
+        "chunkable": true,
+        "positions": "append",
+        "args": [],
+    }));
+    assert_eq!(
+        resolve(&a.to_string()).unwrap_err().to_string(),
+        "model.entries[1]: samples in another way than model.entries[0]"
+    );
+
+    // conflicting inputs or weights across entries
+    let mut a = archive();
+    a["model"]["entries"][0]["graph"]["tensors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": 3, "kind": "input", "name": "x", "shape": ["T"], "dtype": "i32", "default": 0}));
+    a["model"]["entries"].as_array_mut().unwrap().push(json!({
+        "name": "other",
+        "graph": {
+            "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 0},
+            "tensors": [
+                {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+                {"id": 1, "kind": "input", "name": "x", "shape": ["T", 2], "dtype": "i32", "default": 0},
+            ],
+        },
+        "chunkable": true,
+        "positions": "append",
+        "args": [],
+    }));
+    assert_eq!(
+        resolve(&a.to_string()).unwrap_err().to_string(),
+        r#"model.entries[1]: input "x" is another one in model.entries[0]"#
+    );
+
+    let mut a = archive();
+    a["model"]["entries"][0]["graph"]["tensors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": 3, "kind": "weight", "name": "w", "shape": [4], "dtype": "f32"}));
+    a["model"]["entries"].as_array_mut().unwrap().push(json!({
+        "name": "other",
+        "graph": {
+            "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 0},
+            "tensors": [
+                {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+                {"id": 1, "kind": "weight", "name": "w", "shape": [8], "dtype": "f32"},
+            ],
+        },
+        "chunkable": true,
+        "positions": "append",
+        "args": [],
+    }));
+    assert_eq!(
+        resolve(&a.to_string()).unwrap_err().to_string(),
+        r#"model.entries[1]: weight "w" is another one in model.entries[0]"#
+    );
+
+    // invalid args
+    assert!(error_with("/model/entries/0/args", json!([""])).contains("must not be empty"));
+    assert!(error_with("/model/entries/0/args", json!(["oi.token_ids"])).contains("oi."));
+    assert!(error_with("/model/entries/0/args", json!(["missing"])).contains("is not an input"));
+    let mut a = archive();
+    a["model"]["entries"][0]["graph"]["tensors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": 3, "kind": "input", "name": "h", "shape": ["B", 4], "dtype": "f32", "default": 0}));
+    a["model"]["entries"][0]["args"] = json!(["h"]);
+    assert!(resolve(&a.to_string()).unwrap_err().to_string().contains("[T, ...]"));
+}
+
+#[test]
+fn check_ranks_validates_entry_table_and_comm_order() {
+    let table = GroupTable::new(2, [("tp".into(), vec![vec![0, 1]])].into()).unwrap();
+    let comm_op = json!({
+        "name": "reduce", "source": "x.cu", "inputs": ["i32"], "outputs": ["i32"], "attrs": [], "comm": true
+    });
+    let two_entry = || {
+        let mut a = archive();
+        a["model"]["entries"].as_array_mut().unwrap().push(json!({
+            "name": "second",
+            "graph": {
+                "version": 2, "ops": [comm_op],
+                "tensors": [
+                    {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+                    {"id": 1, "kind": "activation", "shape": ["B"], "dtype": "i32"},
+                ],
+                "nodes": [{"op": 0, "inputs": [0], "outputs": [1], "comm": "tp"}],
+                "outputs": {"oi.next_ids": 1},
+            },
+            "chunkable": false,
+            "positions": "reuse",
+            "args": [],
+        }));
+        a
+    };
+    let check = |mutate: &dyn Fn(&mut Value)| {
+        let r0 = resolve(&two_entry().to_string()).unwrap();
+        let mut other = two_entry();
+        mutate(&mut other);
+        let r1 = resolve(&other.to_string()).unwrap();
+        check_ranks(&[&r0, &r1], &table)
+    };
+    check(&|_| {}).unwrap();
+    let err = check(&|a| a["model"]["entries"].as_array_mut().unwrap().truncate(1)).unwrap_err();
+    assert!(err.contains("same entries"), "{err}");
+    let err = check(&|a| a["model"]["entries"][1]["name"] = json!("renamed")).unwrap_err();
+    assert!(err.contains("entry 1"), "{err}");
+    let err = check(&|a| a["model"]["entries"][1]["chunkable"] = json!(true)).unwrap_err();
+    assert!(err.contains("different metadata"), "{err}");
+    // rank 1 skips the collective in entry 1
+    let err = check(&|a| {
+        a["model"]["entries"][1]["graph"]["nodes"] = json!([]);
+        a["model"]["entries"][1]["graph"]["tensors"].as_array_mut().unwrap().truncate(1);
+        a["model"]["entries"][1]["graph"]["outputs"] = json!({"oi.next_ids": 0});
+    })
+    .unwrap_err();
+    assert!(err.contains("entry \"second\"") && err.contains("wait for each other"), "{err}");
 }

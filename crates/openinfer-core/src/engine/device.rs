@@ -35,6 +35,7 @@ use crate::trace::GpuDetail;
 /// Passes a step on to other ranks.
 pub type Tell = Box<dyn FnMut(&Lowered) -> Result<(), EngineError>>;
 
+const OUTPUT: &str = "output";
 const LOGPROBS: &str = "oi.logprobs";
 const TOP_IDS: &str = "oi.top_logprobs.ids";
 const TOP_VALUES: &str = "oi.top_logprobs.values";
@@ -250,9 +251,9 @@ struct GpuClock {
 }
 
 pub struct ExecutorDevice {
-    main: Runner,
-    /// Runs the steps in which some row has more than one token, if the model has a graph for them.
-    prefill: Option<Runner>,
+    runners: Vec<Runner>,
+    /// Index of the first sampling entry in `runners`.
+    first_sampling: usize,
     /// Tells the engine's other ranks what to run.
     others: Option<Tell>,
     capabilities: DeviceCapabilities,
@@ -267,20 +268,22 @@ pub struct ExecutorDevice {
     steps: u64,
     /// Step, or the layer / op detail prepared at startup.
     gpu_timing: GpuDetail,
-    detail: Option<DetailPlan>,
     /// `gpu.graph B=<b>` sites, by `b`.
     graph_sites: Vec<Option<&'static Site>>,
 }
 
-/// A graph's executor, and what goes in and out by name.
+/// An entry graph's executor, and what goes in and out by name.
 struct Runner {
     exec: Executor,
     input_names: Vec<String>,
     debug_outputs: Vec<(String, DType)>,
+    /// Whether this entry produces sampled token ids (`oi.next_ids`).
+    samples: bool,
+    detail: Option<DetailPlan>,
 }
 
 impl Runner {
-    fn new(exec: Executor) -> Self {
+    fn new(exec: Executor, samples: bool, detail: Option<DetailPlan>) -> Self {
         let graph = exec.graph();
         let input_names = graph.inputs().map(|(name, _)| name.to_owned()).collect();
         let debug_outputs = graph
@@ -289,43 +292,80 @@ impl Runner {
             .filter(|(name, _)| !matches!(name.as_str(), NEXT_IDS | LOGPROBS | TOP_IDS | TOP_VALUES))
             .map(|(name, &id)| (name.clone(), graph.tensors()[id].dtype))
             .collect();
-        Self { exec, input_names, debug_outputs }
+        Self { exec, input_names, debug_outputs, samples, detail }
     }
 }
 
 impl ExecutorDevice {
-    /// `exec`'s graph must output `oi.next_ids` and take only the framework's inputs and the model's
-    /// own. `tracer` is the engine's. `gpu_timing` is the GPU detail prepared (at least `Step`); layer or op
-    /// detail needs `exec` built with the matching [`detail_groups`].
-    ///
-    /// `prefill`: another executor of the model, on the same weights and caches, for the steps in
-    /// which some row has more than one token. Its steps are timed as a whole.
-    pub fn new(
-        exec: Executor,
-        prefill: Option<Executor>,
-        tracer: Tracer,
-        gpu_timing: GpuDetail,
-    ) -> Result<Self, EngineError> {
-        let graph = exec.graph();
+    /// `executors` are the model's entries in entry order (at least one, and at least one
+    /// sampling entry). Every sampling entry must agree on its sampling and logprob capabilities;
+    /// non-sampling entries return a single dense tensor named `"output"` of shape `[T, ...]`.
+    /// `tracer` is the engine's. `gpu_timing` is the GPU detail prepared (at least `Step`); layer
+    /// or op detail needs every executor built with its matching [`detail_groups`].
+    pub fn new(executors: Vec<Executor>, tracer: Tracer, gpu_timing: GpuDetail) -> Result<Self, EngineError> {
+        if executors.is_empty() {
+            return Err(EngineError::Config("an engine needs at least one entry".into()));
+        }
         let gpu_timing = gpu_timing.max(GpuDetail::Step);
-        // the stamps are read by group, so the executor's groups must be exactly this detail's
-        if gpu_timing >= GpuDetail::Layer && exec.detail_groups() != detail_groups(graph, gpu_timing).as_deref() {
-            return Err(EngineError::Config(format!(
-                "GPU detail {gpu_timing:?} needs an executor built with its detail_groups"
-            )));
-        }
-        let detail = (gpu_timing >= GpuDetail::Layer).then(|| DetailPlan::new(graph, gpu_timing, &tracer));
-        let capabilities = check_graph(graph)?;
-        let mut model_inputs = ModelInput::of_graph(graph);
-        for input in prefill.iter().flat_map(|p| ModelInput::of_graph(p.graph())) {
-            if !model_inputs.contains(&input) {
-                model_inputs.push(input);
+        let mut runners = Vec::with_capacity(executors.len());
+        let mut capabilities: Option<DeviceCapabilities> = None;
+        let mut first_sampling: Option<usize> = None;
+        let mut model_inputs: Vec<ModelInput> = Vec::new();
+        let mut seen_inputs: BTreeMap<String, (usize, TensorId)> = BTreeMap::new();
+
+        for (i, exec) in executors.into_iter().enumerate() {
+            let graph = exec.graph();
+            // the stamps are read by group, so each executor's groups must be exactly this detail's
+            if gpu_timing >= GpuDetail::Layer && exec.detail_groups() != detail_groups(graph, gpu_timing).as_deref() {
+                return Err(EngineError::Config(format!(
+                    "entry {i}: GPU detail {gpu_timing:?} needs an executor built with its detail_groups"
+                )));
             }
+            let detail = (gpu_timing >= GpuDetail::Layer).then(|| DetailPlan::new(graph, gpu_timing, &tracer));
+            let caps = check_graph(graph)?;
+            let samples = caps.is_some();
+            if let Some(caps) = caps {
+                match capabilities {
+                    None => {
+                        capabilities = Some(caps);
+                        first_sampling = Some(i);
+                    }
+                    Some(first) if first != caps => {
+                        return Err(EngineError::Config(format!(
+                            "entry {i} samples in another way than entry {}",
+                            first_sampling.expect("set with capabilities")
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (name, id) in graph.inputs() {
+                let t = &graph.tensors()[id];
+                if let Some(&(prev, prev_id)) = seen_inputs.get(name) {
+                    let prev_t = &runners[prev].exec.graph().tensors()[prev_id];
+                    if (&t.shape, t.dtype, &t.kind) != (&prev_t.shape, prev_t.dtype, &prev_t.kind) {
+                        return Err(EngineError::Config(format!(
+                            "entry {i}: input {name:?} does not match entry {prev}"
+                        )));
+                    }
+                } else {
+                    seen_inputs.insert(name.to_owned(), (i, id));
+                }
+            }
+            for input in ModelInput::of_graph(graph) {
+                if !model_inputs.iter().any(|m| m.name == input.name) {
+                    model_inputs.push(input);
+                }
+            }
+            runners.push(Runner::new(exec, samples, detail));
         }
+        let (Some(capabilities), Some(first_sampling)) = (capabilities, first_sampling) else {
+            return Err(EngineError::Config("an engine needs at least one sampling entry".into()));
+        };
         let gpu_track = tracer.tag("gpu stream 0");
         Ok(Self {
-            main: Runner::new(exec),
-            prefill: prefill.map(Runner::new),
+            runners,
+            first_sampling,
             others: None,
             capabilities,
             model_inputs,
@@ -335,29 +375,35 @@ impl ExecutorDevice {
             clock: None,
             steps: 0,
             gpu_timing,
-            detail,
             graph_sites: Vec::new(),
         })
     }
 
-    /// The one that runs decode steps, and all others too unless the model has a graph for them.
+    /// The first sampling entry's executor.
     pub fn executor(&self) -> &Executor {
-        &self.main.exec
+        &self.runners[self.first_sampling].exec
     }
 
-    /// How many steps ran each way, whichever executor ran them.
+    /// Every entry's executor, in entry order.
+    pub fn executors(&self) -> impl Iterator<Item = &Executor> {
+        self.runners.iter().map(|r| &r.exec)
+    }
+
+    /// How many steps ran each way, across every entry's executor.
     pub fn stats(&self) -> ExecStats {
-        let mut stats = self.main.exec.stats();
-        if let Some(p) = &self.prefill {
-            let more = p.exec.stats();
+        let mut stats = ExecStats::default();
+        for runner in &self.runners {
+            let more = runner.exec.stats();
             stats.graph_steps += more.graph_steps;
             stats.eager_steps += more.eager_steps;
         }
         stats
     }
 
-    fn runners(&self) -> impl Iterator<Item = &Runner> {
-        std::iter::once(&self.main).chain(&self.prefill)
+    fn runner(&self, entry: usize) -> Result<&Runner, EngineError> {
+        self.runners.get(entry).ok_or_else(|| {
+            EngineError::Device(format!("entry {entry} is out of range ({} entries)", self.runners.len()))
+        })
     }
 
     /// Have `tell` called with every step right before it runs here, to have the engine's other ranks
@@ -373,9 +419,10 @@ impl ExecutorDevice {
         if !step.inputs.iter().any(|(_, v)| copies(v)) {
             return Ok(Cow::Borrowed(step));
         }
+        let runner = self.runner(step.entry)?;
         let err = |e: &dyn std::fmt::Display| EngineError::Device(e.to_string());
         // what fills the values is queued on the stream
-        self.main.exec.stream().synchronize().map_err(|e| err(&e))?;
+        runner.exec.stream().synchronize().map_err(|e| err(&e))?;
         let mut step = step.clone();
         for (name, value) in &mut step.inputs {
             let HostInput::Own(content) = value else { continue };
@@ -386,15 +433,35 @@ impl ExecutorDevice {
                 Base::Bytes(bytes) => bytes,
                 Base::Byte(byte) => {
                     let of = |r: &'_ Runner| r.exec.graph().inputs().find(|(n, _)| n == name).map(|(_, id)| id);
-                    let (runner, id) = self.runners().find_map(|r| Some((r, of(r)?))).expect("an input of the model");
-                    let t = &runner.exec.graph().tensors()[id];
+                    let (owner, id) = of(runner)
+                        .map(|id| (runner, id))
+                        .or_else(|| self.runners.iter().find_map(|r| Some((r, of(r)?))))
+                        .ok_or_else(|| EngineError::Device(format!("unknown model input {name:?}")))?;
+                    let t = &owner.exec.graph().tensors()[id];
                     let dims = t.shape.iter().map(|d| d.eval(&step.bindings)).collect::<Result<Vec<i64>, _>>();
                     let numel = dims.map_err(|e| err(&e))?.iter().product::<i64>() as u64;
-                    vec![byte; t.dtype.storage_bytes(numel).expect("checked by Graph::shapes") as usize]
+                    let len = t
+                        .dtype
+                        .storage_bytes(numel)
+                        .ok_or_else(|| EngineError::Device(format!("input {name:?} size overflows u64")))?;
+                    vec![byte; len as usize]
                 }
             };
             for copy in content.copies.drain(..) {
-                let to = &mut bytes[copy.to as usize..(copy.to + copy.bytes) as usize];
+                let end = copy
+                    .to
+                    .checked_add(copy.bytes)
+                    .and_then(|e| usize::try_from(e).ok())
+                    .filter(|&e| e <= bytes.len())
+                    .ok_or_else(|| {
+                        EngineError::Device(format!(
+                            "input {name:?}: copy of {} bytes at {} exceeds {} bytes",
+                            copy.bytes,
+                            copy.to,
+                            bytes.len()
+                        ))
+                    })?;
+                let to = &mut bytes[copy.to as usize..end];
                 // SAFETY: the engine holds the value until the step is over, and it is filled
                 unsafe { backend::memcpy(to.as_mut_ptr() as u64, copy.from, copy.bytes) }.map_err(|e| err(&e))?;
             }
@@ -409,10 +476,12 @@ impl ExecutorDevice {
     }
 }
 
-/// Check what an executor-backed engine needs from a graph, without building anything: it
-/// outputs `oi.next_ids`, takes only the framework's inputs (a `ckpt_slots` input is i32 of
-/// shape `[T]`) and ones the model declared with a default, and its sampler and logprob packs are complete. Returns what it can sample.
-pub fn check_graph(graph: &Graph) -> Result<DeviceCapabilities, EngineError> {
+/// Check what an executor-backed engine needs from a graph, without building anything: it takes
+/// only the framework's inputs (a `ckpt_slots` input is i32 of shape `[T]`) and ones the model
+/// declared with a default. A sampling graph outputs `oi.next_ids` with complete sampler and
+/// logprob packs and returns `Some(capabilities)`. A non-sampling graph returns a single dense
+/// tensor named `"output"` of shape `[T, ...]` and returns `None`.
+pub fn check_graph(graph: &Graph) -> Result<Option<DeviceCapabilities>, EngineError> {
     for (name, id) in graph.inputs() {
         if name.starts_with("oi.cache.") && name.ends_with(".ckpt_slots") {
             let input = &graph.tensors()[id];
@@ -421,19 +490,6 @@ pub fn check_graph(graph: &Graph) -> Result<DeviceCapabilities, EngineError> {
             }
         }
     }
-    sampler_capabilities(graph)
-}
-
-/// The width (`M`) of the block table input of paged group `group`, if the graph has one.
-pub fn graph_block_table_width(graph: &Graph, group: &str) -> Option<u32> {
-    let name = cache_input(group, "block_table");
-    let (_, id) = graph.inputs().find(|(n, _)| *n == name)?;
-    graph.tensors()[id].shape.get(1)?.eval(&Bindings::default()).ok().and_then(|w| u32::try_from(w).ok())
-}
-
-/// Validate each pack as a unit. Compare the batch expression itself so that [T] cannot
-/// masquerade as [B] on a decode step (or at the planning maximum).
-fn sampler_capabilities(graph: &Graph) -> Result<DeviceCapabilities, EngineError> {
     let inputs: BTreeMap<_, _> = graph.inputs().collect();
     let outputs = graph.outputs();
     for (&name, &id) in &inputs {
@@ -448,6 +504,77 @@ fn sampler_capabilities(graph: &Graph) -> Result<DeviceCapabilities, EngineError
             )));
         }
     }
+    if outputs.contains_key(NEXT_IDS)
+        || [LOGPROBS, TOP_IDS, TOP_VALUES].iter().any(|&n| outputs.contains_key(n))
+        || inputs.keys().any(|n| n.starts_with("oi.sample."))
+    {
+        return sampler_capabilities(graph, &inputs).map(Some);
+    }
+    check_non_sampling(graph)?;
+    Ok(None)
+}
+
+/// The width (`M`) of the block table input of paged group `group`, if the graph has one.
+pub fn graph_block_table_width(graph: &Graph, group: &str) -> Option<u32> {
+    let name = cache_input(group, "block_table");
+    let (_, id) = graph.inputs().find(|(n, _)| *n == name)?;
+    graph.tensors()[id].shape.get(1)?.eval(&Bindings::default()).ok().and_then(|w| u32::try_from(w).ok())
+}
+
+/// Validate a non-sampling entry's output: one dense tensor named `"output"` of shape `[T, ...]`.
+fn check_non_sampling(graph: &Graph) -> Result<(), EngineError> {
+    let outputs = graph.outputs();
+    let Some(&id) = outputs.get(OUTPUT) else {
+        return Err(EngineError::Config(format!(
+            "non-sampling graph must return a single tensor named {OUTPUT:?} of shape [T, ...]"
+        )));
+    };
+    if outputs.len() != 1 {
+        let extra: Vec<&str> = outputs.keys().map(String::as_str).filter(|&n| n != OUTPUT).collect();
+        return Err(EngineError::Config(format!(
+            "non-sampling graph must return only {OUTPUT:?}, got extra outputs {extra:?}"
+        )));
+    }
+    let tensor = &graph.tensors()[id];
+    let Some((Expr::Sym(Sym::T), rest)) = tensor.shape.split_first() else {
+        return Err(EngineError::Config(format!("output {OUTPUT:?} must have symbolic shape [T, ...]")));
+    };
+    if !rest.iter().all(|d| d.eval(&Bindings::default()).is_ok_and(|v| v > 0)) {
+        return Err(EngineError::Config(format!(
+            "output {OUTPUT:?} must have symbolic shape [T, ...] with positive constant trailing dimensions"
+        )));
+    }
+    if tensor.dtype.element_bytes().is_none() {
+        return Err(EngineError::Config(format!(
+            "output {OUTPUT:?}: {} is not a whole number of bytes",
+            tensor.dtype
+        )));
+    }
+    if let TensorKind::View { strides, .. } = &tensor.kind {
+        let contiguous = |t, b| {
+            let bindings = Bindings { t: Some(t), b: Some(b), p: None };
+            let eval = |d: &Expr| d.eval(&bindings).ok();
+            let mut next = 1;
+            tensor.shape.iter().zip(strides).rev().all(|(d, s)| {
+                let (Some(d), Some(s)) = (eval(d), eval(s)) else { return false };
+                let fits = d == 1 || s == next;
+                next *= d;
+                fits
+            })
+        };
+        if !contiguous(2, 1) || !contiguous(7, 3) {
+            return Err(EngineError::Config(format!(
+                "output {OUTPUT:?} is a strided view; return a contiguous tensor"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate each pack as a unit. Compare the batch expression itself so that [T] cannot
+/// masquerade as [B] on a decode step (or at the planning maximum).
+fn sampler_capabilities(graph: &Graph, inputs: &BTreeMap<&str, TensorId>) -> Result<DeviceCapabilities, EngineError> {
+    let outputs = graph.outputs();
     let shape = |name: &str, id: Option<&TensorId>, dtype: DType| {
         let id = id.ok_or_else(|| EngineError::Config(format!("missing sampler tensor {name:?}")))?;
         let tensor = &graph.tensors()[*id];
@@ -504,7 +631,7 @@ impl Device for ExecutorDevice {
     }
 
     fn has_input(&self, name: &str) -> bool {
-        self.runners().any(|r| r.input_names.iter().any(|n| n == name))
+        self.runners.iter().any(|r| r.input_names.iter().any(|n| n == name))
     }
 
     fn model_inputs(&self) -> &[ModelInput] {
@@ -512,12 +639,17 @@ impl Device for ExecutorDevice {
     }
 
     fn block_table_width(&self, group: &str) -> Option<u32> {
-        graph_block_table_width(self.main.exec.graph(), group)
+        self.runners.iter().find_map(|r| graph_block_table_width(r.exec.graph(), group))
     }
 
     fn decode_bucket(&self, rows: u32) -> Option<Bindings> {
+        self.entry_bucket(self.first_sampling, rows)
+    }
+
+    fn entry_bucket(&self, entry: usize, rows: u32) -> Option<Bindings> {
+        let runner = self.runners.get(entry)?;
         let rows = rows as i64;
-        let buckets = self.main.exec.buckets();
+        let buckets = runner.exec.buckets();
         buckets.filter(|b| b.t == b.b && b.b.is_some_and(|n| n >= rows)).min_by_key(|b| b.b).copied()
     }
 
@@ -537,7 +669,10 @@ impl Device for ExecutorDevice {
         let sample = {
             let _s = trace_span!(self.tracer, trace::GPU, "gpu.calibrate");
             let tracer = &self.tracer;
-            self.main.exec.calibrate(CLOCK_SAMPLES, || tracer.now()).map_err(|e| EngineError::Device(e.to_string()))?
+            self.runners[0]
+                .exec
+                .calibrate(CLOCK_SAMPLES, || tracer.now())
+                .map_err(|e| EngineError::Device(e.to_string()))?
         };
         self.clock = Some(GpuClock { window, offset_ns: sample.offset_ns(), at_ns: sample.cpu_ns });
         trace_instant!(self.tracer, trace::GPU, "gpu.clock" on Track::Named(self.gpu_track),
@@ -547,7 +682,7 @@ impl Device for ExecutorDevice {
 
     fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError> {
         let err = |e: crate::exec::ExecError| EngineError::Device(e.to_string());
-        let stream = self.main.exec.stream().clone();
+        let stream = self.runner(step.entry)?.exec.stream().clone();
         // A failed launch may already have queued some kernels. Drain the stream before
         // returning their leased pages and checkpoint destinations to the engine.
         let launch_err = |e| match stream.synchronize() {
@@ -566,12 +701,9 @@ impl Device for ExecutorDevice {
         // stamp only with a calibration made for the window that is on; the layout chosen here is
         // also the one reported
         let clock = self.clock.filter(|c| self.tracer.enabled(&trace::GPU) && c.window == self.tracer.window());
-        let several = step.bindings.t != step.bindings.b;
-        let (runner, detail) = match &mut self.prefill {
-            Some(prefill) if several => (prefill, None),
-            _ => (&mut self.main, self.detail.as_ref()),
-        };
-        let Runner { exec, input_names, debug_outputs } = runner;
+        let Runner { exec, input_names, debug_outputs, samples, detail } = &mut self.runners[step.entry];
+        let samples = *samples;
+        let detail = detail.as_ref();
         let layout = clock.map(|_| match detail {
             Some(_) if self.tracer.enabled(&trace::GPU_DETAIL) => Stamps::Detail,
             _ => Stamps::Step,
@@ -579,10 +711,9 @@ impl Device for ExecutorDevice {
         let stage = trace_span!(self.tracer, trace::EXEC, "exec.stage");
         let mut inputs = exec.begin(step.bindings).map_err(err)?;
         for name in &*input_names {
-            let (_, values) =
-                step.inputs.iter().find(|(n, _)| n == name).ok_or_else(|| {
-                    EngineError::Device(format!("graph input {name:?} is not produced by the engine"))
-                })?;
+            let (_, values) = step.inputs.iter().find(|(n, _)| n == name).ok_or_else(|| {
+                EngineError::Device(format!("graph input {name:?} is not produced by the engine"))
+            })?;
             match values {
                 HostInput::I32(values) => {
                     if name == TOP_LOGPROBS {
@@ -636,6 +767,9 @@ impl Device for ExecutorDevice {
             });
             out.shape(name).map_err(err)?.clone_into(&mut host.shape);
             out.bytes(name).map_err(err)?.clone_into(&mut host.bytes);
+        }
+        if !samples {
+            return Ok(StepResult::default());
         }
         // The executor has copied every output into its host slot. Only allocate owned
         // logprob results when a sampling row requested them (inert rows carry -1).
@@ -692,4 +826,56 @@ fn emit_gpu_step(
         }
     }
     span(&GPU_D2H, last, last + 1, &[step]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(v: serde_json::Value) -> Graph {
+        Graph::from_json(&v.to_string()).unwrap()
+    }
+
+    #[test]
+    fn check_graph_accepts_dense_non_sampling_outputs_and_rejects_bad_ones() {
+        let dense = parse(json!({
+            "version": 2, "ops": [], "nodes": [],
+            "tensors": [
+                {"id": 0, "kind": "input", "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+                {"id": 1, "kind": "input", "name": "x", "shape": ["T", 8], "dtype": "bf16", "default": 0},
+                {"id": 2, "kind": "view", "of": 1, "offset": 0,
+                 "shape": ["T", 2, 4], "strides": [8, 4, 1], "dtype": "bf16"},
+            ],
+            "outputs": {"output": 2},
+        }));
+        assert_eq!(check_graph(&dense).unwrap(), None);
+
+        let strided = parse(json!({
+            "version": 2, "ops": [], "nodes": [],
+            "tensors": [
+                {"id": 0, "kind": "input", "name": "x", "shape": ["T", 4], "dtype": "f32", "default": 0},
+                {"id": 1, "kind": "view", "of": 0, "offset": 0, "shape": ["T", 2], "strides": [4, 1], "dtype": "f32"},
+            ],
+            "outputs": {"output": 1},
+        }));
+        assert!(check_graph(&strided).unwrap_err().to_string().contains("strided view"));
+
+        let wrong_dim = parse(json!({
+            "version": 2, "ops": [], "nodes": [],
+            "tensors": [{"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}],
+            "outputs": {"output": 0},
+        }));
+        assert!(check_graph(&wrong_dim).unwrap_err().to_string().contains("[T, ...]"));
+
+        let sampler_input = parse(json!({
+            "version": 2, "ops": [], "nodes": [],
+            "tensors": [
+                {"id": 0, "kind": "input", "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+                {"id": 1, "kind": "input", "name": "oi.sample.temperature", "shape": ["B"], "dtype": "f32"},
+            ],
+            "outputs": {"output": 0},
+        }));
+        assert!(check_graph(&sampler_input).unwrap_err().to_string().contains("oi.next_ids"));
+    }
 }
