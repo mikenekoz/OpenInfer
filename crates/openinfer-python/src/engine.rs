@@ -257,6 +257,7 @@ impl LocalEngine {
         let info = PyDict::new(py);
         info.set_item("weight_bytes", self.report.weight_bytes)?;
         info.set_item("activation_bytes", self.report.activation_bytes)?;
+        info.set_item("retained_bytes", self.report.retained_bytes)?;
         info.set_item("input_bytes", self.report.input_bytes)?;
         info.set_item("comm_bytes", self.report.comm_bytes)?;
         let groups = PyDict::new(py);

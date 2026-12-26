@@ -121,7 +121,7 @@ pub trait View {
     fn retention_fits(&self, _admit: &[ReqId]) -> bool {
         true
     }
-    /// Start of the next prefill row and the checkpoints selected for this admission.
+    /// Start of the next scan row and the checkpoints selected for this admission.
     fn resume(&self, id: ReqId) -> (Pos, Vec<Checkpoint>);
     /// Units per cache group that `plan` needs beyond what its requests already hold.
     fn demand(&self, plan: &StepPlan) -> Vec<u32>;
@@ -207,6 +207,7 @@ pub struct Decision {
 pub struct SplitScheduler {
     loop_streak: u32,
     streak: u32,
+    last_loop: Option<usize>,
     /// Preempted requests waiting to be readmitted, in preemption order.
     preempted: VecDeque<ReqId>,
     /// Newly arrived requests waiting to be admitted, in arrival order.
@@ -214,9 +215,9 @@ pub struct SplitScheduler {
 }
 
 impl SplitScheduler {
-    /// `loop_streak`: how many decode steps in a row before waiting requests get a chance.
+    /// `loop_streak`: how many loop steps in a row before waiting requests get a chance.
     pub fn new(loop_streak: u32) -> Self {
-        Self { loop_streak, streak: 0, preempted: VecDeque::new(), waiting: VecDeque::new() }
+        Self { loop_streak, streak: 0, last_loop: None, preempted: VecDeque::new(), waiting: VecDeque::new() }
     }
 
     pub fn on_events(&mut self, now: Tick, events: &[TimedEvent], view: &dyn View) {
@@ -256,16 +257,17 @@ impl SplitScheduler {
     /// The next step. Called when the engine can submit one.
     pub fn schedule(&mut self, now: Tick, view: &dyn View) -> Decision {
         let _ = now;
-        let loop_plan = build_loop(view);
+        let rotate = self.streak == 0 || self.streak >= self.loop_streak;
+        let loop_plan = build_loop(view, self.last_loop, rotate);
         let has_loop = !loop_plan.rows.is_empty();
 
         if !has_loop || self.streak >= self.loop_streak {
-            let (prefill, admitted_preempted, admitted_waiting) = self.build_inputs(view);
-            if !prefill.rows.is_empty() {
+            let (inputs, admitted_preempted, admitted_waiting) = self.build_inputs(view);
+            if !inputs.rows.is_empty() {
                 self.preempted.drain(..admitted_preempted);
                 self.waiting.drain(..admitted_waiting);
                 self.streak = 0;
-                return Decision { preempt: Vec::new(), step: Some(prefill) };
+                return Decision { preempt: Vec::new(), step: Some(inputs) };
             }
         }
 
@@ -363,30 +365,36 @@ impl SplitScheduler {
             self.preempted.extend(preempt.iter().copied());
         }
         let step = (!plan.rows.is_empty()).then_some(plan);
-        if step.is_some() {
+        if let Some(step) = &step {
+            if self.last_loop != Some(step.entry) {
+                self.streak = 0;
+            }
+            self.last_loop = Some(step.entry);
             self.streak = self.streak.saturating_add(1);
         }
         Decision { preempt, step }
     }
 }
 
-fn build_loop(view: &dyn View) -> StepPlan {
+fn build_loop(view: &dyn View, last: Option<usize>, rotate: bool) -> StepPlan {
     let limits = view.limits();
     let cap = limits.max_rows.min(limits.max_tokens) as usize;
-    let one = NonZeroU32::new(1).unwrap();
-    let mut entry = None;
-    let rows = view
-        .requests()
-        .iter()
-        .filter(|r| r.idle() && r.op == Op::Loop && r.output_remaining > 0)
-        .filter(|r| *entry.get_or_insert(r.entry) == r.entry)
+    let ready = view.requests().iter().filter(|r| r.idle() && r.op == Op::Loop && r.output_remaining > 0);
+    // Give each ready entry a turn, preserving arrival order within the entry.
+    let entry = match last {
+        Some(prev) if rotate => ready.clone().map(|r| r.entry).min_by_key(|&e| (e <= prev, e)).unwrap_or(0),
+        Some(prev) if ready.clone().any(|r| r.entry == prev) => prev,
+        _ => ready.clone().next().map_or(0, |r| r.entry),
+    };
+    let rows = ready
+        .filter(|r| r.entry == entry)
         .take(cap)
-        .map(|r| Row { req: r.id, num_tokens: one, checkpoints: Vec::new() })
+        .map(|r| Row { req: r.id, num_tokens: NonZeroU32::MIN, checkpoints: Vec::new() })
         .collect();
-    StepPlan { entry: entry.unwrap_or(0), admit: Vec::new(), rows }
+    StepPlan { entry, admit: Vec::new(), rows }
 }
 
-/// Only the remaining token budget cuts a prefill row.
+/// Only the remaining token budget cuts a scan row.
 fn cut_row(req: &ReqView, view: &dyn View, max_tokens: u32, plan: &StepPlan) -> Option<Row> {
     if let Some(first) = plan.rows.first() {
         if req.entry != plan.entry || req.op != view.request(first.req)?.op {

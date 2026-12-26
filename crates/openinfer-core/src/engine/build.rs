@@ -35,11 +35,12 @@ pub struct BuildReport {
     pub weight_bytes: u64,
     pub activation_bytes: u64,
     pub input_bytes: u64,
+    pub retained_bytes: u64,
     /// The communicators' buffers: part of the configured memory, outside the arena.
     pub comm_bytes: u64,
     /// Name, bytes, and units per cache group in spec order.
     pub cache_groups: Vec<(String, u64, u64)>,
-    pub buckets: Vec<i64>,
+    pub buckets: Vec<(i64, i64)>,
     pub load: LoadReport,
 }
 
@@ -270,9 +271,10 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
         weight_bytes: exec.weights().region().map_or(0, DeviceRegion::len),
         activation_bytes,
         input_bytes,
+        retained_bytes: stride * u64::from(max_tokens),
         comm_bytes,
         cache_groups,
-        buckets: exec.buckets().filter_map(|b| b.b).collect(),
+        buckets: exec.buckets().filter_map(|b| b.t.zip(b.b)).collect(),
         load,
     };
     let limits = Limits { max_tokens, max_rows };

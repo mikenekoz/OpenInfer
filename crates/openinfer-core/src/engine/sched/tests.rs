@@ -328,7 +328,7 @@ fn decode_step_for_idle_running_requests() {
 }
 
 #[test]
-fn decode_streak_yields_to_waiting_requests() {
+fn loop_streak_yields_to_waiting_requests() {
     let mut sched = SplitScheduler::new(2);
     let mut view = FakeView::new(
         vec![running_req(1, 11, 10, 5), waiting_req(2, 16)],
@@ -544,4 +544,16 @@ fn checkpoint_policy_limits_are_configurable() {
     // none: nothing is placed
     let none = CheckpointPolicy { per_request: 0, spacing: 256 };
     assert_eq!(place(none, 0, 2000, &[300]), Vec::<u32>::new());
+}
+
+#[test]
+fn different_loop_entries_take_turns() {
+    let mut sched = SplitScheduler::new(2);
+    let view = FakeView::new(
+        (0..3).map(|i| ReqView { entry: i, ..running_req(i as u64 + 1, 11, 10, 12) }).collect(),
+        vec![budget(100, 0)],
+        Limits { max_tokens: 64, max_rows: 4 },
+    );
+    let got: Vec<_> = (0..8).map(|now| sched.schedule(now, &view).step.unwrap().entry).collect();
+    assert_eq!(got, [0, 0, 1, 1, 2, 2, 0, 0]);
 }

@@ -82,11 +82,12 @@ pub struct LowerRow<'a> {
     pub tokens: &'a [u32],
     /// Tokens of the request before them.
     pub start: Pos,
+    /// Reused positions can see the committed prefix, but may not write its pages.
+    pub reuse_context: Option<Pos>,
     pub sample: bool,
     pub sampling: &'a Sampling,
     pub inputs: &'a RequestInputs,
-    /// Per `Layout::paged` entry: the units of pages `0, 1, ...` covering `[0, start + tokens.len())`
-    /// (exactly `ceil((start + tokens.len()) / block_size)` of them).
+    /// Per `Layout::paged` entry: the units of pages `0, 1, ...` covering the readable context.
     pub pages: Vec<&'a [UnitId]>,
     /// Per `Layout::state` entry: the unit read (`None`: zero state) and the unit written.
     pub state: Vec<(Option<UnitId>, Option<UnitId>)>,
@@ -131,7 +132,7 @@ pub enum LowerError {
     Pad { t: i64, b: i64, pad: Bindings },
 }
 
-/// Lower `rows`, padded to `pad_to` if given (a decode bucket).
+/// Lower `rows`, padded to `pad_to` if given (a captured bucket).
 pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -> Result<Lowered, LowerError> {
     let (t, b) = step_shape(layout, rows, pad_to)?;
     let mut token_ids = Vec::with_capacity(t);
@@ -146,7 +147,7 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
         positions.extend((row.start..row.seq_len()).map(|pos| pos as i32));
         let end = token_ids.len() as i32;
         cu_seqlens_q.push(end);
-        seq_lens[i] = row.seq_len() as i32;
+        seq_lens[i] = row.reuse_context.unwrap_or_else(|| row.seq_len()) as i32;
         if row.sample {
             sample_indices[i] = end - 1;
         }
@@ -187,6 +188,10 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
             let pages = row.pages[g];
             for (k, unit) in pages.iter().enumerate() {
                 block_table[i * width + k] = unit.0 as i32;
+            }
+            if row.reuse_context.is_some() {
+                write_slots.resize(write_slots.len() + row.tokens.len(), -1);
+                continue;
             }
             write_slots.extend((row.start..row.seq_len()).map(|pos| {
                 let unit = pages[(pos / group.block_size) as usize];
@@ -272,6 +277,7 @@ fn step_shape(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) 
                 });
             }
         }
+        let len = row.reuse_context.unwrap_or(len);
         for (group, pages) in layout.paged.iter().zip(&row.pages) {
             let have = pages.len();
             if have != len.div_ceil(group.block_size) as usize {

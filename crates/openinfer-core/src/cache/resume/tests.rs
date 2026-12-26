@@ -171,3 +171,15 @@ fn checkpoint_stride() {
     assert_eq!(RestoreRules::new(&spec(32), every(48)).unwrap().checkpoint_stride(), Some(32));
     assert_eq!(RestoreRules::new(&spec(16), every(48)).unwrap().restore(), every(48));
 }
+
+#[test]
+fn local_state_does_not_restrict_shared_checkpoint_positions() {
+    let cache = spec(json!([
+        {"name": "read", "kind": "state", "checkpoint_align": 32},
+        {"name": "refine", "kind": "state", "checkpoint_align": 256}
+    ]));
+    let mut rules = RestoreRules::new(&cache, StateRestore::FromCheckpoint { every: 256 }).unwrap();
+    rules.exclude_local_state(&cache, 1);
+    assert_eq!(rules.checkpoint_stride(), Some(32));
+    assert_eq!(resume(&rules, 96, ReplayBase::Initial, &[&[96], &[]]).len, 96);
+}

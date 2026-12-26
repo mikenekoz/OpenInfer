@@ -281,7 +281,7 @@ struct Request {
     checkpoint_hints: Vec<Pos>,
     /// Distinct positions published by this request over all its admissions.
     written_checkpoints: Vec<Pos>,
-    /// Placement for this admission, shared by all its prefill chunks.
+    /// Placement for this admission, shared by all its scan chunks.
     checkpoints: Vec<Checkpoint>,
     /// Tokens whose cache is computed.
     committed: Pos,
@@ -758,9 +758,7 @@ impl<D: Device> Engine<D> {
         Ok(outputs)
     }
 
-    /// The round's span, named after what it ran: `decode B=<rows>` (the real
-    /// rows; its `b` arg and the GPU's `gpu.graph B=<b>` are the bucket's), `prefill`, `mixed` or
-    /// `idle`. Recorded at the end, when that is known.
+    /// Record the entry and operation that ran, or an idle round.
     fn trace_round(&mut self, start: u64, now: Tick) {
         let dur = self.tracer.now().saturating_sub(start);
         let Some(shape) = self.round_shape else {
@@ -1183,7 +1181,11 @@ impl<D: Device> Engine<D> {
         for r in rows {
             let req = &self.requests[&r.req];
             for (i, p) in self.layout.paged.iter().enumerate() {
-                units.extend(req.pages[i][..r.end.div_ceil(p.block_size) as usize].iter().map(|&u| (p.group, u)));
+                units.extend(
+                    req.pages[i][..r.end.max(req.committed).div_ceil(p.block_size) as usize]
+                        .iter()
+                        .map(|&u| (p.group, u)),
+                );
             }
             for (i, s) in self.layout.state.iter().enumerate() {
                 units.extend(req.live[i].iter().chain(&req.restore[i]).map(|&u| (s.group, u)));
@@ -1218,6 +1220,7 @@ impl<D: Device> Engine<D> {
                 LowerRow {
                     tokens: &req.path.tokens()[r.start as usize..r.end as usize],
                     start: r.start,
+                    reuse_context: req.program.reuses().then_some(req.committed),
                     sample: req.program.samples(r.end, req.path.len()),
                     sampling: &req.sampling,
                     inputs: &req.inputs,
@@ -1226,7 +1229,7 @@ impl<D: Device> Engine<D> {
                         .paged
                         .iter()
                         .enumerate()
-                        .map(|(i, p)| &req.pages[i][..r.end.div_ceil(p.block_size) as usize])
+                        .map(|(i, p)| &req.pages[i][..r.end.max(req.committed).div_ceil(p.block_size) as usize])
                         .collect(),
                     checkpoints: r.reserved.iter().map(|c| (c.target.pos, c.units.as_slice())).collect(),
                     state: (0..self.layout.state.len())
@@ -1245,16 +1248,6 @@ impl<D: Device> Engine<D> {
         let pad = self.device.entry_bucket(entry, tokens, lowered.len() as u32);
         let mut step = lower(&self.layout, &lowered, pad)?;
         step.entry = entry;
-        if self.requests[&rows[0].req].program.reuses() {
-            // Re-evaluating old positions may read the block table, never overwrite shared pages.
-            for (name, input) in &mut step.inputs {
-                if name.starts_with("oi.cache.") && name.ends_with(".write_slots") {
-                    if let super::lower::HostInput::I32(slots) = input {
-                        slots.fill(-1);
-                    }
-                }
-            }
-        }
         let mut packed = 0;
         for r in rows {
             self.requests[&r.req].program.transfers(r.req, r.start, r.end, packed, &mut step.transfers);

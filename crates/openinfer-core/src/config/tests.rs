@@ -216,6 +216,13 @@ fn multi_entry_archive_supports_non_sampling_and_reuse_entries() {
     assert_eq!(resolved.model.entries[1].args, ["hidden"]);
     assert_eq!(resolved.model.entries[2].name, "advance");
     assert!(resolved.model.entries[2].samples());
+    for i in [0, 1] {
+        let ts = a["model"]["entries"][i]["graph"]["tensors"].as_array_mut().unwrap();
+        ts.push(
+            json!({"id": ts.len(), "kind": "input", "name": "oi.cache.state.out_slots", "shape": ["B"], "dtype":"i32"}),
+        );
+    }
+    assert!(resolve(&a.to_string()).unwrap_err().to_string().contains("separate groups"));
 }
 
 #[test]
@@ -374,7 +381,7 @@ fn check_ranks_validates_entry_table_and_comm_order() {
                 "outputs": {"oi.next_ids": 1},
             },
             "chunkable": false,
-            "positions": "reuse",
+            "positions": "append",
             "args": [],
         }));
         a

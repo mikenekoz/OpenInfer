@@ -376,7 +376,14 @@ mod tests {
         let own = |base| HostInput::Own(InputContent { base, copies: Vec::new() });
         let step = Lowered {
             entry: 1,
-            transfers: vec![],
+            transfers: vec![openinfer_core::engine::plan::Transfer {
+                req: 4,
+                producer: 0,
+                packed: 1,
+                offset: 7,
+                rows: 3,
+                save: false,
+            }],
             bindings: Bindings { t: Some(3), b: Some(1), p: None },
             inputs: vec![
                 ("oi.token_ids".into(), HostInput::I32(vec![1, -2, i32::MAX])),

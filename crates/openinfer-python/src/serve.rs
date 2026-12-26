@@ -146,7 +146,7 @@ pub fn serve_worker(py: Python<'_>, archive_json: &str, parent_pid: Option<u32>,
             let trace = resolved.trace.clone();
             let (mut engine, report) = build_engine(resolved, device, None).map_err(|e| e.to_string())?;
             eprintln!(
-                "openinfer: weights {:.2} GiB, activations {:.0} MiB, caches {:?}, decode buckets {:?}",
+                "openinfer: weights {:.2} GiB, activations {:.0} MiB, caches {:?}, buckets (T, B) {:?}",
                 report.weight_bytes as f64 / (1u64 << 30) as f64,
                 report.activation_bytes as f64 / (1u64 << 20) as f64,
                 report.cache_groups.iter().map(|(name, _, units)| (name.as_str(), *units)).collect::<Vec<_>>(),

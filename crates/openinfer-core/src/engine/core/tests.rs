@@ -1578,3 +1578,56 @@ fn tail_limits_actual_cache_admission_and_cancellation_releases_slots() {
     assert!(e.submit_plan(request(&p, 1), vec![], 4, Some(bad)).is_err());
     assert_no_leaks(&mut e);
 }
+
+#[test]
+fn retained_tail_limits_checkpoint_resume() {
+    let layout = RefLayout { block_size: 16, checkpoint_align: 32, max_seq_len: 8192 };
+    let mut e = test_engine(layout, &[1024, 16], true, 256, DeviceCapabilities::default());
+    let p = prompt(11, 1000);
+    let warm = e.submit_plan(request(&p[..990], 1), vec![832], 0, Some(three_entries(990, 128))).unwrap();
+    assert_eq!(run(&mut e, &[warm]), vec![expected(&p[..990], 1, true)]);
+    e.device_mut().retained.clear();
+    let id = e.submit_plan(request(&p, 2), vec![], 10, Some(three_entries(1000, 128))).unwrap();
+    assert!(e.step(11).unwrap().is_empty());
+    assert_eq!(e.requests[&id].cached_tokens, Some(832));
+    assert_eq!(e.device().retained.len(), 128);
+    assert_eq!(run(&mut e, &[id]), vec![expected(&p, 2, true)]);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn retention_scales_with_the_consumed_tail() {
+    let e = engine(false, 40, 0, true);
+    let plan = Program::new(e.device(), Some(three_entries(100_000, 128)), 100_000, 2048).unwrap();
+    assert_eq!(plan.retained * 4096 * 2, 1 << 20);
+    assert_eq!(plan.resume_limit, 99_872);
+}
+
+#[test]
+fn scan_samples_once_regardless_of_chunk_size() {
+    let p = prompt(31, 8192);
+    for size in [8192, 1024, 8191] {
+        let mut e = test_engine(
+            RefLayout { block_size: BLOCK, checkpoint_align: BLOCK, max_seq_len: 8196 },
+            &[2200],
+            false,
+            size,
+            DeviceCapabilities::default(),
+        );
+        let ops = vec![
+            Operation { entry: 4, op: Op::Scan, start: 0, end: 8192, source: None },
+            Operation { entry: 3, op: Op::Loop, start: 0, end: 0, source: Some(0) },
+        ];
+        let id = e.submit_plan(request(&p, 1), vec![], 0, Some(ops)).unwrap();
+        assert_eq!(run(&mut e, &[id]), vec![expected(&p, 1, false)]);
+        let steps = &e.device().seen;
+        assert_eq!(steps.len(), 8192u32.div_ceil(size) as usize);
+        assert!(steps[..steps.len() - 1].iter().all(|(entry, _, sample)| *entry == 4 && sample == &[-1]));
+        let (entry, positions, sample) = steps.last().unwrap();
+        assert_eq!(
+            (*entry, positions.last(), sample.as_slice()),
+            (4, Some(&8191), &[(positions.len() - 1) as i32][..])
+        );
+        assert_no_leaks(&mut e);
+    }
+}

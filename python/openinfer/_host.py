@@ -33,6 +33,25 @@ class _RemoteTraceback(Exception):
         return f'\n"""\n{self.text}"""'
 
 
+# Some portable Python builds omit the pidfd bindings even on Linux.
+_pidfd_open = getattr(os, "pidfd_open", None)
+_pidfd_signal = getattr(signal, "pidfd_send_signal", None)
+if sys.platform == "linux" and not (_pidfd_open and _pidfd_signal):
+    import ctypes
+
+    _libc = ctypes.CDLL(None, use_errno=True)
+    if hasattr(_libc, "pidfd_open") and hasattr(_libc, "pidfd_send_signal"):
+        def _pidfd_open(pid):
+            fd = _libc.pidfd_open(pid, 0)
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), "pidfd_open")
+            return fd
+
+        def _pidfd_signal(fd, sig):
+            if _libc.pidfd_send_signal(fd, sig, None, 0) < 0:
+                raise OSError(ctypes.get_errno(), "pidfd_send_signal")
+
+
 class _HostFuture(Future):
     """Interrupt just this call if it still owns a worker. The pool replaces
     a stopped worker before taking another request from the queue."""
@@ -47,7 +66,7 @@ class _HostFuture(Future):
         with self._owner:
             if self._pidfd is not None:
                 with contextlib.suppress(ProcessLookupError):
-                    signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
+                    _pidfd_signal(self._pidfd, signal.SIGKILL)
                 self.interrupted = True
         return super().cancel()
 
@@ -55,8 +74,9 @@ class _HostFuture(Future):
         with self._owner:
             if not self.set_running_or_notify_cancel():
                 return False
-            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-                self._pidfd = os.pidfd_open(pid)
+            if _pidfd_open and _pidfd_signal:
+                with contextlib.suppress(OSError):
+                    self._pidfd = _pidfd_open(pid)
             return True
 
     def detach(self):

@@ -265,6 +265,15 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
                 }
             }
         }
+        match entry_src.positions {
+            Positions::Reuse if entry_src.args.len() != 1 => {
+                return Err(at(&args_path, "a position-reusing entry requires one intermediate tensor"));
+            }
+            Positions::Append if !entry_src.args.is_empty() => {
+                return Err(at(&args_path, "an append entry cannot consume an intermediate tensor"));
+            }
+            _ => {}
+        }
         for (name, id) in graph.inputs() {
             let t = &graph.tensors()[id];
             if let Some(&(prev, prev_id)) = seen_inputs.get(name) {
@@ -324,6 +333,16 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
         .flat_map(|e| e.graph.inputs())
         .filter_map(|(name, _)| name.strip_prefix("oi.cache.")?.strip_suffix(".out_slots"))
         .collect();
+    for entry in entries.iter().filter(|e| e.positions == Positions::Append && e.chunkable) {
+        for group in &locals {
+            let slots = format!("oi.cache.{group}.out_slots");
+            if entry.graph.inputs().any(|(name, _)| name == slots) {
+                return Err(at("model.entries", format!(
+                    "entry {:?} writes local state {group:?} during a scan; use separate groups for prefix and local state",
+                    entry.name)));
+            }
+        }
+    }
     let mut env = Env::new(&entries[0].graph, &cache, e.max_seq_len, e.max_tokens, e.max_rows, e.memory);
     env.additional_graphs = &others;
     env.local_states = &locals;

@@ -603,7 +603,7 @@ fn check_non_sampling(graph: &Graph) -> Result<(), EngineError> {
 }
 
 /// Validate each pack as a unit. Compare the batch expression itself so that [T] cannot
-/// masquerade as [B] on a decode step (or at the planning maximum).
+/// masquerade as [B] on a one-token-per-row step (or at the planning maximum).
 fn sampler_capabilities(graph: &Graph, inputs: &BTreeMap<&str, TensorId>) -> Result<DeviceCapabilities, EngineError> {
     let outputs = graph.outputs();
     let shape = |name: &str, id: Option<&TensorId>, dtype: DType| {
@@ -718,7 +718,13 @@ impl Device for ExecutorDevice {
     fn entry_bucket(&self, entry: usize, tokens: u32, rows: u32) -> Option<Bindings> {
         let runner = self.runners.get(entry)?;
         // Every padded row contributes exactly one token.
-        runner.exec.buckets().filter(|b|matches!((b.t,b.b),(Some(t),Some(n)) if n>=i64::from(rows) && t-i64::from(tokens)==n-i64::from(rows))).min_by_key(|b|b.b).copied()
+        let (t, b) = (i64::from(tokens), i64::from(rows));
+        runner
+            .exec
+            .buckets()
+            .filter(|shape| matches!((shape.t, shape.b), (Some(pt), Some(pb)) if pb >= b && pt - t == pb - b))
+            .min_by_key(|shape| shape.b)
+            .copied()
     }
 
     fn gpu_timing(&self) -> GpuDetail {
@@ -846,7 +852,7 @@ impl Device for ExecutorDevice {
             };
             emit_gpu_step(&self.tracer, track, clock, stamps, detail, shape, n, &step.bindings);
         }
-        self.last_outputs.retain(|name, _| debug_outputs.iter().any(|(n, _)| n == name));
+        self.last_outputs.retain(|name, host| debug_outputs.iter().any(|(n, ty)| n == name && *ty == host.dtype));
         for (name, dtype) in &*debug_outputs {
             let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostTensor {
                 shape: Vec::new(),

@@ -23,6 +23,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
         LowerRow {
             tokens: &[17, 11, 15, 12, 14],
             start: 1,
+            reuse_context: None,
             sample: true,
             sampling: &SAMPLING,
             inputs: &NO_INPUTS,
@@ -33,6 +34,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
         LowerRow {
             tokens: &[19],
             start: 6,
+            reuse_context: None,
             sample: true,
             sampling: &SAMPLING,
             inputs: &NO_INPUTS,
@@ -76,6 +78,7 @@ fn row() -> LowerRow<'static> {
     LowerRow {
         tokens: &[31],
         start: 1,
+        reuse_context: None,
         sample: false,
         sampling: &SAMPLING,
         inputs: &NO_INPUTS,
@@ -183,4 +186,15 @@ fn rejects_incompatible_bucket_dimensions() {
         let pad = Bindings { t, b, p: None };
         assert_eq!(lower(&layout(), &[row()], Some(pad)), Err(LowerError::Pad { t: 1, b: 1, pad }));
     }
+}
+
+#[test]
+fn reusing_an_interior_slice_keeps_the_full_readable_context() {
+    let middle = LowerRow { reuse_context: Some(4), pages: vec![&[UnitId(4), UnitId(8)]], ..row() };
+    let step = lower(&layout(), &[middle], None).unwrap();
+    let inputs: std::collections::HashMap<_, _> = step.inputs.into_iter().collect();
+    assert_eq!(inputs[POSITIONS], I32(vec![1]));
+    assert_eq!(inputs[SEQ_LENS], I32(vec![4]));
+    assert_eq!(inputs["oi.cache.kv.block_table"], I32(vec![4, 8]));
+    assert_eq!(inputs["oi.cache.kv.write_slots"], I32(vec![-1]));
 }

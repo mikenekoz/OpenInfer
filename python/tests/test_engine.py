@@ -397,6 +397,7 @@ def test_three_entries_with_hidden_edge_and_reload(empty_checkpoint, tmp_path):
 
     def run_once(engine_desc):
         with engine_desc.start() as e:
+            assert e.info()["retained_bytes"] == 4 * 2 * 4
             with pytest.raises(ValueError, match=r"no input 'hidden' \(its own inputs: \['x'\]\)"):
                 e.submit([10, 11, 12], 1, inputs={"hidden": [[1, 2]] * 3})
             req = e.submit([10, 11, 12, 13, 14, 15], 3, inputs={"x": x}, plan_json=plan)
@@ -417,3 +418,88 @@ def test_three_entries_with_hidden_edge_and_reload(empty_checkpoint, tmp_path):
     ]
     assert [out for _, out in steps2] == [out for _, out in steps1]
     assert [ev for ev, _ in steps2] == [[], [], [(req2, 6, None)], [(req2, 7, None)], [(req2, 8, "length")]]
+
+
+def test_reuse_initializes_private_state_without_a_checkpoint(empty_checkpoint):
+    if _core.CUDA and not has_gpu():
+        pytest.skip("no NVIDIA GPU available")
+    state = oi.CacheGroup.state("tail", checkpoint_align=16)
+
+    class Model(oi.Module):
+        def __init__(self):
+            self.tail = state.entry(s=oi.CachePart([1], oi.i32))
+
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return step.token_ids
+
+        @oi.entry(positions="reuse")
+        def refine(self, step, x: oi.Input([oi.T], oi.i32)):
+            slots = step.state(state)
+            return {"oi.next_ids": step.seq_lens, "x": x, "before": slots.in_slots, "after": slots.out_slots}
+
+        @oi.entry
+        def advance(self, step):
+            slots = step.state(state)
+            return {"oi.next_ids": step.seq_lens, "before": slots.in_slots, "after": slots.out_slots}
+
+    desc = oi.Engine(Model(), empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
+                     kv=oi.KVManager(state_units=2), executor=oi.Serial(buckets=[1, 2]))
+    ops = json.dumps([
+        {"entry": 0, "op": "scan", "start": 0, "end": 6, "source": None},
+        {"entry": 1, "op": "call", "start": 1, "end": 3, "source": 0},
+        {"entry": 2, "op": "loop", "start": 0, "end": 0, "source": 1},
+    ])
+    with desc.start() as e:
+        for _ in range(2):
+            ids = [e.submit([1, 2, n, 4, 5, 6], 2, plan_json=ops) for n in (3, 7)]
+            slots = {}
+            while e.pending():
+                events = e.step()
+                if not events:
+                    continue
+                debug = e.last_outputs()
+                for i, (req, token, finish) in enumerate(events):
+                    if finish is None:
+                        assert token == 6 and debug["before"][i] == -1
+                        assert debug["x"][2 * i:2 * i + 2].tolist() == [2, 3 if req == ids[0] else 7]
+                        slot = int(debug["after"][i])
+                        assert slot >= 0 and slot not in slots.values()
+                        slots[req] = slot
+                    else:
+                        assert token == 7 and finish == "length"
+                        assert slots.pop(req) == debug["before"][i] == debug["after"][i]
+            assert slots == {}
+        assert e.info()["checkpoints_reserved"] == 0
+
+
+def test_each_entry_uses_its_own_output_type_and_bucket(empty_checkpoint):
+    if _core.CUDA and not has_gpu():
+        pytest.skip("no NVIDIA GPU available")
+    np = pytest.importorskip("numpy")
+
+    class Model(oi.Module):
+        @oi.entry(chunkable=True)
+        def start(self, step):
+            return {"oi.next_ids": step.seq_lens, "data": step.positions}
+
+        @oi.entry
+        def next(self, step):
+            return {"oi.next_ids": step.seq_lens, "data": step.input("bias", [oi.T], oi.f32, default=2.5)}
+
+    desc = oi.Engine(Model(), empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
+                     executor=oi.Serial(buckets=[(4, 2), 1]))
+    ops = json.dumps([
+        {"entry": 0, "op": "scan", "start": 0, "end": 3, "source": None},
+        {"entry": 1, "op": "loop", "start": 0, "end": 0, "source": 0},
+    ])
+    with desc.start() as e:
+        req = e.submit([1, 2, 3], 2, plan_json=ops)
+        assert e.step() == [(req, 3, None)]
+        assert e.last_outputs()["data"].dtype == np.int32
+        if _core.CUDA:
+            assert (4, 2) in e.info()["buckets"]
+            assert e.last_outputs()["data"].tolist() == [0, 1, 2, 0]
+        assert e.step() == [(req, 4, "length")]
+        assert e.last_outputs()["data"].dtype == np.float32
+        assert e.last_outputs()["data"].tolist() == [2.5]

@@ -123,12 +123,20 @@ impl RestoreRules {
     }
 
     /// Request-local state has no value at a shared prefix boundary.
-    pub(crate) fn exclude_local_state(&mut self, group: GroupId) {
+    pub(crate) fn exclude_local_state(&mut self, spec: &CacheSpec, group: GroupId) {
         assert_eq!(self.groups[group], GroupRule::Checkpoint);
         self.groups[group] = GroupRule::Inactive;
-        if !self.groups.contains(&GroupRule::Checkpoint) {
-            self.checkpoint_stride = None;
-        }
+        // A private group's alignment places no constraint on a shared prefix.
+        self.checkpoint_stride = self
+            .groups
+            .iter()
+            .zip(spec.groups())
+            .filter_map(|(rule, g)| match (&g.kind, rule) {
+                (GroupKind::State { checkpoint_align, .. }, GroupRule::Checkpoint) => Some(*checkpoint_align),
+                _ => None,
+            })
+            .reduce(lcm)
+            .map(|align| lcm(self.step, align));
     }
 
     pub fn restore(&self) -> StateRestore {

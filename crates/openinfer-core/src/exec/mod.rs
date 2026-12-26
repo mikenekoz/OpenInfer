@@ -113,7 +113,7 @@ pub struct ExecConfig {
     /// Input slots, K: how many steps can be in flight. At least 1.
     pub input_slots: usize,
     /// Steps to capture as CUDA Graphs, each a full set of symbol values within `max`
-    /// (decode buckets are T = B = 1, 2, 4, ...). Duplicates are ignored.
+    /// (for example T = 16, B = 2). Duplicates are ignored.
     pub graph_buckets: Vec<Bindings>,
     /// GPU timing groups for [`Stamps::Detail`]: the node where each group starts, from 0 and
     /// strictly increasing (empty for a graph without nodes). `None`: steps take at most

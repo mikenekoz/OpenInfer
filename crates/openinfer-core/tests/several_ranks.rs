@@ -14,6 +14,7 @@ use openinfer_core::comm::rendezvous::{Config, Rendezvous};
 use openinfer_core::comm::Job;
 use openinfer_core::config::{check_ranks, resolve, Resolved};
 use openinfer_core::engine::lower::Lowered;
+use openinfer_core::engine::plan::{Op, Operation};
 use openinfer_core::engine::{
     build_engine_on, build_follower_on, HostTensor, InputValue, NewRequest, PlacedRows, Sampling,
 };
@@ -56,6 +57,16 @@ fn archive(name: &str, memory: u64) -> Value {
     })
 }
 
+fn two_entries(name: &str, memory: u64) -> Value {
+    let mut a = archive(name, memory);
+    let entries = a["model"]["entries"].as_array_mut().unwrap();
+    let mut next = entries[0].clone();
+    next["name"] = json!("another");
+    next["graph"]["outputs"]["which"] = json!(3);
+    entries.push(next);
+    a
+}
+
 fn resolved(archive: &Value) -> Resolved {
     resolve(&archive.to_string()).unwrap()
 }
@@ -80,7 +91,7 @@ fn the_others_run_what_the_first_decides() {
         let mut job = job(Rendezvous::join(&addr, config(1)).unwrap());
         // this one has room for fewer units
         let (mut follower, report) =
-            build_follower_on(&rank, resolved(&archive("follower", 40 << 10)), &mut job).unwrap();
+            build_follower_on(&rank, resolved(&two_entries("follower", 40 << 10)), &mut job).unwrap();
         for step in steps {
             follower.run(&step).unwrap();
             ran_tx.send(follower.device().last_outputs().clone()).unwrap();
@@ -90,7 +101,8 @@ fn the_others_run_what_the_first_decides() {
 
     let rank = Rank::new(0);
     let mut job = job(Rendezvous::host(listener, config(0)).unwrap());
-    let (mut engine, report) = build_engine_on(&rank, resolved(&archive("leader", 1 << 20)), Some(&mut job)).unwrap();
+    let (mut engine, report) =
+        build_engine_on(&rank, resolved(&two_entries("leader", 1 << 20)), Some(&mut job)).unwrap();
     engine.device_mut().lead(Box::new(move |step| {
         tell.send(step.clone()).unwrap();
         Ok(())
@@ -136,8 +148,13 @@ fn the_others_run_what_the_first_decides() {
             inputs: given.map(|v| ("media".to_owned(), v)).into_iter().collect(),
             trace_id: None,
         };
-        engine.submit(request, i as u64).unwrap();
+        let ops = vec![
+            Operation { entry: 0, op: Op::Scan, start: 0, end: request.prompt.len() as u32, source: None },
+            Operation { entry: 1, op: Op::Loop, start: 0, end: 0, source: Some(0) },
+        ];
+        engine.submit_plan(request, vec![], i as u64, Some(ops)).unwrap();
     }
+    let mut saw_second = false;
     let (mut now, mut seen, mut media) = (10, 0, Vec::new());
     while engine.pending() > 0 {
         now += 1;
@@ -148,10 +165,12 @@ fn the_others_run_what_the_first_decides() {
         while seen < stats.graph_steps + stats.eager_steps {
             seen += 1;
             let theirs = ran.recv_timeout(Duration::from_secs(5)).unwrap();
+            saw_second |= theirs.contains_key("which");
             assert_eq!(engine.device().last_outputs(), &theirs);
             media.extend(theirs["media"].bytes.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)));
         }
     }
+    assert!(saw_second);
     assert!(seen > 6 && ran.try_recv().is_err());
     // the value was among it
     assert!((10..16).chain(100..108).all(|v| media.contains(&v)), "{media:?}");

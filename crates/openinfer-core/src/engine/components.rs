@@ -393,7 +393,7 @@ impl Bucket {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerialConfig {
-    /// Step shapes captured as CUDA Graphs (`T = B = n`). `None` (null): the powers of two
+    /// Step shapes captured as CUDA Graphs (a pair `(T, B)` or `T = B = n`). `None` (null): the powers of two
     /// up to 64 that fit `max_rows` and `max_tokens`; empty: eager execution only.
     #[serde(default)]
     pub buckets: Option<Vec<Bucket>>,

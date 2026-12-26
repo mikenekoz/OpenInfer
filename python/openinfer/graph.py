@@ -157,8 +157,8 @@ def entry(fn=None, *, chunkable: bool = False, positions: str = "append"):
     - `chunkable`: whether an input range may be split across steps (`scan`).
     - `positions`: `"append"` for new sequence positions, `"reuse"` to run at existing ones.
 
-    Extra arguments after `step` take intermediate tensors from earlier entries and must be
-    annotated with `oi.Input([oi.T, ...], dtype)`.
+    A reuse entry takes one intermediate tensor after `step`, annotated with
+    `oi.Input([oi.T, ...], dtype)`. An append entry takes only `step`.
     """
     if not isinstance(chunkable, bool):
         raise TypeError(f"entry: chunkable must be a bool, got {chunkable!r}")
