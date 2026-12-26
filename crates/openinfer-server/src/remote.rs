@@ -18,12 +18,12 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use openinfer_core::api::trace::Tracer;
 use openinfer_core::engine::HostTensor;
-use openinfer_core::stage::{resolve_stage, StageSignature};
-use openinfer_core::values::ValueInfo;
+use openinfer_core::stage::{resolve_stage, CallData, CallValue, PreparedCall, StageSignature, ValueRows};
+use openinfer_core::values::{ValueInfo, UNIT};
 use tokio::sync::watch;
 
 use crate::backend::{Backend, Event, EventSink, GivenInput, Submission};
-use crate::ipc::{read_frame, EngineInfo, FromRank, Submit, ToRank, WireInput, WireRows};
+use crate::ipc::{read_frame, EngineInfo, FromRank, Submit, ToRank, WireCallInput, WireInput, WireRows};
 use crate::output::{Delta, Split};
 use crate::program::{PartArchive, ProgramSpec};
 use crate::worker::writer;
@@ -32,11 +32,20 @@ use crate::worker::writer;
 pub struct Remote {
     links: Vec<Link>,
     parts: Vec<Part>,
-    /// Values the front holds, and the rank each is on.
-    values: Mutex<HashMap<u64, (usize, ValueInfo)>>,
+    /// Values the front holds.
+    values: Mutex<HashMap<u64, Known>>,
+    /// Bytes for values of other ranks, on each rank whose stages read any.
+    transfer_memory: u64,
     next: AtomicU64,
     state: Arc<State>,
     tracer: Tracer,
+}
+
+/// A value the front holds: the rank it is on, and the stage that makes it.
+struct Known {
+    rank: usize,
+    part: usize,
+    info: ValueInfo,
 }
 
 /// The connection to one rank.
@@ -82,14 +91,34 @@ impl State {
 }
 
 enum Part {
-    Stage { signature: Arc<StageSignature>, ranks: Vec<usize> },
-    Engine { info: EngineInfo, replicas: Vec<Replica> },
+    /// `room`: the bytes it has for outputs, on each of the ranks.
+    Stage {
+        name: String,
+        signature: Arc<StageSignature>,
+        ranks: Vec<usize>,
+        room: Vec<u64>,
+    },
+    Engine {
+        info: EngineInfo,
+        replicas: Vec<Replica>,
+    },
 }
 
 struct Replica {
     rank: usize,
     pending: Arc<AtomicUsize>,
     seen: Mutex<Seen>,
+}
+
+/// What `run` calls a stage with.
+pub enum CallArg {
+    Host(HostTensor),
+    /// Rows `first .. first + rows` of a value.
+    Rows {
+        value: u64,
+        first: u32,
+        rows: u32,
+    },
 }
 
 /// Prompts a replica was sent, as chained hashes of their blocks.
@@ -139,26 +168,41 @@ impl Remote {
         }
         drop(ready_tx);
         let mut infos: Vec<Vec<Option<EngineInfo>>> = vec![Vec::new(); links.len()];
+        let mut rooms: Vec<Vec<Option<u64>>> = vec![Vec::new(); links.len()];
         for _ in 0..links.len() {
-            let (rank, engines) = ready.recv().map_err(|_| "a rank ended while starting".to_string())??;
-            infos[rank] = engines;
+            let (rank, engines, stages) = ready.recv().map_err(|_| "a rank ended while starting".to_string())??;
+            (infos[rank], rooms[rank]) = (engines, stages);
         }
+        let missing = |name: &str| format!("{name}: its rank does not have it");
         let parts = spec.parts.iter().enumerate().map(|(i, part)| {
             Ok(match &part.archive {
                 PartArchive::Stage(archive) => {
                     let resolved = resolve_stage(&archive.to_string()).map_err(|e| format!("{}: {e}", part.name))?;
-                    Part::Stage { signature: resolved.signature, ranks: part.ranks.clone() }
+                    let ranks = part.ranks.concat();
+                    let room = ranks.iter().map(|&r| rooms[r].get(i).copied().flatten());
+                    let room = room.collect::<Option<_>>().ok_or_else(|| missing(&part.name))?;
+                    Part::Stage { name: part.name.clone(), signature: resolved.signature, ranks, room }
                 }
                 PartArchive::Engine(_) => {
-                    let replica = |&rank| Replica { rank, pending: Arc::default(), seen: Mutex::default() };
-                    let info = infos[part.ranks[0]].get(i).copied().flatten();
-                    let info = info.ok_or_else(|| format!("{}: its rank does not have it", part.name))?;
+                    // requests go to the first rank of a replica
+                    let replica =
+                        |r: &Vec<usize>| Replica { rank: r[0], pending: Arc::default(), seen: Mutex::default() };
+                    let info = infos[part.ranks[0][0]].get(i).copied().flatten();
+                    let info = info.ok_or_else(|| missing(&part.name))?;
                     Part::Engine { info, replicas: part.ranks.iter().map(replica).collect() }
                 }
             })
         });
         let parts = parts.collect::<Result<_, String>>()?;
-        Ok(Self { links, parts, values: Mutex::default(), next: AtomicU64::new(0), state, tracer: Tracer::new() })
+        Ok(Self {
+            links,
+            parts,
+            values: Mutex::default(),
+            transfer_memory: spec.transfer_memory,
+            next: AtomicU64::new(0),
+            state,
+            tracer: Tracer::new(),
+        })
     }
 
     fn send(&self, rank: usize, message: ToRank, blobs: Vec<Vec<u8>>) {
@@ -171,14 +215,26 @@ impl Remote {
     pub fn call(
         &self,
         part: usize,
-        inputs: BTreeMap<String, HostTensor>,
+        inputs: BTreeMap<String, CallArg>,
     ) -> Result<Vec<(String, u64, ValueInfo)>, String> {
-        let Some(Part::Stage { signature, ranks }) = self.parts.get(part) else {
+        let Some(Part::Stage { signature, ranks, .. }) = self.parts.get(part) else {
             return Err("this part of the program is not a stage".into());
         };
-        let call = signature.prepare(inputs)?;
+        let given = inputs.into_iter().map(|(name, arg)| {
+            let value = match arg {
+                CallArg::Host(t) => CallValue::Host(t),
+                CallArg::Rows { value, first, rows } => {
+                    let values = lock(&self.values);
+                    let known = values.get(&value).ok_or_else(|| format!("input {name:?}: its handle was released"))?;
+                    CallValue::Rows(ValueRows { value, info: known.info.clone(), first, rows })
+                }
+            };
+            Ok((name, value))
+        });
+        let call = signature.prepare(given.collect::<Result<_, String>>()?)?;
         let digest = call.outputs[0].digest;
         let rank = ranks[u64::from_le_bytes(digest[..8].try_into().expect("eight bytes")) as usize % ranks.len()];
+        self.check_room(part, rank, &call)?;
         let first = self.next.fetch_add(call.outputs.len() as u64, Ordering::Relaxed);
         let outputs: Vec<(String, u64, ValueInfo)> = signature
             .output_names()
@@ -187,19 +243,74 @@ impl Remote {
             .map(|(i, (name, info))| (name.to_owned(), first + i as u64, info))
             .collect();
         let mut values = lock(&self.values);
-        values.extend(outputs.iter().map(|(_, value, info)| (*value, (rank, info.clone()))));
+        let (mut wire_inputs, mut blobs, mut lent) = (Vec::new(), Vec::new(), HashSet::new());
+        for input in call.inputs {
+            wire_inputs.push(match input {
+                CallData::Bytes(bytes) => {
+                    blobs.push(bytes);
+                    WireCallInput::Host
+                }
+                CallData::Value { value, from, bytes } => {
+                    let known = values.get(&value).ok_or("a handle was released during the call")?;
+                    if known.rank != rank {
+                        lent.insert((known.rank, value));
+                    }
+                    WireCallInput::Value { value, home: known.rank, info: (&known.info).into(), from, bytes }
+                }
+            });
+        }
+        for (home, value) in lent {
+            self.send(home, ToRank::Lend { value }, Vec::new());
+        }
+        values.extend(outputs.iter().map(|(_, value, info)| (*value, Known { rank, part, info: info.clone() })));
         let wire = outputs.iter().map(|(_, value, info)| (*value, info.into())).collect();
         // under the lock: whoever sees the value sends after this
-        self.send(rank, ToRank::Call { part, items: call.items, outputs: wire }, call.inputs);
+        self.send(rank, ToRank::Call { part, items: call.items, inputs: wire_inputs, outputs: wire }, blobs);
         Ok(outputs)
     }
 
-    /// Let go of a value [`Self::call`] returned.
-    pub fn release(&self, value: u64) {
-        let mut values = lock(&self.values);
-        if let Some((rank, _)) = values.remove(&value) {
-            self.send(rank, ToRank::Release { value }, Vec::new());
+    /// Whether what a call reads and what it makes can all be on `rank` at the same time: it would never run
+    /// otherwise. The error says what does not fit.
+    fn check_room(&self, part: usize, rank: usize, call: &PreparedCall) -> Result<(), String> {
+        let units = |info: &ValueInfo| info.bytes.div_ceil(UNIT) * UNIT;
+        // by the memory they are in: a stage's on this rank, or that for values of other ranks
+        let mut need: BTreeMap<Option<usize>, u64> = BTreeMap::new();
+        *need.entry(Some(part)).or_default() += call.outputs.iter().map(units).sum::<u64>();
+        let values = lock(&self.values);
+        let mut seen = HashSet::new(); // equal values are one
+        for known in call.reads().filter_map(|id| values.get(&id.0)) {
+            if seen.insert(known.info.digest) {
+                *need.entry((known.rank == rank).then_some(known.part)).or_default() += units(&known.info);
+            }
         }
+        for (memory, need) in need {
+            let (have, what) = match memory.map(|p| &self.parts[p]) {
+                Some(Part::Stage { name, ranks, room, .. }) => {
+                    let at = ranks.iter().position(|&r| r == rank).expect("a value is where its stage is");
+                    (room[at], format!("{name} has room for {} bytes of outputs", room[at]))
+                }
+                _ => {
+                    let have = self.transfer_memory.div_ceil(UNIT) * UNIT;
+                    (have, format!("transfer_memory is {have} bytes"))
+                }
+            };
+            if need > have {
+                return Err(format!("this call needs {need} bytes of values at the same time, and {what}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Let go of a value [`Self::call`] returned. Reads of it that were not answered yet never are.
+    pub fn release(&self, value: u64) {
+        let dropped = {
+            let mut values = lock(&self.values);
+            let Some(known) = values.remove(&value) else { return };
+            let dropped = lock(&self.links[known.rank].waiting.reads).remove(&value);
+            self.send(known.rank, ToRank::Release { value }, Vec::new());
+            dropped
+        };
+        dropped.into_iter().flatten().for_each(|done| done(Err("the value was released".into())));
     }
 
     /// Have `done` called with a value's bytes, on another thread, when it is there.
@@ -209,7 +320,7 @@ impl Remote {
             let values = lock(&self.values);
             match values.get(&value) {
                 None => Some((done, "the value was released")),
-                Some(&(rank, _)) => {
+                Some(&Known { rank, .. }) => {
                     let mut reads = lock(&self.links[rank].waiting.reads);
                     if self.healthy() {
                         reads.entry(value).or_default().push(done);
@@ -270,12 +381,12 @@ impl Remote {
                 GivenInput::Rows(rows) => {
                     let mut wire = Vec::with_capacity(rows.len());
                     for r in rows {
-                        let (home, info) =
+                        let known =
                             values.get(&r.value).ok_or_else(|| format!("input {name:?}: its handle was released"))?;
-                        if *home != rank {
-                            lent.insert((*home, r.value));
+                        let (home, info) = (known.rank, (&known.info).into());
+                        if home != rank {
+                            lent.insert((home, r.value));
                         }
-                        let (home, info) = (*home, info.into());
                         wire.push(WireRows { value: r.value, home, info, token: r.token, row: r.row, len: r.len });
                     }
                     WireInput::Rows { rows: wire }
@@ -385,7 +496,8 @@ impl Seen {
     }
 }
 
-type Ready = Result<(usize, Vec<Option<EngineInfo>>), String>;
+/// The rank, and what [`FromRank::Ready`] says of its parts.
+type Ready = Result<(usize, Vec<Option<EngineInfo>>, Vec<Option<u64>>), String>;
 
 /// Take what rank `rank` sends, until the connection ends.
 fn listen(rank: usize, stream: UnixStream, waiting: &Waiting, state: &State, ready: std::sync::mpsc::Sender<Ready>) {
@@ -394,9 +506,9 @@ fn listen(rank: usize, stream: UnixStream, waiting: &Waiting, state: &State, rea
     let why = loop {
         match read_frame::<FromRank>(&mut from) {
             Ok(Some((message, mut blobs))) => match message {
-                FromRank::Ready { engines } => {
+                FromRank::Ready { engines, stages } => {
                     if let Some(tx) = ready.take() {
-                        tx.send(Ok((rank, engines))).ok();
+                        tx.send(Ok((rank, engines, stages))).ok();
                     }
                 }
                 FromRank::Failed { message } => break message,
@@ -453,14 +565,16 @@ mod tests {
 
     /// Two replicas of an engine, played by the test: what each is sent, and the way to answer.
     fn replicas() -> (Remote, Vec<(mpsc::Receiver<ToRank>, UnixStream)>) {
-        let spec = json!({"version": 1, "parts": [{"name": "lm", "ranks": [0, 1], "archive": {"engine": {}}}],
+        let spec = json!({"version": crate::program::PROGRAM_VERSION,
+            "parts": [{"name": "lm", "ranks": [[0], [1]], "archive": {"engine": [{}]}}],
             "devices": [0, 0], "checkpoint": "/x", "transfer_memory": 1});
         let spec = ProgramSpec::parse(&spec.to_string()).unwrap();
         let (mut ours, mut theirs) = (Vec::new(), Vec::new());
         for _ in 0..2 {
             let (a, mut b) = UnixStream::pair().unwrap();
             let info = EngineInfo { sampling: true, max_top_logprobs: None, max_seq_len: 100 };
-            write_frame(&mut b, &FromRank::Ready { engines: vec![Some(info)] }, &[] as &[Vec<u8>]).unwrap();
+            write_frame(&mut b, &FromRank::Ready { engines: vec![Some(info)], stages: vec![None] }, &[] as &[Vec<u8>])
+                .unwrap();
             let (tx, rx) = mpsc::channel();
             let mut from = b.try_clone().unwrap();
             std::thread::spawn(move || {

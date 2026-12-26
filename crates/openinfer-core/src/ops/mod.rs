@@ -197,7 +197,7 @@ impl OpDef {
 
 /// One use of an op: fixed attrs and the kernel's private state. Destroyed on drop.
 ///
-/// `!Send`: created, launched and destroyed on the device thread (design doc 3.2).
+/// `!Send`: created, launched and destroyed on the device thread.
 ///
 /// ```compile_fail
 /// fn needs_send<T: Send>() {}

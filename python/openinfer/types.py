@@ -52,7 +52,7 @@ def check_dtype(t: object, what: str) -> ScalarType:
 
 
 class Array:
-    """A fixed-length array field in attrs: `oi.array(oi.i32, 3)` is `int32_t[3]`."""
+    """A field that is an array of fixed length: `int32_t sections[3]`."""
 
     __slots__ = ("scalar", "length")
 
@@ -65,7 +65,7 @@ class Array:
         self.length = length
 
     def __repr__(self) -> str:
-        return f"oi.array({self.scalar!r}, {self.length})"
+        return f"{self.scalar!r}[{self.length}]"
 
 
 def array(scalar: ScalarType, length: int) -> Array:
@@ -73,11 +73,7 @@ def array(scalar: ScalarType, length: int) -> Array:
 
 
 class Attrs:
-    """The attrs layout of an op: ordered fields, laid out like a C struct.
-
-    `oi.Attrs(eps=oi.f32, weight_offset_one=oi.i32)` is
-    `struct { float eps; int32_t weight_offset_one; }`. Field order is argument order.
-    """
+    """The fields of an op's `OI_ATTRS`, in order, laid out as in C."""
 
     __slots__ = ("fields",)
 
@@ -87,8 +83,7 @@ class Attrs:
                 continue
             if not isinstance(ty, ScalarType) or not ty.attr:
                 raise TypeError(
-                    f"attrs field {name!r}: expected one of oi.i32, oi.i64, oi.u32, oi.f32, oi.f64, "
-                    f"oi.bool_ or oi.array(...), got {ty!r}"
+                    f"attrs field {name!r}: expected i32, i64, u32, f32, f64, bool or an array, got {ty!r}"
                 )
         self.fields: dict[str, ScalarType | Array] = dict(fields)
 
@@ -118,7 +113,7 @@ class Attrs:
         return out
 
     def __repr__(self) -> str:
-        return "oi.Attrs(" + ", ".join(f"{n}={t!r}" for n, t in self.fields.items()) + ")"
+        return "Attrs(" + ", ".join(f"{n}={t!r}" for n, t in self.fields.items()) + ")"
 
 
 _INT_RANGE = {"i32": (-(2**31), 2**31 - 1), "i64": (-(2**63), 2**63 - 1), "u32": (0, 2**32 - 1)}

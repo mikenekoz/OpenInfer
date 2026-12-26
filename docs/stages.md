@@ -1,5 +1,7 @@
 # Stage：用户摆放计算，框架管理资源
 
+> 文中提到的 `check_media.py`、`check_isolation.py` 已从示例里清掉，需要时在提交 3a84f37 里找；端到端的对比现在是 `scripts/check_qwen3_5.py`。
+
 > 状态：2026-12-25 讨论定下方向，同日实现了自定义输入、`Stage` 与句柄、`oi.start`、`oi.host`、`oi.serve`，以及跨 rank（每个副本一张卡）。**还没做**：一个副本多张卡（TP）、prefill 与 decode 分离、Stage 之间流式传数据。标注「建议」的内容还没有确认。
 >
 > 实现时有几处和讨论时的草图不同，列在 3.6。
@@ -44,17 +46,17 @@ CKPT = "/models/Qwen3.5-4B"
 vision  = oi.Stage(build_vision(), CKPT, memory=3 << 29, max_items=2048, ranks=[[1]])
 thinker = oi.Engine(build_thinker(), CKPT, memory=12 << 30, max_seq_len=4096, ranks=[[0]])
 
-async def run(p, req):
+def run(p, req):
     if not req.media:
         return p.lm.generate(req.tokens)
-    x = await p.prepare(req.tokens, req.media)
-    media = [p.vision(**image).at(first) for image, first in zip(x.images, x.firsts)]
-    return p.lm.generate(x.tokens, media=media, position_offset=x.position_offset)
+    x = p.prepare(req.tokens, req.media)
+    media = [p.vision(**call.inputs).at(call.first) for call in x.calls]
+    return p.lm.generate(x.tokens, media=media, is_media=x.is_media)
 
 oi.serve(run, prepare=oi.host(preprocess, workers=2), vision=vision, lm=thinker, port=8000)
 ```
 
-完整的例子是 `examples/qwen3_5/Qwen3.5-4B-vision.py`。
+完整的例子是 `examples/qwen3_5/Qwen3.5-4B.py`。
 
 - `oi.serve(run, 名字=部件, ...)`：部件是 `oi.Stage`、`oi.Engine`、`oi.host`，`run` 里用 `p.名字` 调用。
 - 同样的部件可以用 `with oi.start(vision=..., lm=...) as p:` 在当前进程、一张卡上跑，用来调试和对齐（4.1）。
@@ -93,10 +95,10 @@ oi.serve(run, prepare=oi.host(preprocess, workers=2), vision=vision, lm=thinker,
 
 - **Python 只串联计算、传递句柄**，张量不经过它；**Python 不在每步循环里**，逐 token 的循环仍全部在 Rust。
 - 返回 `p.<engine>.generate(...)`：token 从 rank 经 Rust 直接发给客户端，不逐个经过 Python。
-- 调用 `Stage` 立刻返回句柄，不用 `await`；只有 Python 自己要读数据时才 `await handle.numpy()`。
+- 调用 `Stage` 立刻返回句柄；只有 Python 自己要读数据时才用 `handle.numpy()`，它会等数据算好。
 - 一次 `Stage` 调用对应一个可复用的单位（如一张图）。多张图就调用多次，框架负责合批，复用也以它为单位。
 - 抛 `ValueError` 是客户端的错（HTTP 400，带上错误信息）；其他异常打印在服务端，客户端只收到一个不说明原因的 500。都只影响这一个请求。客户端断开时 `run` 被取消。
-- 所有请求的 `run` 在同一个线程上，耗时的计算要放进 `oi.host`。它的进程崩溃（比如图片解码库遇到坏文件）只影响当时那一次调用，会自动补一个新的。
+- 每个请求的 `run` 有自己的线程，但 Python 同一时刻只运行其中一个，所以耗时的计算要放进 `oi.host`。客户端断开后，`run` 在下一次用到 `p` 时结束。它的进程崩溃（比如图片解码库遇到坏文件）只影响当时那一次调用，会自动补一个新的。
 - 带图片的请求体很大，读入之前先按总量限流（`body_memory`，默认 1 GiB），超出返回 503。
 
 ### 3.5 模型里读自定义输入
@@ -244,7 +246,7 @@ with oi.start(vision=stage, lm=engine) as p:            # 同一进程、同一�
 | Stage | `stage.rs`（检查、合批、执行）；`python/openinfer/stage.py` |
 | 同一 rank 共享的东西 | `rank.rs`（一条 stream、数据池、从别的 rank 收数据） |
 | 程序 | `openinfer-server` 的 `program.rs`、`worker.rs`、`remote.rs`、`ipc.rs`；`python/openinfer/program.py` |
-| 示例 | `examples/qwen3_5/vision.py`、`Qwen3.5-4B-vision.py` |
+| 示例 | `examples/qwen3_5/vision.py`、`Qwen3.5-4B.py` |
 
 **还没有：** 副本内多 rank（TP）、prefill 与 decode 分离、Stage 之间流式传数据、Stage 与跨 rank 搬运的追踪。
 

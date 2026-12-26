@@ -1,5 +1,4 @@
-//! The engine core: requests, the scheduler, the KV manager and a device, one step at a time
-//! (docs/design.md 7.5).
+//! The engine core: requests, the scheduler, the KV manager and a device, one step at a time.
 //!
 //! [`Engine::step`] runs one scheduling round: deliver events, ask the scheduler, validate the
 //! decision (an illegal one is an [`EngineError::Decision`]: the caller stops the instance),
@@ -9,7 +8,7 @@
 //!
 //! M0 is synchronous: one step at a time, run to completion on the calling thread.
 //!
-//! Tracing (docs/design.md 7.8): the engine owns its [`Tracer`] and at most one [`Capture`]. The
+//! Tracing: the engine owns its [`Tracer`] and at most one [`Capture`]. The
 //! capture's writer thread opens and closes seconds windows on time by itself; a steps window
 //! counts device steps, which only the engine sees.
 
@@ -548,6 +547,10 @@ impl<D: Device> Engine<D> {
         &self.device
     }
 
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
+
     pub fn capabilities(&self) -> DeviceCapabilities {
         self.device.capabilities()
     }
@@ -587,7 +590,7 @@ impl<D: Device> Engine<D> {
         let spans = self.input_spans(&inputs, 0..req.prompt.len() as Pos);
         path.extend(&req.prompt, &spans).map_err(|e| EngineError::Request(e.to_string()))?;
         // a request holds all its values while it waits for them: too many would wait forever
-        store.fit_together(&inputs.held().collect::<Vec<_>>()).map_err(|(have, need)| {
+        store.fit_together(&inputs.held().collect::<Vec<_>>(), &[]).map_err(|(have, need)| {
             EngineError::Request(format!("its values take {need} bytes, but their stage has {have} for outputs"))
         })?;
         // nothing below fails: the request ends with `end`, which lets go of the values
@@ -721,7 +724,7 @@ impl<D: Device> Engine<D> {
         Ok(outputs)
     }
 
-    /// The round's span, named after what it ran (docs/design.md 7.8): `decode B=<rows>` (the real
+    /// The round's span, named after what it ran: `decode B=<rows>` (the real
     /// rows; its `b` arg and the GPU's `gpu.graph B=<b>` are the bucket's), `prefill`, `mixed` or
     /// `idle`. Recorded at the end, when that is known.
     fn trace_round(&mut self, start: u64, now: Tick) {

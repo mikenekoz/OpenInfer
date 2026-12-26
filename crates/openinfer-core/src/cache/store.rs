@@ -1,4 +1,4 @@
-//! Block store: the bookkeeping of one pool's units (docs/design.md, section 7.4.3).
+//! Block store: the bookkeeping of one pool's units.
 //!
 //! Only bookkeeping: which units are free, who holds them, which may be written. It never
 //! touches device memory. Every unit is in one of these states:
@@ -22,7 +22,7 @@
 //! cannot be sealed, retained or leased again, only its remaining leases can end.
 //!
 //! Misuse (double release, writing a sealed unit, ...) is an error, never silently ignored:
-//! the caller treats it as a bug and stops (design doc 7.10).
+//! the caller treats it as a bug and stops.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

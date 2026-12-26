@@ -1,7 +1,7 @@
 //! The framework on a real GPU: compiling ops with nvcc and caching them, the executor, CUDA
 //! Graphs, timing stamps, the paged cache and the engine end to end. The example ops
 //! (examples/qwen3_5/kernel) only stand in for a user's: ops are not tested here, their authors
-//! check them (docs/design.md 5).
+//! check them.
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
@@ -13,20 +13,20 @@ use openinfer_core::ops::{Compiler, OpRegistry};
 
 mod common;
 
-use common::gpu::{assert_close, values, Gpu, KERNELS};
+use common::gpu::{assert_close, kernel, values, Gpu, KERNELS};
 
 #[test]
 fn compiled_ops_are_cached() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("op-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let compiler = Compiler::detect().unwrap().with_cache_dir(dir.clone());
-    let src = PathBuf::from(format!("{KERNELS}/add.cu"));
+    let src = PathBuf::from(kernel("add.cu"));
     let lib = compiler.compile(&src, &[], false).unwrap();
     let mtime = std::fs::metadata(&lib).unwrap().modified().unwrap();
     assert_eq!(compiler.compile(&src, &[], false).unwrap(), lib);
     assert_eq!(std::fs::metadata(&lib).unwrap().modified().unwrap(), mtime);
     // a different file gets its own library
-    assert_ne!(compiler.compile(&PathBuf::from(format!("{KERNELS}/argmax.cu")), &[], false).unwrap(), lib);
+    assert_ne!(compiler.compile(&PathBuf::from(kernel("argmax.cu")), &[], false).unwrap(), lib);
     // linking another library is another build
     let linked = compiler.compile(&src, &["cublasLt".to_string()], false).unwrap();
     assert_ne!(linked, lib);
@@ -35,15 +35,15 @@ fn compiled_ops_are_cached() {
     // paths with spaces work, and editing an included header rebuilds the op
     let spaced = dir.join("my kernels");
     std::fs::create_dir_all(&spaced).unwrap();
-    for f in ["add.cu", "common.cuh"] {
+    for f in ["embedding.cu", "common.cuh"] {
         std::fs::copy(format!("{KERNELS}/{f}"), spaced.join(f)).unwrap();
     }
-    let first = compiler.compile(&spaced.join("add.cu"), &[], false).unwrap();
-    assert_eq!(compiler.compile(&spaced.join("add.cu"), &[], false).unwrap(), first);
+    let first = compiler.compile(&spaced.join("embedding.cu"), &[], false).unwrap();
+    assert_eq!(compiler.compile(&spaced.join("embedding.cu"), &[], false).unwrap(), first);
     let header = spaced.join("common.cuh");
     let text = std::fs::read_to_string(&header).unwrap();
     std::fs::write(&header, format!("{text}\n// edited\n")).unwrap();
-    assert_ne!(compiler.compile(&spaced.join("add.cu"), &[], false).unwrap(), first);
+    assert_ne!(compiler.compile(&spaced.join("embedding.cu"), &[], false).unwrap(), first);
 
     // a compile error carries nvcc's message
     let bad = dir.join("bad.cu");
@@ -68,7 +68,7 @@ fn model_graph() -> openinfer_api::graph::Graph {
     use openinfer_api::graph::Graph;
     const H: usize = MODEL_H;
     const V: usize = MODEL_V;
-    let src = |f: &str| format!("{KERNELS}/{f}");
+    let src = kernel;
     let norm_attrs = serde_json::json!([["eps", "f32"], ["weight_offset_one", "i32"]]);
     let norm = serde_json::json!({"eps": 1e-6, "weight_offset_one": 1});
     let g = serde_json::json!({
@@ -212,7 +212,7 @@ fn executor_drops_with_steps_in_flight() {
     let n = 1 << 22; // 4M f32 per add: long enough to still run when the executor is dropped
     let g = serde_json::json!({
         "version": 2,
-        "ops": [{"name": "add_f32", "source": format!("{KERNELS}/add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []}],
+        "ops": [{"name": "add_f32", "source": kernel("add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []}],
         "tensors": [
             {"kind": "input", "id": 0, "name": "x", "shape": [n], "dtype": "f32"},
             {"kind": "activation", "id": 1, "shape": [n], "dtype": "f32"},
@@ -427,7 +427,7 @@ fn paged_kv_through_the_executor() {
     const D: usize = 32;
     const BS: usize = 4;
     const M: usize = 4; // block table width
-    let src = |f: &str| format!("{KERNELS}/{f}");
+    let src = kernel;
     let g = serde_json::json!({
         "version": 2,
         "ops": [
@@ -581,7 +581,7 @@ fn engine_batches_and_caches_like_single_requests() {
     const H: usize = 64; // hidden = vocab of the greedy pick; 2 heads of 32
     const BS: usize = 4;
     const M: usize = 16; // 64 tokens
-    let src = |f: &str| format!("{KERNELS}/{f}");
+    let src = kernel;
     let g = serde_json::json!({
         "version": 2,
         "ops": [
@@ -653,7 +653,7 @@ fn engine_batches_and_caches_like_single_requests() {
             cfg,
             kv,
             SplitScheduler::new(3),
-            ExecutorDevice::new(exec, tracer.clone(), openinfer_core::trace::GpuDetail::Step).unwrap(),
+            ExecutorDevice::new(exec, None, tracer.clone(), openinfer_core::trace::GpuDetail::Step).unwrap(),
             tracer,
         )
         .unwrap()
@@ -706,7 +706,7 @@ fn engine_batches_and_caches_like_single_requests() {
     assert_eq!(generate(&mut batched, &prompts), want);
     // again, from the prefix cache
     assert_eq!(generate(&mut batched, &prompts), want);
-    let stats = batched.device().executor().stats();
+    let stats = batched.device().stats();
     assert!(stats.graph_steps > 0, "decode steps replayed CUDA graphs: {stats:?}");
     assert!(batched.kv().stats().cached_units > 0);
     gpu.stream.synchronize().unwrap();

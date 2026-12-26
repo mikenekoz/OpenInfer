@@ -4,15 +4,13 @@ from pathlib import Path
 import pytest
 
 import openinfer as oi
+from made_up import declare
 
 K = Path(__file__).parents[2] / "examples" / "qwen3_5" / "kernel"
 BF16, F32, I32 = oi.bf16, oi.f32, oi.i32
 
-add = oi.register_op("add_bf16", source=K / "add.cu", inputs=[BF16, BF16], outputs=[BF16])
-embedding = oi.register_op(
-    "embedding_bf16", source=K / "embedding.cu", inputs=[I32, BF16], outputs=[BF16],
-    shape=lambda ids, table: [[ids[0], table[1]]],
-)
+add = declare("add", "bf16 x[N, H], bf16 w[...] -> bf16 y[N, H]")
+embedding = oi.op(K / "embedding.cu")
 
 
 class MLP(oi.Module):
@@ -170,8 +168,8 @@ def test_example_weights_against_the_checkpoint():
     m = mod.trace().weights
     m.validate()
     targets = {t["name"]: t for t in m.data["targets"]}
-    assert len(targets) == 402  # 24 DeltaNet layers x 13, 8 attention layers x 11, embedding, final norm
-    assert targets["layers.0.mlp.gate_up.weight"]["shape"] == [18432, 2560]
+    assert len(targets) == 306  # 24 DeltaNet layers x 10, 8 attention layers x 8, embedding, final norm
+    assert targets["layers.0.mlp.gate_up"]["shape"] == [18432, 2560]
     assert targets["layers.0.mixer.dt_bias"]["dtype"] == "f32"
     path = checkpoint()
     if path is None:

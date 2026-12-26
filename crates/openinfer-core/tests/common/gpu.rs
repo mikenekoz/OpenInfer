@@ -8,6 +8,15 @@ use openinfer_core::ops::{Compiler, OpRegistry};
 
 pub const KERNELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/qwen3_5/kernel");
 
+/// An op that only tests need, or one of the example.
+pub fn kernel(file: &str) -> String {
+    let own = format!("{}/tests/kernel/{file}", env!("CARGO_MANIFEST_DIR"));
+    match std::path::Path::new(&own).exists() {
+        true => own,
+        false => format!("{KERNELS}/{file}"),
+    }
+}
+
 pub struct Gpu {
     pub compiler: Compiler,
     pub reg: OpRegistry,

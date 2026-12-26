@@ -212,7 +212,7 @@ fn values_cross_from_rank_to_rank() {
     }
     assert!(b.run_imports().unwrap() && !b.run_imports().unwrap());
     assert_eq!(b.read(there[1]).unwrap(), a.read(ids[1]).unwrap());
-    assert_eq!(b.read(there[2]).unwrap(), None, "no room");
+    assert!(!b.values().borrow().is_ready(there[2]).unwrap(), "no room");
     release(there[0]);
     assert!(b.run_imports().unwrap());
     assert_eq!(b.read(there[2]).unwrap(), a.read(ids[2]).unwrap());
@@ -283,6 +283,121 @@ fn waiters_that_hold_parts_of_what_each_other_need_all_get_it() {
     assert_eq!(to.read(last).unwrap().unwrap().bytes, bytes(7));
 }
 
+/// A stage that gives back its two inputs `x` and `y`, both `[P, 2]`, or only the first; with room for `units`.
+fn echo(rank: &Rank, units: u64, both: bool) -> usize {
+    let mut v = archive(units * UNIT + UNIT / 2, 4, 1);
+    let graph = &mut v["model"]["graph"];
+    graph["tensors"][1] = json!({"kind": "input", "id": 1, "name": "y", "shape": ["P", 2], "dtype": "i32"});
+    graph["outputs"] = if both { json!({"a": 0, "b": 1}) } else { json!({"a": 0}) };
+    rank.add_stage(build_stage(rank, resolve_stage(&v.to_string()).unwrap()).unwrap().0)
+}
+
+#[test]
+fn whatever_can_run_does_in_the_end() {
+    // Requests that call a few small stages, on what they computed before and on what others did, and hold it.
+    // Every call and every request fits when it is alone.
+    for seed in 0..50u64 {
+        let mut state = seed + 1;
+        let mut random = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let rank = Rank::new(0);
+        let stages: Vec<usize> =
+            (0..1 + random(3)).map(|_| (random(3) + 2, random(2) == 0)).map(|(u, b)| echo(&rank, u, b)).collect();
+        let mut made: Vec<(ValueId, i32)> = Vec::new(); // and the number its rows hold
+        let mut waiters = Vec::new();
+        for _ in 0..2 + random(5) {
+            let mut own: Vec<(ValueId, i32)> = Vec::new();
+            for _ in 0..1 + random(6) {
+                let mut inputs = BTreeMap::new();
+                let mut numbers = Vec::new();
+                for name in ["x", "y"] {
+                    let from = if random(4) == 0 { &made } else { &own };
+                    let (input, number) = if from.is_empty() || random(3) == 0 {
+                        let number = random(1 << 30) as i32;
+                        (CallValue::Host(i32s(&[1, 2], &[number; 2])), number)
+                    } else {
+                        let (id, number) = from[random(from.len() as u64) as usize];
+                        (rank.rows(id, 0, 1).unwrap(), number)
+                    };
+                    inputs.insert(name.to_owned(), input);
+                    numbers.push(number);
+                }
+                // one that reads more than there is ever room for is refused
+                let Ok(out) = rank.call(stages[random(stages.len() as u64) as usize], inputs) else { continue };
+                own.extend(out.into_iter().map(|(_, id)| id).zip(numbers));
+            }
+            made.extend(&own);
+            let mut wants: Vec<ValueId> = Vec::new();
+            for _ in 0..random(3).min(own.len() as u64) {
+                let id = own[random(own.len() as u64) as usize].0;
+                if rank.values().borrow().fit_together(&[&wants[..], &[id]].concat(), &[]).is_ok() {
+                    rank.values().borrow_mut().hold(id).unwrap();
+                    wants.push(id);
+                }
+            }
+            waiters.push(wants);
+            // some of what it has is let go of before anything is computed
+            made.retain(|&(id, _)| {
+                let keep = random(4) > 0;
+                if !keep {
+                    rank.values().borrow_mut().release(id).unwrap();
+                }
+                keep
+            });
+        }
+        let mut left = waiters.clone();
+        for turn in 0.. {
+            assert!(turn < 1000, "seed {seed}: stuck with {left:?}");
+            rank.run_imports().unwrap();
+            rank.run_stages().unwrap();
+            left.retain(|ids| {
+                let mut values = rank.values().borrow_mut();
+                let done = ids.iter().all(|&id| values.is_ready(id).unwrap());
+                if done {
+                    ids.iter().for_each(|&id| values.release(id).unwrap());
+                }
+                !done
+            });
+            if left.is_empty() {
+                break;
+            }
+            rank.unstick(&left).unwrap();
+        }
+        // and nothing was lost or mixed up
+        for (id, number) in made {
+            for turn in 0.. {
+                if let Some(data) = rank.read(id).unwrap() {
+                    assert_eq!(data, i32s(&[1, 2], &[number; 2]), "seed {seed}");
+                    break;
+                }
+                assert!(turn < 1000, "seed {seed}: {id:?} never comes");
+                rank.run_imports().unwrap();
+                rank.run_stages().unwrap();
+                rank.unstick(&[vec![id]]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn calls_that_never_fit_are_refused() {
+    let rank = Rank::new(0);
+    let (small, other) = (echo(&rank, 2, false), echo(&rank, 2, true));
+    let host = |n: i32| CallValue::Host(i32s(&[1, 2], &[n; 2]));
+    let make = |stage, x, y| rank.call(stage, [("x".to_owned(), x), ("y".to_owned(), y)].into()).map(|o| o[0].1);
+    let [a, b, c] = [1, 2, 3].map(|n| make(small, host(n), host(0)).unwrap());
+    let rows = |id| rank.rows(id, 0, 1).unwrap();
+    // two of them at a time are fine for another stage, but there is no room for a third in their own
+    let both = make(other, rows(a), rows(b)).unwrap();
+    make(small, rows(a), rows(a)).unwrap();
+    let e = make(small, rows(b), rows(c)).unwrap_err().to_string();
+    assert!(e.contains("take 786432 bytes, but the memory they are in has room for 524288"), "{e}");
+    rank.values().borrow_mut().hold(both).unwrap();
+    serve(&rank, vec![vec![both]]);
+}
+
 #[test]
 fn a_pool_that_a_request_reads_is_left_alone() {
     let rank = Rank::new(0);
@@ -295,10 +410,12 @@ fn a_pool_that_a_request_reads_is_left_alone() {
     rank.values().borrow_mut().unpin(calls[0][0]);
     assert!(!rank.run_stages().unwrap());
     assert!(rank.unstick(&waiter).unwrap() && rank.run_stages().unwrap());
-    // moved, not lost: back as soon as there is room
-    assert!(rank.read(calls[1][0]).unwrap().is_none() && !rank.run_imports().unwrap());
+    // moved, not lost: it can be read where it is, and is back as soon as there is room
+    let ready = |id| rank.values().borrow().is_ready(id).unwrap();
+    assert!(!ready(calls[1][0]) && !rank.run_imports().unwrap());
+    assert_eq!(rank.read(calls[1][0]).unwrap(), Some(i32s(&[2, 2], &[100, 101, 102, 103])));
     calls[2].iter().for_each(|&id| rank.values().borrow_mut().release(id).unwrap());
-    assert!(rank.run_imports().unwrap());
+    assert!(rank.run_imports().unwrap() && ready(calls[1][0]));
     assert_eq!(rank.read(calls[1][0]).unwrap(), Some(i32s(&[2, 2], &[100, 101, 102, 103])));
 }
 

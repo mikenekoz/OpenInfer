@@ -1,4 +1,4 @@
-"""Cache declarations: every buffer the model keeps across steps (docs/design.md, 7.4.1).
+"""Cache declarations: every buffer the model keeps across steps.
 
 Declare the groups once, then let each layer register its own entry, like a Parameter:
 

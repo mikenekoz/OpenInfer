@@ -1,6 +1,6 @@
-// Shared helpers of the Qwen3.5 ops: dtype mapping and dispatch, conversions, tensor checks,
-// block reductions. Each op is one .cu file next to this one; the framework compiles every
-// file on its own and adds the include path of openinfer/kernel_abi.h.
+// Shared helpers of the Qwen3.5 ops: one kernel for several float types, conversions, block reductions.
+// Each op is one .cu file next to this one; the framework compiles every file on its own and adds the
+// include path of openinfer/kernel_abi.h.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -11,16 +11,12 @@
 
 namespace oi {
 
-// ---------- dtype: C++ type <-> OI_DTYPE_* ----------
+using bf16 = __nv_bfloat16;
 
-template <class T> struct DTypeOf;
-template <> struct DTypeOf<float>         { static constexpr int32_t value = OI_DTYPE_F32; };
-template <> struct DTypeOf<__half>        { static constexpr int32_t value = OI_DTYPE_F16; };
-template <> struct DTypeOf<__nv_bfloat16> { static constexpr int32_t value = OI_DTYPE_BF16; };
-template <> struct DTypeOf<int32_t>       { static constexpr int32_t value = OI_DTYPE_I32; };
+// ---------- types ----------
 
 // Calls f(T{}) with T the C++ type of a floating-point dtype code, so one op file serves
-// every float dtype: `return dispatch_float(x.dtype, [&](auto t) { return run<decltype(t)>(...); });`
+// every float dtype.
 template <class F>
 int32_t dispatch_float(int32_t code, F&& f) {
     switch (code) {
@@ -43,59 +39,15 @@ template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(flo
     return __float2bfloat16_rn(x);
 }
 
-// ---------- tensor checks (host side, before launch) ----------
+// ---------- tensors, on the host side ----------
+
+template <class T>
+T* data(const oi_tensor_t& t) { return static_cast<T*>(t.data); }
 
 inline int64_t numel(const oi_tensor_t& t) {
     int64_t n = 1;
     for (int32_t i = 0; i < t.ndim; ++i) n *= t.shape[i];
     return n;
-}
-
-// An empty tensor has no elements to be out of place, so it always is.
-inline bool is_contiguous(const oi_tensor_t& t) {
-    if (numel(t) == 0) return true;
-    int64_t expect = 1;
-    for (int32_t i = t.ndim - 1; i >= 0; --i) {
-        if (t.shape[i] != 1 && t.stride[i] != expect) return false;
-        expect *= t.shape[i];
-    }
-    return true;
-}
-
-// A cache part: [units, *unit shape], units stride[0] apart (pools may pad units), each unit
-// contiguous.
-inline bool is_cache_part(const oi_tensor_t& t) {
-    int64_t inner = 1;
-    for (int32_t i = t.ndim - 1; i >= 1; --i) {
-        if (t.stride[i] != inner) return false;
-        inner *= t.shape[i];
-    }
-    return t.ndim >= 1 && t.stride[0] >= inner;
-}
-
-// Paged K and V caches: two cache parts of the same [units, block_size, heads, dim] shape.
-inline bool valid_kv_caches(const oi_tensor_t& k, const oi_tensor_t& v) {
-    if (k.ndim != 4 || v.ndim != 4 || !is_cache_part(k) || !is_cache_part(v)) return false;
-    for (int32_t i = 0; i < 4; ++i)
-        if (k.shape[i] != v.shape[i]) return false;
-    return true;
-}
-
-inline int64_t last_dim(const oi_tensor_t& t) { return t.ndim > 0 ? t.shape[t.ndim - 1] : 1; }
-
-inline bool same_shape(const oi_tensor_t& a, const oi_tensor_t& b) {
-    if (a.ndim != b.ndim) return false;
-    for (int32_t i = 0; i < a.ndim; ++i)
-        if (a.shape[i] != b.shape[i]) return false;
-    return true;
-}
-
-// Every tensor's dtype matches the declaration. Cheap host-side guard against a Python
-// declaration that disagrees with the kernel.
-inline bool dtypes_are(const oi_tensor_t* ts, int32_t n, int32_t code) {
-    for (int32_t i = 0; i < n; ++i)
-        if (ts[i].dtype != code) return false;
-    return true;
 }
 
 inline int32_t launch_status() {

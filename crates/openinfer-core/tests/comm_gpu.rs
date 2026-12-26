@@ -21,7 +21,7 @@ use serde_json::json;
 
 mod common;
 
-use common::gpu::{values, KERNELS};
+use common::gpu::{kernel, values};
 
 const RANKS: usize = 2;
 /// Hidden size; also each rank's share of the vocabulary.
@@ -43,13 +43,13 @@ fn next_token(token: u32) -> u32 {
     logits.enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0 as u32
 }
 
-fn archive(dir: &Path) -> String {
+fn archive(dir: &Path, memory: u64) -> String {
     let op = |name: &str, file: &str, inputs: &[&str], output: &str, attrs: serde_json::Value| {
-        let source = format!("{KERNELS}/{file}");
+        let source = kernel(file);
         json!({"name": name, "source": source, "inputs": inputs, "outputs": [output], "attrs": attrs})
     };
     let comm_op = |name: &str, attrs: serde_json::Value, inplace: serde_json::Value| {
-        let source = format!("{KERNELS}/../../qwen3/kernel/{name}.cu");
+        let source = format!("{}/../../python/openinfer/kernels/{name}.cu", env!("CARGO_MANIFEST_DIR"));
         json!({"name": name, "source": source, "inputs": ["f32"], "outputs": ["f32"], "attrs": attrs,
                "inplace": inplace, "comm": true})
     };
@@ -98,7 +98,7 @@ fn archive(dir: &Path) -> String {
                                      {"name": "out", "shape": [H], "dtype": "f32", "value": [1, 0]}]},
             "checkpoint": dir,
         },
-        "engine": {"memory": MEMORY, "max_seq_len": 32, "max_tokens": 32, "max_rows": 4,
+        "engine": {"memory": memory, "max_seq_len": 32, "max_tokens": 32, "max_rows": 4,
                    "executor": {"component": "serial", "decode_buckets": [1, 2, 4]}},
         // op detail: every bucket gets a second, stamped graph with the collectives in it
         "trace": {"path": dir.join("trace.json"), "steps": [2, 8], "gpu": "op"},
@@ -146,7 +146,19 @@ fn rank_process() {
     let name = if disagree && rank == 1 { "pp" } else { "tp" };
     let groups = GroupTable::new(RANKS as u32, [(name.to_string(), vec![vec![0, 1]])].into()).unwrap();
     let mut job = Job { rendezvous, groups };
-    let built = build_engine(resolve(&archive(&dir)).unwrap(), 0, Some(&mut job));
+    let fails = var("OI_TEST_CASE") == "one-fails";
+    // enough for the communicator, not for the caches
+    let memory = if fails && rank == 1 { MEMORY / 2 + (120 << 20) } else { MEMORY };
+    let started = Instant::now();
+    let built = build_engine(resolve(&archive(&dir, memory)).unwrap(), 0, Some(&mut job));
+    if fails {
+        let err = built.expect_err("rank 1 has too little memory").to_string();
+        // it says what is wrong; the other learns that it is gone
+        let want = if rank == 1 { "memory" } else { "lost" };
+        assert!(err.contains(want), "rank {rank}: {err}");
+        eprintln!("rank {rank} after {:?}: {err}", started.elapsed());
+        return;
+    }
     if disagree {
         let err = built.expect_err("the ranks have different groups").to_string();
         assert!(err.contains(r#""pp""#) && err.contains(r#""tp""#), "{err}");
@@ -192,7 +204,7 @@ fn rank_process() {
         }
     }
     assert_eq!(got, want);
-    let stats = engine.device().executor().stats();
+    let stats = engine.device().stats();
     assert!(stats.graph_steps >= 8 && stats.eager_steps >= 1, "{stats:?}");
     // neither rank leaves while the other may still be in a collective with it; then the graphs
     // must go before the communicator, or this never returns
@@ -266,6 +278,12 @@ fn two_ranks_serve_as_one_model() {
 #[test]
 fn two_ranks_on_two_machines_serve_as_one_model() {
     run("two-machines", |rank| vec![("NCCL_HOSTID", format!("machine{rank}"))]);
+}
+
+/// A rank that gives up does not wait for the others, nor they for it.
+#[test]
+fn one_rank_that_fails_ends_the_other() {
+    run("one-fails", |_| vec![]);
 }
 
 /// Found before NCCL, which would hang.

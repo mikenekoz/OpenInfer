@@ -1,6 +1,6 @@
 //! [`ExecutorDevice`]: runs lowered steps on an executor (synchronously, on its thread).
 //!
-//! GPU timing (docs/design.md 7.8): while the tracer's `gpu` category is on, steps are submitted
+//! GPU timing: while the tracer's `gpu` category is on, steps are submitted
 //! with stamps and reported as `gpu.h2d`, `gpu.graph` (or `gpu.eager`) and `gpu.d2h` on the
 //! named track `gpu stream 0`, converted to the tracer's clock with the last calibration. A
 //! calibration (`gpu.calibrate` on this thread, then a `gpu.clock` instant) runs before the first
@@ -15,6 +15,7 @@
 //! and scope; its step is its stage's). Spans are written outer first, so a stage of one node,
 //! whose span coincides with its node's, still nests.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use openinfer_api::dtype::DType;
@@ -24,9 +25,15 @@ use openinfer_api::{trace_instant, trace_span};
 
 use super::core::{Device, DeviceCapabilities, EngineError, StepResult, TopLogprobs};
 use super::inputs::{HostTensor, ModelInput};
-use super::lower::{cache_input, HostInput, Lowered, MIN_P, NEXT_IDS, SEED, TEMPERATURE, TOP_K, TOP_LOGPROBS, TOP_P};
-use crate::exec::{Executor, Stamps};
+use super::lower::{
+    cache_input, HostInput, Lowered, MIN_P, NEXT_IDS, SEED, SEQ_LENS, TEMPERATURE, TOP_K, TOP_LOGPROBS, TOP_P,
+};
+use crate::device::backend;
+use crate::exec::{Base, ExecStats, Executor, Stamps};
 use crate::trace::GpuDetail;
+
+/// Passes a step on to other ranks.
+pub type Tell = Box<dyn FnMut(&Lowered) -> Result<(), EngineError>>;
 
 const LOGPROBS: &str = "oi.logprobs";
 const TOP_IDS: &str = "oi.top_logprobs.ids";
@@ -243,11 +250,13 @@ struct GpuClock {
 }
 
 pub struct ExecutorDevice {
-    exec: Executor,
+    main: Runner,
+    /// Runs the steps in which some row has more than one token, if the model has a graph for them.
+    prefill: Option<Runner>,
+    /// Tells the engine's other ranks what to run.
+    others: Option<Tell>,
     capabilities: DeviceCapabilities,
-    input_names: Vec<String>,
     model_inputs: Vec<ModelInput>,
-    debug_outputs: Vec<(String, DType)>,
     /// By name, including any bucket padding.
     last_outputs: BTreeMap<String, HostTensor>,
     tracer: Tracer,
@@ -263,11 +272,40 @@ pub struct ExecutorDevice {
     graph_sites: Vec<Option<&'static Site>>,
 }
 
+/// A graph's executor, and what goes in and out by name.
+struct Runner {
+    exec: Executor,
+    input_names: Vec<String>,
+    debug_outputs: Vec<(String, DType)>,
+}
+
+impl Runner {
+    fn new(exec: Executor) -> Self {
+        let graph = exec.graph();
+        let input_names = graph.inputs().map(|(name, _)| name.to_owned()).collect();
+        let debug_outputs = graph
+            .outputs()
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), NEXT_IDS | LOGPROBS | TOP_IDS | TOP_VALUES))
+            .map(|(name, &id)| (name.clone(), graph.tensors()[id].dtype))
+            .collect();
+        Self { exec, input_names, debug_outputs }
+    }
+}
+
 impl ExecutorDevice {
     /// `exec`'s graph must output `oi.next_ids` and take only the framework's inputs and the model's
     /// own. `tracer` is the engine's. `gpu_timing` is the GPU detail prepared (at least `Step`); layer or op
     /// detail needs `exec` built with the matching [`detail_groups`].
-    pub fn new(exec: Executor, tracer: Tracer, gpu_timing: GpuDetail) -> Result<Self, EngineError> {
+    ///
+    /// `prefill`: another executor of the model, on the same weights and caches, for the steps in
+    /// which some row has more than one token. Its steps are timed as a whole.
+    pub fn new(
+        exec: Executor,
+        prefill: Option<Executor>,
+        tracer: Tracer,
+        gpu_timing: GpuDetail,
+    ) -> Result<Self, EngineError> {
         let graph = exec.graph();
         let gpu_timing = gpu_timing.max(GpuDetail::Step);
         // the stamps are read by group, so the executor's groups must be exactly this detail's
@@ -278,21 +316,19 @@ impl ExecutorDevice {
         }
         let detail = (gpu_timing >= GpuDetail::Layer).then(|| DetailPlan::new(graph, gpu_timing, &tracer));
         let capabilities = check_graph(graph)?;
-        let input_names = graph.inputs().map(|(name, _)| name.to_owned()).collect();
-        let model_inputs = ModelInput::of_graph(graph);
-        let debug_outputs = graph
-            .outputs()
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), NEXT_IDS | LOGPROBS | TOP_IDS | TOP_VALUES))
-            .map(|(name, &id)| (name.clone(), graph.tensors()[id].dtype))
-            .collect();
+        let mut model_inputs = ModelInput::of_graph(graph);
+        for input in prefill.iter().flat_map(|p| ModelInput::of_graph(p.graph())) {
+            if !model_inputs.contains(&input) {
+                model_inputs.push(input);
+            }
+        }
         let gpu_track = tracer.tag("gpu stream 0");
         Ok(Self {
-            exec,
+            main: Runner::new(exec),
+            prefill: prefill.map(Runner::new),
+            others: None,
             capabilities,
-            input_names,
             model_inputs,
-            debug_outputs,
             last_outputs: BTreeMap::new(),
             tracer,
             gpu_track,
@@ -304,8 +340,67 @@ impl ExecutorDevice {
         })
     }
 
+    /// The one that runs decode steps, and all others too unless the model has a graph for them.
     pub fn executor(&self) -> &Executor {
-        &self.exec
+        &self.main.exec
+    }
+
+    /// How many steps ran each way, whichever executor ran them.
+    pub fn stats(&self) -> ExecStats {
+        let mut stats = self.main.exec.stats();
+        if let Some(p) = &self.prefill {
+            let more = p.exec.stats();
+            stats.graph_steps += more.graph_steps;
+            stats.eager_steps += more.eager_steps;
+        }
+        stats
+    }
+
+    fn runners(&self) -> impl Iterator<Item = &Runner> {
+        std::iter::once(&self.main).chain(&self.prefill)
+    }
+
+    /// Have `tell` called with every step right before it runs here, to have the engine's other ranks
+    /// run it too: they meet this one in the ops that communicate.
+    pub fn lead(&mut self, tell: Tell) {
+        self.others = Some(tell);
+    }
+
+    /// `step` without device addresses, which mean nothing to another rank: what it copies from
+    /// values on this device becomes part of it.
+    fn portable<'a>(&self, step: &'a Lowered) -> Result<Cow<'a, Lowered>, EngineError> {
+        let copies = |v: &HostInput| matches!(v, HostInput::Own(c) if !c.copies.is_empty());
+        if !step.inputs.iter().any(|(_, v)| copies(v)) {
+            return Ok(Cow::Borrowed(step));
+        }
+        let err = |e: &dyn std::fmt::Display| EngineError::Device(e.to_string());
+        // what fills the values is queued on the stream
+        self.main.exec.stream().synchronize().map_err(|e| err(&e))?;
+        let mut step = step.clone();
+        for (name, value) in &mut step.inputs {
+            let HostInput::Own(content) = value else { continue };
+            if content.copies.is_empty() {
+                continue;
+            }
+            let mut bytes = match std::mem::replace(&mut content.base, Base::Byte(0)) {
+                Base::Bytes(bytes) => bytes,
+                Base::Byte(byte) => {
+                    let of = |r: &'_ Runner| r.exec.graph().inputs().find(|(n, _)| n == name).map(|(_, id)| id);
+                    let (runner, id) = self.runners().find_map(|r| Some((r, of(r)?))).expect("an input of the model");
+                    let t = &runner.exec.graph().tensors()[id];
+                    let dims = t.shape.iter().map(|d| d.eval(&step.bindings)).collect::<Result<Vec<i64>, _>>();
+                    let numel = dims.map_err(|e| err(&e))?.iter().product::<i64>() as u64;
+                    vec![byte; t.dtype.storage_bytes(numel).expect("checked by Graph::shapes") as usize]
+                }
+            };
+            for copy in content.copies.drain(..) {
+                let to = &mut bytes[copy.to as usize..(copy.to + copy.bytes) as usize];
+                // SAFETY: the engine holds the value until the step is over, and it is filled
+                unsafe { backend::memcpy(to.as_mut_ptr() as u64, copy.from, copy.bytes) }.map_err(|e| err(&e))?;
+            }
+            content.base = Base::Bytes(bytes);
+        }
+        Ok(Cow::Owned(step))
     }
 
     /// Extra graph outputs from the last run. Empty before the first run.
@@ -374,8 +469,11 @@ fn sampler_capabilities(graph: &Graph) -> Result<DeviceCapabilities, EngineError
             per_row(name, inputs.get(name), dtype)?;
         }
     }
-    let has_logprobs =
-        inputs.contains_key(TOP_LOGPROBS) || [LOGPROBS, TOP_IDS, TOP_VALUES].iter().any(|&n| outputs.contains_key(n));
+    // Of a model on several ranks only the first returns what is sampled, wherever that was. The others have to
+    // return something: this input.
+    let elsewhere = inputs.get(SEQ_LENS) == outputs.get(NEXT_IDS);
+    let has_logprobs = inputs.contains_key(TOP_LOGPROBS) && !elsewhere
+        || [LOGPROBS, TOP_IDS, TOP_VALUES].iter().any(|&n| outputs.contains_key(n));
     let max_top_logprobs = if has_logprobs {
         per_row(TOP_LOGPROBS, inputs.get(TOP_LOGPROBS), DType::I32)?;
         per_row(LOGPROBS, outputs.get(LOGPROBS), DType::F32)?;
@@ -406,7 +504,7 @@ impl Device for ExecutorDevice {
     }
 
     fn has_input(&self, name: &str) -> bool {
-        self.input_names.iter().any(|n| n == name)
+        self.runners().any(|r| r.input_names.iter().any(|n| n == name))
     }
 
     fn model_inputs(&self) -> &[ModelInput] {
@@ -414,12 +512,13 @@ impl Device for ExecutorDevice {
     }
 
     fn block_table_width(&self, group: &str) -> Option<u32> {
-        graph_block_table_width(self.exec.graph(), group)
+        graph_block_table_width(self.main.exec.graph(), group)
     }
 
     fn decode_bucket(&self, rows: u32) -> Option<Bindings> {
         let rows = rows as i64;
-        self.exec.buckets().filter(|b| b.t == b.b && b.b.is_some_and(|n| n >= rows)).min_by_key(|b| b.b).copied()
+        let buckets = self.main.exec.buckets();
+        buckets.filter(|b| b.t == b.b && b.b.is_some_and(|n| n >= rows)).min_by_key(|b| b.b).copied()
     }
 
     fn gpu_timing(&self) -> GpuDetail {
@@ -438,7 +537,7 @@ impl Device for ExecutorDevice {
         let sample = {
             let _s = trace_span!(self.tracer, trace::GPU, "gpu.calibrate");
             let tracer = &self.tracer;
-            self.exec.calibrate(CLOCK_SAMPLES, || tracer.now()).map_err(|e| EngineError::Device(e.to_string()))?
+            self.main.exec.calibrate(CLOCK_SAMPLES, || tracer.now()).map_err(|e| EngineError::Device(e.to_string()))?
         };
         self.clock = Some(GpuClock { window, offset_ns: sample.offset_ns(), at_ns: sample.cpu_ns });
         trace_instant!(self.tracer, trace::GPU, "gpu.clock" on Track::Named(self.gpu_track),
@@ -448,26 +547,38 @@ impl Device for ExecutorDevice {
 
     fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError> {
         let err = |e: crate::exec::ExecError| EngineError::Device(e.to_string());
-        let stream = self.exec.stream().clone();
+        let stream = self.main.exec.stream().clone();
         // A failed launch may already have queued some kernels. Drain the stream before
         // returning their leased pages and checkpoint destinations to the engine.
         let launch_err = |e| match stream.synchronize() {
             Ok(()) => err(e),
             Err(sync) => EngineError::Device(format!("{e} (synchronizing the failed step: {sync})")),
         };
+        if let Some(mut tell) = self.others.take() {
+            let _s = trace_span!(self.tracer, trace::EXEC, "exec.tell");
+            let told = self.portable(step).and_then(|step| tell(&step));
+            self.others = Some(tell);
+            told?;
+        }
         let mut requested = -1;
         self.steps += 1;
         let n = self.steps;
         // stamp only with a calibration made for the window that is on; the layout chosen here is
         // also the one reported
         let clock = self.clock.filter(|c| self.tracer.enabled(&trace::GPU) && c.window == self.tracer.window());
-        let layout = clock.map(|_| match self.detail {
+        let several = step.bindings.t != step.bindings.b;
+        let (runner, detail) = match &mut self.prefill {
+            Some(prefill) if several => (prefill, None),
+            _ => (&mut self.main, self.detail.as_ref()),
+        };
+        let Runner { exec, input_names, debug_outputs } = runner;
+        let layout = clock.map(|_| match detail {
             Some(_) if self.tracer.enabled(&trace::GPU_DETAIL) => Stamps::Detail,
             _ => Stamps::Step,
         });
         let stage = trace_span!(self.tracer, trace::EXEC, "exec.stage");
-        let mut inputs = self.exec.begin(step.bindings).map_err(err)?;
-        for name in &self.input_names {
+        let mut inputs = exec.begin(step.bindings).map_err(err)?;
+        for name in &*input_names {
             let (_, values) =
                 step.inputs.iter().find(|(n, _)| n == name).ok_or_else(|| {
                     EngineError::Device(format!("graph input {name:?} is not produced by the engine"))
@@ -497,12 +608,12 @@ impl Device for ExecutorDevice {
             .map_err(launch_err)?
         };
         let wait = trace_span!(self.tracer, trace::EXEC, "exec.wait");
-        let out = self.exec.finish(ticket).map_err(launch_err)?;
+        let out = exec.finish(ticket).map_err(launch_err)?;
         drop(wait);
         let _s = trace_span!(self.tracer, trace::EXEC, "exec.read");
         if let (Some(clock), Some(stamps)) = (clock, out.stamps()) {
             let track = Track::Named(self.gpu_track);
-            let detail = self.detail.as_ref().filter(|_| layout == Some(Stamps::Detail));
+            let detail = detail.filter(|_| layout == Some(Stamps::Detail));
             let b = usize::try_from(step.bindings.b.unwrap_or(0)).unwrap_or(0);
             let shape = if out.used_graph() {
                 if self.graph_sites.len() <= b {
@@ -516,7 +627,8 @@ impl Device for ExecutorDevice {
             };
             emit_gpu_step(&self.tracer, track, clock, stamps, detail, shape, n, &step.bindings);
         }
-        for (name, dtype) in &self.debug_outputs {
+        self.last_outputs.retain(|name, _| debug_outputs.iter().any(|(n, _)| n == name));
+        for (name, dtype) in &*debug_outputs {
             let host = self.last_outputs.entry(name.clone()).or_insert_with(|| HostTensor {
                 shape: Vec::new(),
                 dtype: *dtype,

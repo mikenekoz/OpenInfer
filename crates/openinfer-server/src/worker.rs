@@ -1,33 +1,45 @@
-//! A rank's process in a program (docs/stages.md): the stages and engines placed on the rank, on one
+//! A rank's process in a program: the stages and engines placed on the rank, on one
 //! device thread, serving what the front process sends.
 //!
 //! Each turn takes the messages that arrived, uploads values that came from other ranks, runs a
 //! batch of every stage, hands out values asked for, and advances every engine by a step. A rank
 //! that can do nothing waits for messages.
 //!
+//! An engine on several ranks has its requests on the first of them, which tells the others each step
+//! as it runs it; they run it as the message comes.
+//!
 //! A value stays with the rank that made it. When a request here reads one from another rank, the
 //! front has had that rank *lend* it: it is kept until this one has fetched it, or said that it
 //! does not need it. The data goes from rank to rank, through host memory; the front never sees it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, BufWriter, Write};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use openinfer_core::api::comm::GroupTable;
+use openinfer_core::comm::rendezvous::{self, Rendezvous};
+use openinfer_core::comm::Job;
 use openinfer_core::config::resolve;
 use openinfer_core::device;
 use openinfer_core::engine::device::ExecutorDevice;
-use openinfer_core::engine::{build_engine_on, HostTensor, InputValue, PlacedRows};
+use openinfer_core::engine::{
+    build_engine_on, build_follower_on, BuildReport, Follower, HostTensor, InputValue, PlacedRows,
+};
 use openinfer_core::rank::Rank;
-use openinfer_core::stage::{build_stage, resolve_stage, PreparedCall};
+use openinfer_core::stage::{build_stage, resolve_stage, CallData, PreparedCall};
 use openinfer_core::values::ValueId;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::backend::{engine_info, Cancel, Event, OutputSpec, Requests, Submission, DRAIN};
-use crate::ipc::{read_frame, write_frame, EngineInfo, FromRank, Submit, ToPeer, ToRank, WireInput};
+use crate::ipc::{
+    read_frame, read_step, write_frame, EngineInfo, FromRank, Submit, ToPeer, ToRank, WireCallInput, WireInput,
+};
 use crate::program::{PartArchive, ProgramSpec};
 use crate::tokenizer::TextTokenizer;
 
@@ -59,7 +71,8 @@ pub fn run_rank(me: usize, connections: Connections) -> Result<(), String> {
     };
     let (inbox_tx, inbox) = crossbeam_channel::unbounded();
     let (out, front_writer) = writer("oi-front-out", front.try_clone().map_err(|e| e.to_string())?);
-    let result = build(&spec, me).and_then(|(rank, parts, infos)| {
+    let mut peers: HashMap<usize, UnixStream> = peers.into_iter().collect();
+    let result = build(&spec, me, &mut peers).and_then(|(rank, mut parts, infos, rooms)| {
         let mut to_peers = HashMap::new();
         for (peer, stream) in peers {
             let (tx, _) = writer(&format!("oi-peer{peer}-out"), stream.try_clone().map_err(|e| e.to_string())?);
@@ -73,9 +86,22 @@ pub fn run_rank(me: usize, connections: Connections) -> Result<(), String> {
                 false,
             );
         }
+        for (i, part) in parts.iter_mut().enumerate() {
+            let Part::Engine(requests) = part else { continue };
+            let (replica, _) = spec.parts[i].replica_of(me).expect("it is here");
+            if replica.len() > 1 {
+                let others: Vec<_> = replica[1..].iter().map(|r| to_peers[r].clone()).collect();
+                requests.engine_mut().device_mut().lead(Box::new(move |step| {
+                    let (message, blobs) = ToPeer::step(i, step);
+                    // one that is gone is noticed by the front, which ends the program
+                    others.iter().for_each(|to| drop(to.send((message.clone(), blobs.clone()))));
+                    Ok(())
+                }));
+            }
+        }
         reader("oi-front-in", front, inbox_tx, Incoming::Front, true);
-        out.send((FromRank::Ready { engines: infos }, Vec::new())).ok();
-        Worker::new(me, rank, parts, out.clone(), to_peers).run(&inbox)
+        out.send((FromRank::Ready { engines: infos, stages: rooms }, Vec::new())).ok();
+        Worker::new(me, rank, parts, out.clone(), to_peers, spec.transfer_memory).run(&inbox)
     });
     if let Err(message) = &result {
         out.send((FromRank::Failed { message: message.clone() }, Vec::new())).ok();
@@ -133,24 +159,73 @@ fn reader<M: DeserializeOwned + Send + 'static>(
 enum Part {
     /// By number on the rank.
     Stage(usize),
+    /// The first rank of an engine, or its only one.
     Engine(Box<Requests<ExecutorDevice>>),
+    /// Another rank of one.
+    Follower(Box<Follower>),
     Elsewhere,
 }
 
-type Built = (Rank, Vec<Part>, Vec<Option<EngineInfo>>);
+type Built = (Rank, Vec<Part>, Vec<Option<EngineInfo>>, Vec<Option<u64>>);
 
-fn build(spec: &ProgramSpec, me: usize) -> Result<Built, String> {
+/// How long the ranks of an engine wait for each other while they build it: the ops may have to be
+/// compiled first. One that fails ends the program much sooner.
+const MEET: Duration = Duration::from_secs(3600);
+
+/// Meet the other ranks of part `part`'s replica, `position` in it.
+fn meet(
+    part: usize,
+    replica: &[usize],
+    position: usize,
+    groups: GroupTable,
+    peers: &mut HashMap<usize, UnixStream>,
+) -> Result<Job, String> {
+    let config = |token| rendezvous::Config {
+        rank: position as u32,
+        world_size: replica.len() as u32,
+        token,
+        name: format!("rank {}", replica[position]),
+        timeout: MEET,
+    };
+    let rendezvous = if position == 0 {
+        // on this machine only, and closed to whoever does not know the token
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?.to_string();
+        let mut random = [0u8; 16];
+        File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).map_err(|e| e.to_string())?;
+        let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        for other in &replica[1..] {
+            let message = ToPeer::Meet { part, address: address.clone(), token: token.clone() };
+            let to = peers.get_mut(other).ok_or_else(|| format!("no connection to rank {other}"))?;
+            write_frame(to, &message, &[] as &[Vec<u8>]).map_err(|e| format!("rank {other}: {e}"))?;
+        }
+        Rendezvous::host(listener, config(token))
+    } else {
+        let first = replica[0];
+        let from = peers.get_mut(&first).ok_or_else(|| format!("no connection to rank {first}"))?;
+        match read_frame(from).map_err(|e| format!("rank {first}: {e}"))? {
+            Some((ToPeer::Meet { part: p, address, token }, _)) if p == part => {
+                Rendezvous::join(&address, config(token))
+            }
+            Some(_) => return Err(format!("rank {first} said something else than where to meet")),
+            None => return Err(format!("rank {first} ended while starting")),
+        }
+    };
+    Ok(Job { rendezvous: rendezvous.map_err(|e| e.to_string())?, groups })
+}
+
+fn build(spec: &ProgramSpec, me: usize, peers: &mut HashMap<usize, UnixStream>) -> Result<Built, String> {
     let rank = Rank::new(spec.devices[me]);
     let mut tokenizer = None;
-    let (mut parts, mut infos) = (Vec::new(), Vec::new());
-    for part in &spec.parts {
+    let (mut parts, mut infos, mut rooms) = (Vec::new(), Vec::new(), vec![None; spec.parts.len()]);
+    for (i, part) in spec.parts.iter().enumerate() {
         let name = &part.name;
         let at = |e: &dyn std::fmt::Display| format!("{name}: {e}");
         infos.push(None);
-        if !part.ranks.contains(&me) {
+        let Some((replica, position)) = part.replica_of(me) else {
             parts.push(Part::Elsewhere);
             continue;
-        }
+        };
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         parts.push(match &part.archive {
             PartArchive::Stage(archive) => {
@@ -162,19 +237,35 @@ fn build(spec: &ProgramSpec, me: usize) -> Result<Built, String> {
                     gib(report.activation_bytes),
                     gib(report.output_bytes)
                 );
+                rooms[i] = Some(report.output_bytes);
                 Part::Stage(rank.add_stage(stage))
             }
-            PartArchive::Engine(archive) => {
-                let resolved = resolve(&archive.to_string()).map_err(|e| at(&e))?;
+            PartArchive::Engine(archives) => {
+                let resolved = resolve(&archives[position].to_string()).map_err(|e| at(&e))?;
                 let max_seq_len = resolved.archive.engine.max_seq_len;
                 let trace = resolved.trace.clone();
-                let (mut engine, report) = build_engine_on(&rank, resolved, None).map_err(|e| at(&e))?;
-                eprintln!(
-                    "openinfer: rank {me}: {name}: weights {:.2} GiB, activations {:.2} GiB, caches {:?}",
-                    gib(report.weight_bytes),
-                    gib(report.activation_bytes),
-                    report.cache_groups.iter().map(|(name, _, units)| (name.as_str(), *units)).collect::<Vec<_>>()
-                );
+                let mut job = match &part.groups {
+                    Some(groups) if replica.len() > 1 => {
+                        Some(meet(i, replica, position, groups.clone(), peers).map_err(|e| at(&e))?)
+                    }
+                    _ => None,
+                };
+                let say = |report: &BuildReport| {
+                    eprintln!(
+                        "openinfer: rank {me}: {name}: weights {:.2} GiB, activations {:.2} GiB, caches {:?}",
+                        gib(report.weight_bytes),
+                        gib(report.activation_bytes),
+                        report.cache_groups.iter().map(|(name, _, units)| (name.as_str(), *units)).collect::<Vec<_>>()
+                    );
+                };
+                if let Some(job) = job.as_mut().filter(|_| position > 0) {
+                    let (follower, report) = build_follower_on(&rank, resolved, job).map_err(|e| at(&e))?;
+                    say(&report);
+                    parts.push(Part::Follower(Box::new(follower)));
+                    continue;
+                }
+                let (mut engine, report) = build_engine_on(&rank, resolved, job.as_mut()).map_err(|e| at(&e))?;
+                say(&report);
                 if let Some(trace) = &trace {
                     engine.arm(trace).map_err(|e| at(&e))?;
                 }
@@ -190,11 +281,12 @@ fn build(spec: &ProgramSpec, me: usize) -> Result<Built, String> {
         device::select(spec.devices[me]).map_err(|e| e.to_string())?;
         rank.accept_imports(spec.transfer_memory).map_err(|e| format!("transfer_memory: {e}"))?;
     }
-    Ok((rank, parts, infos))
+    Ok((rank, parts, infos, rooms))
 }
 
 struct Worker {
     me: usize,
+    transfer_memory: u64,
     rank: Rank,
     parts: Vec<Part>,
     /// What the front holds, by its number.
@@ -221,9 +313,11 @@ impl Worker {
         parts: Vec<Part>,
         out: Sender<(FromRank, Blobs)>,
         peers: HashMap<usize, Sender<(ToPeer, Blobs)>>,
+        transfer_memory: u64,
     ) -> Self {
         Self {
             me,
+            transfer_memory,
             rank,
             parts,
             out,
@@ -356,19 +450,35 @@ impl Worker {
     fn front(&mut self, message: ToRank, mut blobs: Blobs) -> Result<(), String> {
         match message {
             ToRank::Program { .. } => return Err("the front process sent a second program".into()),
-            ToRank::Call { part, items, outputs } => {
+            ToRank::Call { part, items, inputs, outputs } => {
                 let Some(&Part::Stage(stage)) = self.parts.get(part) else {
                     return Err(format!("part {part} is not a stage on this rank"));
                 };
                 let (ids, infos): (Vec<u64>, Vec<_>) = outputs.into_iter().unzip();
                 let outputs = infos.into_iter().map(|i| i.info()).collect::<Result<_, _>>()?;
-                let made = self.rank.enqueue(stage, PreparedCall { items, inputs: blobs, outputs });
+                let (mut blobs, mut held) = (blobs.into_iter(), HashMap::new());
+                let mut taken = |input| match input {
+                    WireCallInput::Host => Ok(CallData::Bytes(blobs.next().ok_or("a call without all its inputs")?)),
+                    WireCallInput::Value { value, home, info, from, bytes } => {
+                        let id = self.bring_once(&mut held, value, home, info)?;
+                        Ok::<_, String>(CallData::Value { value: id.0, from, bytes })
+                    }
+                };
+                let inputs = inputs.into_iter().map(&mut taken).collect::<Result<_, _>>()?;
+                let made = self.rank.enqueue(stage, PreparedCall { items, inputs, outputs });
+                // the call holds them now, if it is to run
+                held.into_values().for_each(|id| self.release(id));
                 self.values.extend(ids.into_iter().zip(made));
             }
             ToRank::Release { value } => {
                 let id = self.known(value)?;
                 self.values.remove(&value);
                 self.release(id);
+                // whoever still wants to read it has gone away
+                let (gone, rest) =
+                    std::mem::take(&mut self.wanted).into_iter().partition(|w| (w.0, w.1) == (None, value));
+                self.wanted = rest;
+                Vec::into_iter(gone).for_each(|(_, _, id)| self.release(id));
             }
             ToRank::Lend { value } => {
                 let id = self.known(value)?;
@@ -419,16 +529,22 @@ impl Worker {
                     self.arriving.remove(&value).ok_or_else(|| format!("rank {peer} sent value {value} unasked"))?;
                 self.rank.import(id, blobs.pop().unwrap_or_default());
             }
+            ToPeer::Step { part, bindings, inputs } => {
+                let Some(Part::Follower(follower)) = self.parts.get_mut(part) else {
+                    return Err(format!("rank {peer} leads part {part}, which this rank does not follow"));
+                };
+                follower.run(&read_step(bindings, inputs, blobs)?).map_err(|e| e.to_string())?;
+            }
+            ToPeer::Meet { .. } => return Err(format!("rank {peer} wants to meet again")),
         }
         Ok(())
     }
 
     fn submit(&mut self, s: Submit, mut blobs: Blobs) -> Result<(), String> {
         let id = s.id;
-        let mut held = Vec::new();
+        let mut held = HashMap::new();
         let prompt = blobs.pop().unwrap_or_default();
         let prompt: Vec<u32> = prompt.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
-        let mut here: HashMap<u64, ValueId> = HashMap::new();
         let mut inputs = BTreeMap::new();
         for (name, input) in s.inputs {
             let value = match input {
@@ -439,15 +555,7 @@ impl Worker {
                 WireInput::Rows { rows } => {
                     let mut placed = Vec::with_capacity(rows.len());
                     for r in rows {
-                        let value = match here.get(&r.value) {
-                            Some(&id) => id,
-                            None => {
-                                let id = self.bring(r.value, r.home, r.info)?;
-                                held.push(id);
-                                here.insert(r.value, id);
-                                id
-                            }
-                        };
+                        let value = self.bring_once(&mut held, r.value, r.home, r.info)?;
                         placed.push(PlacedRows { value, token: r.token, row: r.row, len: r.len });
                     }
                     InputValue::Rows(placed)
@@ -495,8 +603,25 @@ impl Worker {
         };
         requests.submit(submission, inputs);
         // the request holds them now, or was refused
-        held.into_iter().for_each(|id| self.release(id));
+        held.into_values().for_each(|id| self.release(id));
         Ok(())
+    }
+
+    /// [`Self::bring`], if `held` does not have it yet: the front lends a value once for all the places that one
+    /// call or request has it in.
+    fn bring_once(
+        &mut self,
+        held: &mut HashMap<u64, ValueId>,
+        value: u64,
+        home: usize,
+        info: crate::ipc::WireInfo,
+    ) -> Result<ValueId, String> {
+        if let Some(&id) = held.get(&value) {
+            return Ok(id);
+        }
+        let id = self.bring(value, home, info)?;
+        held.insert(value, id);
+        Ok(id)
     }
 
     /// Hold value `value` of rank `home` here, fetching it if need be.
@@ -505,6 +630,12 @@ impl Worker {
             let id = self.known(value)?;
             self.hold(id);
             return Ok(id);
+        }
+        if !self.rank.takes_imports() {
+            // only `run` knows which stages read other stages' outputs: such a rank makes room when it
+            // first happens
+            let failed = |e| format!("transfer_memory for what stages take from other ranks: {e}");
+            self.rank.accept_imports(self.transfer_memory).map_err(failed)?;
         }
         let (id, new) = self.rank.open_import(info.info()?).ok_or("this rank takes no values from others")?;
         if new {

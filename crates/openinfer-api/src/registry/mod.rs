@@ -1,4 +1,4 @@
-//! Composition (docs/design.md 2.2–2.3): the config tree, the registry of components, and the
+//! Composition: the config tree, the registry of components, and the
 //! phases that turn a config tree into an object tree.
 //!
 //! # The model
@@ -9,7 +9,7 @@
 //!   and what the parent passes in ([`SlotKind::Ctx`]). While a slot has a single
 //!   implementation its output is a concrete type and [`SlotKind::EXTENSIBLE`] is false; once a
 //!   second implementation appears the output becomes a trait object, and the config format does
-//!   not change (traits on demand, design.md 2.2).
+//!   not change (traits on demand).
 //! - A **component** is a registered implementation of a slot ([`Component`]): a name unique
 //!   within its slot, a typed config (serde), validation, declared capabilities, its child slots
 //!   and a factory.

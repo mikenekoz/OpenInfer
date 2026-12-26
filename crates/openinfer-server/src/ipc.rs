@@ -1,4 +1,4 @@
-//! What the processes of a program say to each other (docs/stages.md): the front process, with HTTP
+//! What the processes of a program say to each other: the front process, with HTTP
 //! and the user's `run`, to each rank and back, and ranks among themselves. Every pair has a
 //! socket of its own, made before the rank starts, so there is no address and nothing to
 //! authenticate; the end of one side is the end of the connection.
@@ -11,7 +11,10 @@
 
 use std::io::{self, Read, Write};
 
+use openinfer_core::api::graph::Bindings;
+use openinfer_core::engine::lower::{HostInput, Lowered};
 use openinfer_core::engine::Sampling;
+use openinfer_core::exec::{Base, InputContent};
 use openinfer_core::values::ValueInfo;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -27,10 +30,11 @@ pub enum ToRank {
     Program {
         spec: Box<ProgramSpec>,
     },
-    /// Run a stage: `outputs` are the values to make. Blobs: the inputs.
+    /// Run a stage: `outputs` are the values to make. Blobs: the arrays among the inputs.
     Call {
         part: usize,
         items: i64,
+        inputs: Vec<WireCallInput>,
         outputs: Vec<(u64, WireInfo)>,
     },
     /// The front holds it no longer.
@@ -49,6 +53,20 @@ pub enum ToRank {
     Submit(Box<Submit>),
     Cancel {
         id: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireCallInput {
+    Host,
+    /// Bytes `from .. from + bytes` of a value; `home`: the rank that has it.
+    Value {
+        value: u64,
+        home: usize,
+        info: WireInfo,
+        from: u64,
+        bytes: u64,
     },
 }
 
@@ -90,9 +108,11 @@ pub struct WireRows {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromRank {
-    /// Everything is built. By part: what its engine can do, `None` for others.
+    /// Everything is built. By part: what its engine can do, and the bytes its stage has for outputs; `None`
+    /// for others.
     Ready {
         engines: Vec<Option<EngineInfo>>,
+        stages: Vec<Option<u64>>,
     },
     /// It could not be built, or broke: the process is about to end.
     Failed {
@@ -121,7 +141,7 @@ pub enum FromRank {
 }
 
 /// Rank to rank.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToPeer {
     /// Send me the value lent for me when it is there.
@@ -130,6 +150,79 @@ pub enum ToPeer {
     Return { value: u64 },
     /// Blob: the value's bytes.
     Data { value: u64 },
+    /// Before the first rank of an engine on several builds it: where the others meet it.
+    Meet { part: usize, address: String, token: String },
+    /// From the first rank to the others: run this step. Blobs: the inputs, but those of one byte.
+    Step { part: usize, bindings: [Option<i64>; 3], inputs: Vec<(String, WireStepInput)> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStepInput {
+    I32,
+    I64,
+    F32,
+    /// One of the model's own.
+    Own,
+    /// One of the model's own, every byte of which is this.
+    Fill(u8),
+}
+
+impl ToPeer {
+    /// `step`, which must not refer to device memory ([`openinfer_core::engine::device::Tell`]).
+    pub fn step(part: usize, step: &Lowered) -> (Self, Vec<Vec<u8>>) {
+        fn bytes<const N: usize, T: Copy>(values: &[T], to: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+            values.iter().flat_map(|&v| to(v)).collect()
+        }
+        let Bindings { t, b, p } = step.bindings;
+        let mut blobs = Vec::with_capacity(step.inputs.len());
+        let mut wire = |value: &HostInput| {
+            let (kind, blob) = match value {
+                HostInput::I32(v) => (WireStepInput::I32, bytes(v, i32::to_le_bytes)),
+                HostInput::I64(v) => (WireStepInput::I64, bytes(v, i64::to_le_bytes)),
+                HostInput::F32(v) => (WireStepInput::F32, bytes(v, f32::to_le_bytes)),
+                HostInput::Own(InputContent { base, copies }) => {
+                    assert!(copies.is_empty(), "a step for another rank refers to device memory");
+                    match base {
+                        Base::Byte(byte) => return WireStepInput::Fill(*byte),
+                        Base::Bytes(bytes) => (WireStepInput::Own, bytes.clone()),
+                    }
+                }
+            };
+            blobs.push(blob);
+            kind
+        };
+        let inputs = step.inputs.iter().map(|(name, value)| (name.clone(), wire(value))).collect();
+        (Self::Step { part, bindings: [t, b, p], inputs }, blobs)
+    }
+}
+
+/// The step of a [`ToPeer::Step`].
+pub fn read_step(
+    [t, b, p]: [Option<i64>; 3],
+    inputs: Vec<(String, WireStepInput)>,
+    blobs: Vec<Vec<u8>>,
+) -> Result<Lowered, String> {
+    let mut blobs = blobs.into_iter();
+    let mut blob = || blobs.next().ok_or("a step without all of its inputs");
+    let one = |(name, kind): (String, WireStepInput)| {
+        let value = match kind {
+            WireStepInput::I32 => {
+                HostInput::I32(blob()?.as_chunks().0.iter().map(|&b| i32::from_le_bytes(b)).collect())
+            }
+            WireStepInput::I64 => {
+                HostInput::I64(blob()?.as_chunks().0.iter().map(|&b| i64::from_le_bytes(b)).collect())
+            }
+            WireStepInput::F32 => {
+                HostInput::F32(blob()?.as_chunks().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
+            }
+            WireStepInput::Own => HostInput::Own(InputContent { base: Base::Bytes(blob()?), copies: Vec::new() }),
+            WireStepInput::Fill(byte) => HostInput::Own(InputContent { base: Base::Byte(byte), copies: Vec::new() }),
+        };
+        Ok::<_, String>((name, value))
+    };
+    let inputs = inputs.into_iter().map(one).collect::<Result<_, _>>()?;
+    Ok(Lowered { bindings: Bindings { t, b, p }, inputs })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +360,31 @@ mod tests {
             assert!(end.is_err() || from.is_empty(), "cut at {cut}");
         }
         assert!(read_frame::<ToRank>(&mut [0xff; 64].as_slice()).is_err());
+    }
+
+    #[test]
+    fn steps_arrive_as_they_were() {
+        let own = |base| HostInput::Own(InputContent { base, copies: Vec::new() });
+        let step = Lowered {
+            bindings: Bindings { t: Some(3), b: Some(1), p: None },
+            inputs: vec![
+                ("oi.token_ids".into(), HostInput::I32(vec![1, -2, i32::MAX])),
+                ("oi.sample.seed".into(), HostInput::I64(vec![i64::MIN])),
+                ("a".into(), own(Base::Byte(7))),
+                ("oi.sample.temperature".into(), HostInput::F32(vec![0.5])),
+                ("b".into(), own(Base::Bytes(vec![1, 2, 3]))),
+                ("empty".into(), HostInput::I32(Vec::new())),
+            ],
+        };
+        let (message, blobs) = ToPeer::step(4, &step);
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &message, &blobs).unwrap();
+        let Some((ToPeer::Step { part: 4, bindings, inputs }, blobs)) = read_frame(&mut wire.as_slice()).unwrap()
+        else {
+            panic!("another message")
+        };
+        assert_eq!(read_step(bindings, inputs.clone(), blobs).unwrap(), step);
+        assert!(read_step(bindings, inputs, Vec::new()).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Unified timeline tracing, the instrumentation side (docs/design.md 7.8).
+//! Unified timeline tracing, the instrumentation side.
 //!
 //! Each engine owns one [`Tracer`]; every component of that engine keeps a clone and emits through
 //! the macros:

@@ -1,5 +1,5 @@
 //! The KV manager: the cache units of every group, the prefix index over them, and the rules
-//! that decide where a request can resume (docs/design.md 7.4.3).
+//! that decide where a request can resume.
 //!
 //! - The index only knows boundaries (`openinfer_api::prefix`). The manager keeps, per boundary,
 //!   which unit of each group is stored there: the page ending there, or the checkpoint at it.
@@ -27,8 +27,7 @@ use super::resume::{
 };
 use super::{BlockError, BlockStore, CachePools, UnitId, UnitState};
 
-/// How many state checkpoints a request may add and how far apart (docs/design.md 7.4.6; the
-/// trade-offs and what to tune are in docs/state-checkpoints.md). One checkpoint is a whole
+/// How many state checkpoints a request may add and how far apart. One checkpoint is a whole
 /// state unit (tens of MiB for a hybrid model), so these trade State-pool space for how deep a
 /// later request can resume. The `checkpoints` parameter of the `kv_manager` component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

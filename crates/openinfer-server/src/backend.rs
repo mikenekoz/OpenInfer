@@ -1,4 +1,4 @@
-//! The engine thread (docs/design.md 7.9): it builds the [`Engine`], owns it, and is the only
+//! The engine thread: it builds the [`Engine`], owns it, and is the only
 //! thread that touches it. HTTP handlers submit requests through an unbounded channel (admission
 //! is limited before that, so cancellation and shutdown never block); each request gets its
 //! events through its own unbounded channel, so a slow client never blocks the engine.
@@ -119,7 +119,7 @@ pub struct Submission {
     pub inputs: Vec<(String, GivenInput)>,
     /// Prompt token counts where later requests are likely to branch (the end of the system
     /// prompt, the history before the last user message): the engine prefers to keep state
-    /// checkpoints there (docs/design.md 7.4.6).
+    /// checkpoints there.
     pub checkpoint_hints: Vec<u32>,
     pub output: OutputSpec,
     pub deadline: Instant,
@@ -304,6 +304,10 @@ impl<D: Device> Requests<D> {
 
     pub fn pending(&self) -> usize {
         self.engine.pending()
+    }
+
+    pub fn engine_mut(&mut self) -> &mut Engine<D> {
+        &mut self.engine
     }
 
     /// The last step could not run: retrying at once would not help.

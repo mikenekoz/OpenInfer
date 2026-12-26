@@ -1,4 +1,4 @@
-"""Stages: computations that run once per call, and what passes between them (docs/stages.md).
+"""Stages: computations that run once per call, and what passes between them.
 
 `oi.Stage` describes one, as `oi.Engine` describes an engine. `oi.start(vision=..., lm=...)` runs
 several of either on one GPU in this process.
@@ -39,6 +39,12 @@ class Stage:
     def __init__(self, graph: Graph, checkpoint, *, memory: int, max_items: int, max_calls: int = 8,
                  ranks=((0,),)):
         self.ranks = _check_ranks(ranks)
+        if len(self.ranks[0]) > 1:
+            raise NotImplementedError(f"a stage runs on one rank per replica so far, got {self.ranks}")
+        if any(r is not None for r in graph.ranks):
+            raise NotImplementedError("a stage runs on one rank per replica so far: its modules cannot have `ranks`")
+        if graph.prefill is not None:
+            raise ValueError("a stage has no prefill: its graph cannot ask for step.prefill")
         if graph.cache is not None:
             raise ValueError("a stage keeps nothing between calls: its graph cannot have caches")
         self._archive = json.loads(_core.resolve_stage(json.dumps({
@@ -99,6 +105,13 @@ class Handle:
         ends = np.append(starts[1:], rows)
         return Placement(self, [(int(tokens[s]), int(s), int(e - s)) for s, e in zip(starts, ends)])
 
+    def __getitem__(self, rows: slice) -> "Rows":
+        """Some of its rows, consecutive ones, to call a stage with: `handle[4:8]`."""
+        if not isinstance(rows, slice) or rows.step not in (None, 1):
+            raise TypeError("a handle can be cut into consecutive rows: handle[start:stop]")
+        start, stop, _ = rows.indices(len(self))
+        return Rows(self, start, max(stop - start, 0))
+
     def numpy(self):
         """The data in host memory (bf16 as f32). Runs the stages until it is there."""
         while (host := self._rank.read(self._value)) is None:
@@ -121,10 +134,37 @@ class Placement:
         self.runs = runs  # (token, row, rows)
 
 
+class Rows:
+    """Consecutive rows of a handle (`handle[start:stop]`)."""
+
+    def __init__(self, handle: Handle, first: int, rows: int):
+        self.handle = handle
+        self.first = first
+        self.rows = rows
+
+
+def own_value(name: str, handle: Handle, rank) -> int:
+    """The number of a handle's value. Every program counts its own."""
+    if handle._rank is not rank:
+        raise ValueError(f"input {name!r}: this handle is from another program")
+    return handle._value
+
+
+def stage_input(name: str, value, dtype: str, rank):
+    """What a call gives for a stage's input `name`: an array, or rows of a handle, which must be of `rank`, the
+    program that the stage is part of."""
+    if isinstance(value, Handle):
+        value = value[:]
+    if isinstance(value, Rows):
+        return own_value(name, value.handle, rank), value.first, value.rows
+    return _host_tensor(name, value, dtype)
+
+
 class LocalStage:
     """A stage running in this process (`oi.start`). Calling it gives the values of the graph's
     inputs by name, as arrays: `[items, ...]` for an input declared `[oi.P, ...]`, without the
-    first dimension for `[oi.B, ...]`. Returns a `Handle`, or a dict of them if the graph names
+    first dimension for `[oi.B, ...]`. An input with items can also be a `Handle`, or some of its rows
+    (`handle[4:8]`): the data then stays in device memory, and the call waits until it is there. Returns a `Handle`, or a dict of them if the graph names
     several outputs. Equal calls share one result."""
 
     def __init__(self, rank, archive: dict):
@@ -136,7 +176,7 @@ class LocalStage:
     def __call__(self, **inputs):
         if unknown := sorted(set(inputs) - set(self._inputs)):
             raise ValueError(f"the stage has no input {unknown[0]!r} (its inputs: {sorted(self._inputs)})")
-        arrays = {name: _host_tensor(name, value, self._inputs[name]) for name, value in inputs.items()}
+        arrays = {name: stage_input(name, value, self._inputs[name], self._rank) for name, value in inputs.items()}
         outputs = {name: Handle(self._rank, *output) for name, *output in self._rank.call(self._stage, arrays)}
         return outputs if len(outputs) > 1 else next(iter(outputs.values()))
 
@@ -158,7 +198,7 @@ class Program:
                 if isinstance(part, Stage):
                     self._parts[name] = LocalStage(self._rank, part._archive)
                 elif isinstance(part, Engine):
-                    self._parts[name] = LocalEngine._on(self._rank, json.dumps(part._archive))
+                    self._parts[name] = LocalEngine._on(self._rank, json.dumps(part._one_rank("oi.start")))
                 else:
                     raise TypeError(f"{name}: expected an oi.Stage or oi.Engine, got {part!r}")
         except BaseException:

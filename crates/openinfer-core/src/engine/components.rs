@@ -1,5 +1,4 @@
-//! The built-in components of the engine's config tree and the slots they fill (docs/design.md
-//! 2.3, 6). The root of the tree, [`crate::config::EngineSpec`], is a plain struct: the engine is
+//! The built-in components of the engine's config tree and the slots they fill. The root of the tree, [`crate::config::EngineSpec`], is a plain struct: the engine is
 //! the kernel's coordinator, not a component. Its factory, [`super::build_engine`], builds the
 //! children in the order the device memory needs.
 //!
@@ -31,7 +30,7 @@ use crate::cache::index::{HashIndex, NoneIndex};
 use crate::cache::manager::{CheckpointPolicy, KvManager};
 use crate::cache::resume::{RestoreRules, StateRestore};
 use crate::cache::{CachePools, PoolError};
-use crate::comm::CommGroups;
+use crate::comm::{CommGroups, Job};
 use crate::device::DeviceArena;
 use crate::exec::{ExecConfig, ExecError, ExecPlan};
 use crate::ops::OpDef;
@@ -136,6 +135,8 @@ pub struct KvCtx<'a> {
     pub start: u64,
     pub max_rows: u32,
     pub max_seq_len: u32,
+    /// The other ranks of the engine. A unit is a number that every rank must have.
+    pub job: Option<&'a mut Job>,
 }
 
 /// What `engine.kv` builds.
@@ -183,7 +184,17 @@ impl Component for KvManager {
 
     fn build(cfg: KvManagerConfig, ctx: &mut KvCtx<'_>) -> Result<BuiltKv, BuildError> {
         let state_units = cfg.state_units.map_or(4 * u64::from(ctx.max_rows), u64::from);
-        let units = cache_units(ctx.spec, state_units, ctx.max_seq_len, ctx.start, ctx.arena.remaining())?;
+        let mut units = cache_units(ctx.spec, state_units, ctx.max_seq_len, ctx.start, ctx.arena.remaining())?;
+        if let Some(job) = &mut ctx.job {
+            let mine = serde_json::to_vec(&units).expect("numbers");
+            for theirs in job.rendezvous.all_gather("cache units", &mine).map_err(device_err)? {
+                let theirs: Vec<u64> = serde_json::from_slice(&theirs).map_err(device_err)?;
+                if theirs.len() != units.len() {
+                    return Err(config_err("the ranks have different cache groups"));
+                }
+                units.iter_mut().zip(theirs).for_each(|(n, m)| *n = m.min(*n));
+            }
+        }
         let restore = restore(ctx.spec).map_err(BuildError::Config)?;
         let pools = CachePools::carve(ctx.arena, ctx.spec.clone(), &units).map_err(|e| match e {
             PoolError::Backend(_) => device_err(e),
@@ -394,6 +405,17 @@ impl Component for Serial {
 }
 
 register_component!(Serial);
+
+/// The plan of a graph whose steps come in all sizes: launched node by node.
+pub(crate) fn eager_plan(ctx: &ExecCtx<'_>) -> Result<ExecPlan, BuildError> {
+    let config = ExecConfig {
+        max: Bindings { t: Some(ctx.max_tokens.into()), b: Some(ctx.max_rows.into()), p: None },
+        input_slots: 1,
+        graph_buckets: Vec::new(),
+        detail_groups: None,
+    };
+    ExecPlan::new(ctx.graph.clone(), ctx.ops.to_vec(), ctx.device, config, Some(ctx.spec), ctx.comms).map_err(exec_err)
+}
 
 pub(crate) fn default_executor() -> Slot<ExecutorSlot> {
     Slot::of::<Serial>(SerialConfig { decode_buckets: None })

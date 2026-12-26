@@ -11,8 +11,8 @@
 - [x] 同一 rank 上多个 Stage：`oi.Stage`、`oi.start`，句柄的生命周期与合批。
 - [x] 服务：`oi.host`、`oi.serve`，HTTP 在主控进程，能用 HTTP 发图片。
 - [x] 多 rank、每个副本一张卡：`ranks=[[...], ...]`，跨 rank 搬运，按前缀选副本。
-- [ ] **在多卡机器上验证隔离效果**：`examples/qwen3_5/check_isolation.py`，开发机只有一张卡，只验证过正确性。
-- [ ] **副本内多 rank（TP）**：每一步的计划、停止与取消由副本的第一个 rank 决定，发给其他 rank；`oi.Engine` 接受按 rank 建图的函数。
+- [ ] **在多卡机器上验证隔离效果**：开发机只有一张卡，只验证过正确性。测量脚本已从示例里清掉，在提交 3a84f37 的 `examples/qwen3_5/check_isolation.py`。
+- [x] **副本内多 rank（TP）**：每一步的计划、停止与取消由副本的第一个 rank 决定，发给其他 rank；`oi.Engine` 接受按 rank 建图的函数。
 - [ ] **Stage 之间流式传数据**：omni 的 Thinker → Talker，最难，需要单独设计。
 - [ ] **追踪**：Stage 的批次、句柄的等待与跨 rank 搬运还没有出现在时间线上；`oi.serve` 下 `http.*` 事件也不在引擎的 trace 文件里。
 - [ ] 跨 rank 搬运走 NCCL 或 GPU 直传，现在经过主机内存。
@@ -22,7 +22,7 @@
 - [ ] **算子的通信 stream**：让一个算子能边算边传。
   - 现状：算子只拿到一条 stream，ABI 规定不能自己创建，所以只能传完再算。ring attention 的主要优化（算当前这段的同时传下一段）做不了，写成大算子也一样。
   - 建议：在 `oi_context_t` 末尾加一条由框架创建的通信 stream，算子内部用 event 表达两条 stream 的先后，结束前汇合回主 stream。要验证能被 CUDA Graph 捕获。
-- [ ] **按 token 切分的 KV**：context parallel 下每张卡只存自己那段 token 的 KV，而框架默认每张卡都有全部 token。用户要能声明切分方式，否则 P 传给 D 时不知道去哪张卡取哪一段。
+- [x] **按 token 切分的 KV**：context parallel 下每张卡只存自己那段 token 的 KV，而框架默认每张卡都有全部 token。用户要能声明切分方式，否则 P 传给 D 时不知道去哪张卡取哪一段。
 - [ ] **在 GPU 上跑的 `oi.host`**：硬件视频解码（NVDEC）要绑定一张卡，又不能写成算子。建议加 `ranks=` 和 `memory=`，在绑定该卡的独立进程里运行，显存从这张卡的总预算里扣。
 - [ ] **KV 句柄与 PD 分离**：`prefill()` 返回的句柄除了 KV，还要带循环层的 state、第一个 token 和位置的延续值。先只支持 P、D 的 TP 相同。
 - [ ] **decode 副本被抢占后的恢复**：现在靠重算，但 D 上没有图片的编码结果，算不了。建议把 KV 换出到主机内存再换回来，传输原语已支持显存与锁页内存互搬。
@@ -38,16 +38,17 @@
 ## 3. 性能
 
 - [x] **Gated DeltaNet 的分块并行 prefill**：每层每 token 从 5.0 降到 1.4 μs（RTX 5060 Ti），4B 上 1024 token 的 prefill 从 321 降到 234 ms，其中 63% 是已接近算力上限的矩阵乘法。
-- [ ] **融合 `examples/qwen3_5` 的小算子**：先做 qk_norm + rope + kv_write、add + rmsnorm。
-  - 参考数据（RTX 5060 Ti，合成的轻量计算，4 个 kernel 融合成 1 个）：decode 快约 2.4 倍，2048 token 的 prefill 快约 3.3 倍；每多一个 kernel 在 CUDA Graph 里约多 1.4 μs。以矩阵乘法为主的部分收益会小得多。
+- [x] **融合 `examples/qwen3_5` 的小算子**：每层两个大算子，矩阵乘法手写（`gemm.cuh`）。decode 16 行快 8%，prefill 1024 token 起快 2%。
+- [ ] **`gemm.cuh` 在 64 到 256 行、输出窄（2560 列）时**比 cuBLASLt 慢 15% 到 25%，整步慢 4% 到 5%。
 - [ ] **`moe_gemm` 的另外两档**：现在只有通用档，缺小 M（decode）和大 M（prefill）两档。
 - [ ] **多步流水**：现在每一步都等上一步的采样结果回来（`input_slots` 固定为 1），CPU 与 GPU 不重叠。
 - [ ] **state checkpoint 的放置与淘汰**：见 [docs/state-checkpoints.md](docs/state-checkpoints.md) 第 4 节。
 
 ## 4. 模型与服务
 
-- [x] **图片输入**：Qwen3.5-4B 从 HTTP 到文字与 HuggingFace 对齐（`examples/qwen3_5/check_media.py`）。
-- [ ] **视频输入**：按帧组调用编码器，时间戳写进 prompt。
+- [x] **图片输入**：Qwen3.5-4B 从 HTTP 到文字与 HuggingFace 对齐（`scripts/check_qwen3_5.py`）。
+- [x] **视频输入**：按帧组调用编码器，时间戳写进 prompt。
+- [x] **预处理归框架**：缩放、切块、排布 prompt 由 `oi.media` 提供，模型文件只写自己的规矩。
 - [ ] **第二个多模态模型**：选一个结构差别大的（固定切片加普通位置，或音频），检验设计是否通用。
 - [ ] **图内双向注意力**（如 Gemma 3）：一张图必须在同一步里算完，`ExtraSpan.atomic` 已预留，规则还没实现。
 - [ ] **`LogitsProcessor`**：重复 / presence / frequency 惩罚、`logit_bias`、结构化输出（`response_format`）。

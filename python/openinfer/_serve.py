@@ -1,4 +1,4 @@
-"""The serving worker behind `oi.Engine.serve` (docs/design.md 7.9).
+"""The serving worker behind `oi.Engine.serve`.
 
 This process never touches the GPU: it writes the engine's archive to a file and starts one worker
 (`python -m openinfer._worker`), which builds the engine, loads the weights and serves HTTP in

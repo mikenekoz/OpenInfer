@@ -10,15 +10,13 @@ from __future__ import annotations
 import json
 import operator
 import os
-import re
-import sys
 import threading
-from typing import Callable
 
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
 from .comm import CommGroup, find_library
-from .types import Attrs, ScalarType, bool_, check_dtype, f32, i8, i32, i64, u8
+from .ops import check_sources
+from .types import ScalarType, bool_, check_dtype, f32, i8, i32, i64, u8
 from .weights import WeightExpr, WeightManifest, weight_manifest
 
 GRAPH_VERSION = 2
@@ -28,191 +26,6 @@ _state = threading.local()
 
 def _current() -> "_Builder | None":
     return getattr(_state, "builder", None)
-
-
-# ---------------------------------------------------------------------------
-# ops
-
-
-class Op:
-    """A kernel op declared by the model author. Call it on tensors inside `trace`."""
-
-    def __init__(self, name, source, inputs, outputs, attrs, shape, inplace, writes=(), link=(), comm=False):
-        self.name = name
-        self.link = list(link)
-        self.comm = bool(comm)
-        self.inplace = inplace
-        self.writes = list(writes)
-        self.source = source
-        self.inputs = inputs
-        self.outputs = outputs
-        self.attrs = attrs
-        self.shape = shape
-
-    def decl_json(self) -> dict:
-        return {
-            "name": self.name,
-            "source": self.source,
-            "inputs": [t.name for t in self.inputs],
-            "outputs": [t.name for t in self.outputs],
-            "attrs": self.attrs.to_json(),
-            "inplace": [[o, i] for o, i in sorted(self.inplace.items())],
-            "link": self.link,
-            "comm": self.comm,
-        }
-
-    def __call__(self, *inputs, out=None, comm=None, **attrs):
-        b = _current()
-        if b is None:
-            raise RuntimeError(f"op {self.name!r} called outside oi.trace")
-        if len(inputs) != len(self.inputs):
-            raise TypeError(f"op {self.name!r} takes {len(self.inputs)} inputs, got {len(inputs)}")
-        tensors = []
-        for i, (x, want) in enumerate(zip(inputs, self.inputs)):
-            t = b.tensor_of(x, f"op {self.name!r} input {i}")
-            if t.dtype is not want:
-                raise TypeError(f"op {self.name!r} input {i} is declared {want.name}, got {t.dtype.name}")
-            tensors.append(t)
-        if self.comm:
-            if not isinstance(comm, CommGroup):
-                raise TypeError(f"op {self.name!r} communicates: it needs comm=, an oi.CommGroup, got {comm!r}")
-            if comm.size == 1:
-                raise ValueError(
-                    f"op {self.name!r}: comm group {comm.name!r} has size 1; skip the call when {comm.name}.size == 1"
-                )
-        elif comm is not None:
-            raise TypeError(f"op {self.name!r} does not take comm= (declared with comm=False)")
-        values = self.attrs.check(self.name, attrs)
-
-        # outputs written into cache parts, passed as out=[...]
-        written = list(out) if isinstance(out, (list, tuple)) else ([] if out is None else [out])
-        if len(written) != len(self.writes):
-            raise TypeError(f"op {self.name!r} writes {len(self.writes)} cache parts (out=[...]), got {len(written)}")
-        cache_outs = {}
-        for o, part in zip(self.writes, written):
-            if not isinstance(part, CachePart):
-                raise TypeError(f"op {self.name!r} out: expected cache parts, got {part!r}")
-            t = b.tensor_of(part, f"op {self.name!r} out")
-            if t.dtype is not self.outputs[o]:
-                raise TypeError(f"op {self.name!r} output {o} is declared {self.outputs[o].name}, got {t.dtype.name}")
-            if t in tensors:
-                raise ValueError(f"op {self.name!r}: {part!r} is both an input and out; out may also be read")
-            cache_outs[o] = t
-
-        new = [i for i in range(len(self.outputs)) if i not in cache_outs]
-        if not new:
-            shapes = []
-        elif self.shape is None:
-            if not tensors:
-                raise TypeError(f"op {self.name!r} has no inputs, so register_op needs shape=")
-            shapes = [tensors[0].shape] * len(new)
-        else:
-            shape_kw = {**values, "comm": comm} if self.comm else values
-            shapes = self.shape(*(t.shape for t in tensors), **shape_kw)
-            if not isinstance(shapes, (list, tuple)) or len(shapes) != len(new):
-                raise TypeError(
-                    f"op {self.name!r}: shape function must return a list of {len(new)} shapes "
-                    f"(the outputs that are not cache writes), got {shapes!r}"
-                )
-        fresh = [
-            b.new_tensor("activation", _dim.check_shape(s, f"op {self.name!r} output {i}"), self.outputs[i])
-            for i, s in zip(new, shapes)
-        ]
-        by_index = dict(cache_outs)
-        by_index.update(zip(new, fresh))
-        b.add_node(self, tensors, [by_index[i] for i in range(len(self.outputs))], values, comm if self.comm else None)
-        if not fresh:
-            return None
-        return fresh[0] if len(fresh) == 1 else tuple(fresh)
-
-    def __repr__(self) -> str:
-        return f"<op {self.name} from {self.source}>"
-
-
-def register_op(
-    name: str,
-    *,
-    source: str | os.PathLike,
-    inputs: list[ScalarType],
-    outputs: list[ScalarType],
-    attrs: Attrs | None = None,
-    shape: Callable | None = None,
-    inplace: dict[int, int] | None = None,
-    writes: list[int] | None = None,
-    link: list[str] | None = None,
-    comm: bool = False,
-) -> Op:
-    """Declare an op. This declaration is the only source of truth for the op's signature.
-
-    - `name`: a label for errors and traces; the framework does not check it against the code.
-    - `source`: the op's source file (one op per file, implementing openinfer/kernel_abi.h).
-      The framework compiles it with nvcc. A relative path is taken relative to the directory
-      of the file that calls `register_op` (the cwd when there is no file, e.g. a REPL).
-    - `inputs`, `outputs`: dtype of each tensor.
-    - `attrs`: layout of the attrs struct the kernel receives.
-    - `shape(*input_shapes, **attrs)`: returns the list of output shapes (of the outputs that
-      are not cache writes). When omitted every such output has the shape of the first input.
-    - `inplace`: `{output: input}`, outputs the kernel can write over an input: it must compute
-      the right result whether or not that output is the same memory as that input. The memory
-      planner shares their memory when the input is not needed afterwards. Tensors stay
-      immutable to the model code either way.
-    - `writes`: outputs that are cache parts the op writes (and may read), e.g. KV the step
-      appends or a recurrent state it updates. The caller passes them as `out=[part, ...]`;
-      they are not returned. Read-only cache parts are ordinary inputs.
-    - `link`: libraries the op links against, e.g. `["cublasLt"]` for `-lcublasLt` (found in
-      the CUDA toolkit first).
-    - `comm`: whether the op communicates across a group (`oi.CommGroup`). Each call takes
-      `comm=group` (passed on to `shape=` too), and the kernel receives that group's
-      communicator in its context. The op is linked with the device's collective library
-      (NCCL on CUDA), which does not go in `link`.
-    """
-    if not isinstance(name, str) or not name:
-        raise TypeError("op name must be a non-empty string")
-    if not isinstance(comm, bool):
-        raise TypeError(f"op {name!r}: comm must be a bool, got {comm!r}")
-    source = _resolve_source(os.fspath(source), sys._getframe(1))
-    if not os.path.isfile(source):
-        raise FileNotFoundError(f"op {name!r}: source file {source} does not exist")
-    ins = [check_dtype(t, f"op {name!r} inputs") for t in inputs]
-    outs = [check_dtype(t, f"op {name!r} outputs") for t in outputs]
-    if not outs:
-        raise ValueError(f"op {name!r} must have at least one output")
-    attrs = Attrs() if attrs is None else attrs
-    if not isinstance(attrs, Attrs):
-        raise TypeError(f"op {name!r}: attrs must be oi.Attrs(...), got {attrs!r}")
-    for reserved in ("out", "comm"):
-        if reserved in attrs.fields:
-            raise ValueError(f"op {name!r}: attr name {reserved!r} is reserved")
-    if shape is not None and not callable(shape):
-        raise TypeError(f"op {name!r}: shape must be callable")
-    inplace = dict(inplace or {})
-    for o, i in inplace.items():
-        if not (isinstance(o, int) and isinstance(i, int) and 0 <= o < len(outs) and 0 <= i < len(ins)):
-            raise ValueError(
-                f"op {name!r}: inplace {{{o!r}: {i!r}}} must map an output index to an input index "
-                f"({len(outs)} outputs, {len(ins)} inputs)"
-            )
-    if len(set(inplace.values())) != len(inplace):
-        raise ValueError(f"op {name!r}: inplace maps two outputs to the same input")
-    writes = list(writes or [])
-    if len(set(writes)) != len(writes) or not all(isinstance(o, int) and 0 <= o < len(outs) for o in writes):
-        raise ValueError(f"op {name!r}: writes {writes!r} must be distinct output indices ({len(outs)} outputs)")
-    if set(writes) & set(inplace):
-        raise ValueError(f"op {name!r}: an output cannot be both a cache write and in place")
-    link = list(link or [])
-    for lib in link:
-        if not (isinstance(lib, str) and re.fullmatch(r"[A-Za-z0-9_+.][A-Za-z0-9_+.-]*", lib)):
-            raise ValueError(f"op {name!r}: link {lib!r} must be a library name like 'cublasLt'")
-    return Op(name, source, ins, outs, attrs, shape, inplace, writes, link, comm)
-
-
-def _resolve_source(path: str, caller) -> str:
-    path = os.path.expanduser(path)
-    if not os.path.isabs(path):
-        caller_file = caller.f_globals.get("__file__")
-        if caller_file:
-            path = os.path.join(os.path.dirname(os.path.abspath(caller_file)), path)
-    return os.path.abspath(path)
 
 
 # ---------------------------------------------------------------------------
@@ -237,13 +50,12 @@ class Tensor:
     def ndim(self) -> int:
         return len(self.shape)
 
-    def is_contiguous(self) -> bool:
-        """Row-major with no gaps. The stride of a size-1 dimension never matters, so it is not
-        compared (a slice of length 1 keeps its parent's stride there)."""
+    def is_contiguous(self, start_dim: int = 0) -> bool:
+        """Row-major with no gaps, from dimension `start_dim` on. The stride of a size-1 dimension never
+        matters, so it is not compared (a slice of length 1 keeps its parent's stride there)."""
         want = _dim.contiguous_strides(self.shape)
-        return all(
-            _dim.same(a, b) for d, a, b in zip(self.shape, self._strides, want) if not (isinstance(d, int) and d == 1)
-        )
+        return all(_dim.same(a, b) for d, a, b in list(zip(self.shape, self._strides, want))[start_dim:]
+                   if not (isinstance(d, int) and d == 1))
 
     def view(self, *shape) -> "Tensor":
         """The same elements with another shape. Needs a contiguous tensor."""
@@ -329,7 +141,15 @@ class Parameter:
 
 class Module:
     """Base class of model components. Assign `Parameter`s, `Module`s and `ModuleList`s as
-    attributes and implement `forward`."""
+    attributes and implement `forward`.
+
+    `ranks`: for an engine on several ranks, the ones that run this module, counted from 0 within a
+    replica: `model.layers[7].ranks = [1]`. `None`, which is what it is if you do not set it: the same as
+    the module it is in, and for the model itself all of them. Set it on the object, where the
+    model is put together, so that its code does not depend on where it runs. A value that is
+    made on one rank and needed on another is copied there."""
+
+    ranks: list[int] | None = None
 
     def forward(self, *args, **kwargs):
         raise NotImplementedError(f"{type(self).__name__}.forward")
@@ -444,6 +264,27 @@ def _module_tree(root: Module) -> tuple[dict[int, set[str]], set[str], set[str]]
     return paths, containers, module_lists
 
 
+def _module_ranks(root: Module) -> dict[str, tuple[int, ...]]:
+    """`path -> ranks` of the modules under `root` that say where they run."""
+    found: dict[str, tuple[int, ...]] = {}
+
+    def visit(m: Module, path: str, on_path: set[int]):
+        if id(m) in on_path:
+            return
+        if m.ranks is not None:
+            ranks = m.ranks
+            if not isinstance(ranks, (list, tuple)) or not ranks or len(set(ranks)) != len(ranks) or any(
+                    not isinstance(r, int) or isinstance(r, bool) or r < 0 for r in ranks):
+                raise ValueError(f"ranks of {path or 'the model'}: expected a list of rank numbers, got {ranks!r}")
+            found[path] = tuple(sorted(ranks))
+        for key, v in enumerate(m._items) if isinstance(m, ModuleList) else vars(m).items():
+            if isinstance(v, Module):
+                visit(v, f"{path}.{key}" if path else str(key), on_path | {id(m)})
+
+    visit(root, "", set())
+    return found
+
+
 def _param_names(root: Module) -> dict[int, str]:
     """`id(parameter) -> name` for every parameter under `root`: its given name, else its one
     attribute path. A parameter reachable by several paths needs a given name, and two
@@ -505,8 +346,9 @@ class _Builder:
         containers: set[str],
         module_lists: set[str],
         traced: Module,
+        module_ranks: dict[str, tuple[int, ...]],
     ):
-        self.ops: list[Op] = []
+        self.ops: list[dict] = []  # as declared, with their types settled
         self.op_index: dict[tuple, int] = {}
         self.tensors: list[dict] = []
         self.nodes: list[dict] = []
@@ -522,6 +364,19 @@ class _Builder:
         self.inputs: dict[str, Tensor] = {}
         self.caches: dict[int, Tensor] = {}
         self.comm_groups: dict[str, CommGroup] = {}
+        self.module_ranks = module_ranks
+        self.ranks: list[tuple[int, ...] | None] = []  # of each node
+        self.anywhere: set[int] = set()  # tensors of which any rank's will do
+        self.prefill = False  # which steps the graph is for, if the model asks
+        self.asked = False
+
+    def ranks_of(self, path: str) -> tuple[int, ...] | None:
+        """Where what is in `path` runs: what the innermost module that says so says."""
+        while path not in self.module_ranks:
+            if not path:
+                return None
+            path = path.rpartition(".")[0]
+        return self.module_ranks[path]
 
     def module_path(self, m: Module) -> str:
         ps = self.module_paths.get(id(m))
@@ -592,19 +447,18 @@ class _Builder:
             return x
         raise TypeError(f"{what}: expected a tensor or parameter, got {x!r}")
 
-    def add_node(self, op: Op, inputs, outputs, attrs, comm: CommGroup | None = None):
-        key = (op.source, op.name)
-        idx = self.op_index.get(key)
-        if idx is None:
-            idx = self.op_index[key] = len(self.ops)
+    def add_node(self, op: dict, inputs, outputs, attrs, comm: CommGroup | None = None):
+        key = (op["source"], op["name"])
+        idx = self.op_index.setdefault(key, len(self.ops))
+        if idx == len(self.ops):
             self.ops.append(op)
-        elif self.ops[idx] is not op and self.ops[idx].decl_json() != op.decl_json():
-            raise ValueError(f"op {op.name!r} from {op.source} is registered twice with different signatures")
+        elif self.ops[idx] != op:
+            raise ValueError(f"the source of op {op['name']!r}, {op['source']}, was changed between two oi.op() calls")
         if comm is not None:
             prev = self.comm_groups.setdefault(comm.name, comm)
             if prev != comm:
                 raise ValueError(
-                    f"op {op.name!r}: comm group {comm.name!r} was already used as {prev!r}, got {comm!r}"
+                    f"op {op['name']!r}: comm group {comm.name!r} was already used as {prev!r}, got {comm!r}"
                 )
         sc = self.scopes[-1]
         node = {
@@ -619,10 +473,11 @@ class _Builder:
         if comm is not None:
             node["comm"] = comm.name
         self.nodes.append(node)
+        self.ranks.append(self.ranks_of(sc))
 
 
 class StepInputs:
-    """The framework-defined inputs of a step (docs/design.md 7.5.4), for `oi.trace`.
+    """The framework-defined inputs of a step, for `oi.trace`.
 
     `oi.trace(model, inputs=oi.StepInputs(max_blocks=64))` calls `model(step)` with a `Step`
     whose inputs are created as the model uses them, under their framework names:
@@ -643,6 +498,10 @@ class StepInputs:
 
     `step.input(name, shape, dtype, default=0, after=None)` declares an input of the model's own,
     whose values come with each request (see `Step.input`).
+
+    `step.prefill` is True or False: a model that asks is traced twice, once for the steps in which some
+    row has more than one token and once for the others, so it can compute the two in different
+    ways. Both graphs use the same weights and caches.
 
     `max_blocks` is the block table width, an int for every paged group or a dict by group
     name. The graph's sampled tokens are its output `oi.next_ids` `[B]`.
@@ -690,6 +549,11 @@ class Step(_Inputs):
         super().__init__(builder, "oi.")
         self._spec = spec
         self.sample = SampleInputs(builder, "oi.sample.")
+
+    @property
+    def prefill(self) -> bool:
+        self._builder.asked = True
+        return self._builder.prefill
 
     token_ids = property(lambda self: self._input("token_ids", [_dim.T]))
     positions = property(lambda self: self._input("positions", [_dim.T]))
@@ -803,7 +667,21 @@ def trace(
     cache = CacheSpec.build(entries, base_block_size) if entries else None
     names = _param_names(whole)
     module_paths, containers, module_lists = _module_tree(whole)
-    b = _Builder(names, {id(e): n for n, e in entries}, module_paths, containers, module_lists, module)
+    ranks = _module_ranks(whole)
+
+    def run(prefill: bool) -> tuple[Graph, bool]:
+        b = _Builder(names, {id(e): n for n, e in entries}, module_paths, containers, module_lists, module, ranks)
+        b.prefill = prefill
+        return _record(b, module, inputs, cache), b.asked
+
+    graph, asked = run(False)
+    if asked:
+        graph.prefill, _ = run(True)
+    return graph
+
+
+def _record(b: _Builder, module: Module, inputs, cache: CacheSpec | None) -> "Graph":
+    """Run `module` with builder `b` in place."""
     _state.builder = b
     try:
         if isinstance(inputs, StepInputs):
@@ -833,11 +711,11 @@ def trace(
         outputs[name] = b.tensor_of(t, f"output {name!r}").id
     return Graph({
         "version": GRAPH_VERSION,
-        "ops": [op.decl_json() for op in b.ops],
+        "ops": b.ops,
         "tensors": b.tensors,
         "nodes": b.nodes,
         "outputs": outputs,
-    }, cache, b.used)
+    }, cache, b.used, b.ranks, b.anywhere)
 
 
 class MemoryPlan:
@@ -868,16 +746,23 @@ class Graph:
     """A traced graph. `validate`, `shapes` and `resolve_ops` are checked by the Rust side.
     `cache` is the model's cache spec, or None."""
 
-    def __init__(self, data: dict, cache: CacheSpec | None = None, params: dict | None = None):
+    def __init__(self, data: dict, cache: CacheSpec | None = None, params: dict | None = None,
+                 ranks: list | None = None, anywhere: set[int] | None = None):
         self.data = data
         self.cache = cache
+        # where each node runs (`Module.ranks`), for the engine to divide the graph by; not saved with it
+        self.ranks = [None] * len(data["nodes"]) if ranks is None else ranks
+        self.anywhere = anywhere or set()
+        # the model's graph for steps in which some row has more than one token, if it asked (`step.prefill`)
+        self.prefill: Graph | None = None
         # weight name -> Parameter, for the weight manifest (not saved with the graph)
         self.params = params or {}
 
     @property
     def weights(self) -> WeightManifest:
-        """The recipes of this graph's weights (`oi.weight_manifest(g1, g2, ...)` for several)."""
-        return weight_manifest(self)
+        """The recipes of this graph's weights, and its prefill graph's (`oi.weight_manifest(g1, g2, ...)`
+        for several)."""
+        return weight_manifest(*filter(None, (self, self.prefill)))
 
     def to_json(self, indent: int | None = None) -> str:
         return json.dumps(self.data, indent=indent)
@@ -889,7 +774,9 @@ class Graph:
     @classmethod
     def load(cls, path: str | os.PathLike) -> "Graph":
         with open(path) as f:
-            return cls(json.load(f))
+            data = json.load(f)
+        check_sources(data)
+        return cls(data)
 
     def validate(self) -> None:
         """Raise ValueError if the Rust side rejects the graph, its cache spec, or a cache

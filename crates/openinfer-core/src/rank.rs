@@ -1,5 +1,5 @@
 //! What the computations placed on one rank share: its device, one stream, and the values that
-//! pass between them (docs/stages.md).
+//! pass between them.
 //!
 //! Everything lives on the rank's device thread and runs on one stream, in the order it is
 //! submitted. So a value a stage has filled can be read by whatever is submitted next, without
@@ -7,12 +7,12 @@
 //! stage). Keeping them from holding each other up takes different ranks.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::device::{ArenaError, BackendError, DeviceArena, HostArena, Stream};
 use crate::engine::{EngineError, HostTensor};
-use crate::stage::{PreparedCall, StageRunner};
+use crate::stage::{CallValue, PreparedCall, StageRunner, ValueRows};
 use crate::values::{PoolId, SharedValues, ValueId, ValueInfo, Values, UNIT};
 use openinfer_api::memory::{HostRegion, MemTag};
 
@@ -33,6 +33,16 @@ struct Imports {
     waiting: VecDeque<(ValueId, Vec<u8>)>,
     /// Pinned memory for copies of values to and from the host, which are waited for.
     staging: Option<HostRegion>,
+}
+
+/// What a waiter is after next: a call that can run, as all it reads is computed, or, when nothing is left to
+/// compute, everything it waits for.
+struct Target {
+    /// What the call makes, and what has to be here for that, or for the waiter.
+    makes: Vec<ValueId>,
+    reads: Vec<ValueId>,
+    /// These and all that the waiter will need after.
+    needs: Vec<ValueId>,
 }
 
 /// At least `bytes` bytes of the staging memory, which grows as needed.
@@ -86,14 +96,24 @@ impl Rank {
     pub fn call(
         &self,
         stage: usize,
-        inputs: BTreeMap<String, HostTensor>,
+        inputs: BTreeMap<String, impl Into<CallValue>>,
     ) -> Result<Vec<(String, ValueId)>, EngineError> {
         let signature = self.stages.borrow()[stage].signature().clone();
-        let ids = self.enqueue(stage, signature.prepare(inputs).map_err(EngineError::Request)?);
+        let inputs = inputs.into_iter().map(|(name, v)| (name, v.into())).collect();
+        let call = signature.prepare(inputs).map_err(EngineError::Request)?;
+        self.stages.borrow()[stage].check_room(&self.values.borrow(), &call).map_err(EngineError::Request)?;
+        let ids = self.enqueue(stage, call);
         Ok(signature.output_names().map(str::to_owned).zip(ids).collect())
     }
 
-    /// [`Self::call`] with inputs that are checked already.
+    /// Rows of a value here, to call a stage with.
+    pub fn rows(&self, id: ValueId, first: u32, rows: u32) -> Result<CallValue, EngineError> {
+        let values = self.values.borrow();
+        let info = values.info(id).map_err(|e| EngineError::Request(e.to_string()))?.clone();
+        Ok(CallValue::Rows(ValueRows { value: id.0, info, first, rows }))
+    }
+
+    /// [`Self::call`] with inputs that are checked already, also for whether they can all be here at once.
     pub fn enqueue(&self, stage: usize, call: PreparedCall) -> Vec<ValueId> {
         self.stages.borrow_mut()[stage].enqueue(&mut self.values.borrow_mut(), call)
     }
@@ -112,6 +132,11 @@ impl Rank {
     pub fn open_import(&self, info: ValueInfo) -> Option<(ValueId, bool)> {
         let pool = self.imports.borrow().pool?;
         Some(self.values.borrow_mut().open(pool, info))
+    }
+
+    /// Whether [`Self::accept_imports`] was called.
+    pub fn takes_imports(&self) -> bool {
+        self.imports.borrow().pool.is_some()
     }
 
     /// The data of a value [`Self::open_import`] found new. [`Self::run_imports`] uploads it.
@@ -168,44 +193,88 @@ impl Rank {
         Ok(ran)
     }
 
+    /// What to get done next, of what can be done here, so that all of `ids` get ready. `None`: the rest is on
+    /// its way from another rank.
+    fn target(&self, values: &Values, ids: &[ValueId]) -> Option<Target> {
+        let (stages, imports) = (self.stages.borrow(), self.imports.borrow());
+        let parked: HashSet<ValueId> = imports.waiting.iter().map(|w| w.0).collect();
+        let computed = |id: ValueId| parked.contains(&id) || values.is_ready(id).unwrap_or(true);
+        // calls whose inputs are not computed either, back to the first that can run
+        let (mut call, mut needs, mut seen) = (None, Vec::new(), HashSet::new());
+        let mut open: Vec<ValueId> = ids.iter().rev().copied().collect();
+        while let Some(id) = open.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            needs.push(id);
+            if computed(id) {
+                continue;
+            }
+            let Some((makes, reads)) = stages.iter().find_map(|s| s.maker(id)) else { continue };
+            open.extend(reads.iter().rev());
+            if call.is_none() && reads.iter().all(|&r| computed(r)) {
+                call = Some((makes, reads));
+            }
+        }
+        let (makes, reads) = match call {
+            Some(call) => call,
+            None if ids.iter().all(|&id| computed(id)) => (Vec::new(), ids.to_vec()),
+            None => return None,
+        };
+        Some(Target { makes, reads, needs })
+    }
+
     /// Get pools going again that are full of values held for later, when those who need more wait
     /// for each other. `waiters`: what each waits for all of, the one that goes first first; ones
-    /// that have everything must have pinned it. For each pool where something did not fit and
-    /// that no running request will free, the first waiter gets the room: the others' values move to
-    /// host memory and come back when there is room again. Returns whether anything changed.
+    /// that have everything must have pinned it. Returns whether anything changed.
+    ///
+    /// Each waiter is after one thing at a time ([`Target`]), all of whose values have to be here together. A pool
+    /// where something did not fit, and that no running request will free, goes to the first waiter that is after
+    /// something in it: values held by others, and by itself for later, move to host memory, and come back when
+    /// there is room again. But never what it or a waiter ahead of it is after, so the first one gets that done.
+    /// What is computed stays computed, here or in host memory: it has one thing less to do each time, and is
+    /// done in the end, and then the next is first.
     pub fn unstick(&self, waiters: &[Vec<ValueId>]) -> Result<bool, EngineError> {
-        let mut changed = false;
-        let blocked = self.values.borrow_mut().take_blocked();
-        for pool in blocked {
-            let (made, moved) = {
-                let mut values = self.values.borrow_mut();
-                if values.has_pins(pool) {
-                    continue;
+        let mut blocked = self.values.borrow_mut().take_blocked();
+        let mut plan = Vec::new();
+        {
+            let values = self.values.borrow();
+            blocked.retain(|&pool| !values.has_pins(pool));
+            let (mut must, mut later) = (Vec::new(), Vec::new());
+            for ids in waiters {
+                if blocked.is_empty() {
+                    break;
                 }
-                let first = waiters.iter().find_map(|ids| {
-                    let missing = values.missing(pool, ids);
-                    (!missing.is_empty()).then_some((ids, missing))
+                let Some(target) = self.target(&values, ids) else { continue };
+                must.extend(target.makes.iter().chain(&target.reads));
+                later.extend(target.needs);
+                blocked.retain(|&pool| {
+                    let here =
+                        |id: &&ValueId| values.pool_of(**id) == Some(pool) && !values.is_ready(**id).unwrap_or(true);
+                    let missing: BTreeSet<ValueId> =
+                        target.makes.iter().chain(&target.reads).filter(here).copied().collect();
+                    if missing.is_empty() {
+                        return true;
+                    }
+                    let missing = Vec::from_iter(missing);
+                    // what will be needed after it stays too, if it can
+                    let all: Vec<ValueId> = must.iter().chain(&later).copied().collect();
+                    let moved = values.to_move(pool, &missing, &all).or_else(|| values.to_move(pool, &missing, &must));
+                    let Some(moved) = moved else { return true };
+                    plan.push((pool, missing, moved));
+                    false
                 });
-                let Some((ids, missing)) = first else { continue };
-                // one step at a time: the first call that makes some of it, or the first import
-                let made = self.stages.borrow_mut().iter_mut().find_map(|s| s.promote(&missing));
-                let made = made.unwrap_or_else(|| missing[..1].to_vec());
-                let Some(moved) = values.to_move(pool, &made, ids) else { continue };
-                values.reserve(pool, made.clone());
-                (made, moved)
-            };
-            let mut imports = self.imports.borrow_mut();
-            if let Some(at) = imports.waiting.iter().position(|(id, _)| made.contains(id)) {
-                let first = imports.waiting.remove(at).expect("found");
-                imports.waiting.push_front(first);
             }
-            drop(imports);
+        }
+        let mut changed = false;
+        for (pool, missing, moved) in plan {
+            self.stages.borrow_mut().iter_mut().for_each(|s| s.promote(&missing));
+            changed |= self.values.borrow_mut().reserve(pool, missing) || !moved.is_empty();
             for id in moved {
                 let data = self.read(id)?.expect("ready");
                 self.values.borrow_mut().unfill(id);
                 self.import(id, data.bytes);
             }
-            changed = true;
         }
         Ok(changed)
     }
@@ -225,15 +294,22 @@ impl Rank {
         self.stages.borrow().iter().map(StageRunner::waiting).sum()
     }
 
-    /// Copy a value to the host; `None` while it is not ready.
+    /// A value as a tensor on the host; `None` while it is not computed, or on its way.
     pub fn read(&self, id: ValueId) -> Result<Option<HostTensor>, EngineError> {
         let device_err = |e: BackendError| EngineError::Device(e.to_string());
         let values = self.values.borrow();
         let no_value = |e: crate::values::NoValue| EngineError::Request(e.to_string());
-        if !values.is_ready(id).map_err(no_value)? {
-            return Ok(None);
-        }
         let info = values.info(id).map_err(no_value)?;
+        if !values.is_ready(id).map_err(no_value)? {
+            let imports = self.imports.borrow();
+            let parked = imports.waiting.iter().find(|w| w.0 == id);
+            let tensor = |(_, bytes): &(_, Vec<u8>)| HostTensor {
+                shape: info.shape.clone(),
+                dtype: info.dtype,
+                bytes: bytes.clone(),
+            };
+            return Ok(parked.map(tensor));
+        }
         let mut bytes = vec![0; info.bytes as usize];
         if info.bytes > 0 {
             let stream = self.stream().map_err(device_err)?;

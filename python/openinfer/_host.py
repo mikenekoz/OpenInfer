@@ -6,6 +6,7 @@ script needs no import guard, and a worker that dies (a crash in an image librar
 memory) costs the call it was working on and is replaced.
 """
 
+import contextlib
 import os
 import pickle
 import queue
@@ -49,15 +50,20 @@ class HostPools:
                 os._exit(0)
         theirs.close()
         self._forker = ours
+        self._stopped = False
         self._calls = {name: queue.SimpleQueue() for name in functions}
-        for name, (_, workers) in functions.items():
-            for _ in range(workers):
-                threading.Thread(target=self._run, args=(name,), name=f"oi-host-{name}", daemon=True).start()
+        self._threads = [(name, threading.Thread(target=self._run, args=(name,), name=f"oi-host-{name}", daemon=True))
+                         for name, (_, workers) in functions.items() for _ in range(workers)]
+        for _, thread in self._threads:
+            thread.start()
 
     def submit(self, name: str, args: tuple, kwargs: dict) -> Future:
         call = pickle.dumps((args, kwargs), protocol=5)
         future = Future()
-        self._calls[name].put((future, call))
+        with self._lock:
+            if self._stopped:
+                raise HostProcessDied("the program is ending")
+            self._calls[name].put((future, call))
         return future
 
     def _worker(self, name: str) -> Connection:
@@ -69,8 +75,8 @@ class HostPools:
     def _run(self, name: str) -> None:
         """One thread per worker: hands it calls, and gets another when it dies."""
         worker = self._worker(name)
-        while True:
-            future, call = self._calls[name].get()
+        while (todo := self._calls[name].get()) is not None:
+            future, call = todo
             if not future.set_running_or_notify_cancel():
                 continue
             try:
@@ -79,7 +85,13 @@ class HostPools:
             except (EOFError, OSError):
                 worker.close()
                 future.set_exception(HostProcessDied(f"the process running {name!r} died"))
-                worker = self._worker(name)
+                try:
+                    worker = self._worker(name)
+                except OSError:
+                    # the forker is gone too: `stop` ended them
+                    if self._stopped:
+                        return
+                    raise
                 continue
             if ok:
                 future.set_result(value)
@@ -88,9 +100,22 @@ class HostPools:
                 future.set_exception(value)
 
     def stop(self) -> None:
-        """End the processes, whatever they are doing."""
+        """End the processes, whatever they are doing, and the threads that wait for them."""
+        with self._lock:
+            self._stopped = True  # nothing is added after this
         os.kill(self._pid, signal.SIGKILL)  # its workers follow
         os.waitpid(self._pid, 0)
+        # what nobody has begun with: someone may wait for it, in a thread that the program waits for
+        for calls in self._calls.values():
+            with contextlib.suppress(queue.Empty):
+                while True:
+                    future, _ = calls.get_nowait()
+                    if future.set_running_or_notify_cancel():
+                        future.set_exception(HostProcessDied("the program is ending"))
+        for name, _ in self._threads:
+            self._calls[name].put(None)
+        for _, thread in self._threads:
+            thread.join(5)
 
 
 def _end_with(parent: int) -> None:

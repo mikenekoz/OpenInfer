@@ -1,4 +1,4 @@
-//! Safetensors checkpoints: headers, and reading boxes of tensors (docs/design.md 7.2.3).
+//! Safetensors checkpoints: headers, and reading boxes of tensors.
 //!
 //! A checkpoint is a directory with `model.safetensors.index.json` (its `weight_map` names the
 //! shard of every tensor), a directory with a single `model.safetensors`, or one `.safetensors`

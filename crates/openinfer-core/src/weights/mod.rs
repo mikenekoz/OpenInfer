@@ -1,5 +1,5 @@
 //! Weights: reading checkpoints, evaluating manifests, and the device store every executor binds
-//! to (docs/design.md 7.2).
+//! to.
 
 pub mod checkpoint;
 pub mod eval;

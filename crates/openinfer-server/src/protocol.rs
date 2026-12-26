@@ -1,5 +1,5 @@
 //! The OpenAI-compatible wire format: requests, their validation into engine parameters, and
-//! responses, stream chunks and errors (docs/design.md 7.9).
+//! responses, stream chunks and errors.
 
 use base64::prelude::{Engine as _, BASE64_STANDARD as BASE64};
 use serde::Deserialize;

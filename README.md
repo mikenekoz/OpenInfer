@@ -22,7 +22,7 @@ uv run --no-sync maturin develop --uv --release --features cuda
 启动一个示例模型：
 
 ```bash
-uv run --no-sync python examples/qwen3_5/Qwen3.5-4B.py /models/Qwen3.5-4B 8000
+uv run --no-sync python examples/qwen3_5/Qwen3.5-4B.py /models/Qwen3.5-4B --port 8000
 ```
 
 请求 OpenAI 兼容接口：
@@ -38,50 +38,58 @@ curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 
 ```text
 my-model/
-  model.py        # 算子声明、模型定义、引擎配置
-  kernel/*.cu     # CUDA 算子实现
+  model.py        # 模型定义、引擎配置
+  kernel/*.cu     # CUDA 算子：声明和实现
 ```
 
-下面的片段取自 [examples/qwen3/Qwen3-0.6B.py](examples/qwen3/Qwen3-0.6B.py)。
+下面以 Qwen3-0.6B 为例，只列出关键片段。能直接运行的完整例子见 `examples/`。
 
-### 1. 算子实现与注册
+### 1. 写算子
 
-每个 `.cu` 导出一个 `oi_run`，负责把计算提交到传入的 CUDA stream 上。可选的 `oi_workspace`、`oi_init`、`oi_prepare`、`oi_destroy` 见 [kernel_abi.h](backends/cuda/include/openinfer/kernel_abi.h)。
+一个算子就是一个 `.cu` 文件。`OI_OP` 声明它收什么、返回什么，`OI_ATTRS` 声明它的参数，`oi_run` 把计算提交到传入的 CUDA stream 上。可选的 `oi_workspace`、`oi_init`、`oi_prepare`、`oi_destroy` 见 [kernel_abi.h](backends/cuda/include/openinfer/kernel_abi.h)。
 
-```c
+```cpp
 #include <openinfer/kernel_abi.h>
+
+OI_OP("T x[N, H], T weight[H], T bias[H] -> T y[N, H]")
+OI_ATTRS {
+    float eps;
+};
 
 OI_EXPORT int32_t oi_run(
     const oi_context_t* ctx,
     const oi_tensor_t* inputs, int32_t n_inputs,
     oi_tensor_t* outputs, int32_t n_outputs,
-    const void* attrs, size_t attrs_len,
+    const void* attrs, size_t attrs_len,        // const oi_attrs*
     void* workspace, size_t workspace_bytes,
     void* stream);
 ```
 
-在 Python 里用 `oi.register_op` 绑定源文件、类型签名、链接库和输出形状推导（源文件路径相对于当前 `.py` 文件）：
+Python 里只写文件名（相对于当前 `.py` 文件）：
 
 ```python
 import openinfer as oi
 
-BF16, F32, I32 = oi.bf16, oi.f32, oi.i32
-
-mlp = oi.register_op(
-    "mlp", source="kernel/mlp.cu",
-    inputs=[BF16, BF16, BF16], outputs=[BF16],
-    link=["cublasLt"],
-    shape=lambda x, *rest: [x],
-)
-
-full_attention = oi.register_op(
-    "full_attention", source="kernel/full_attention.cu",
-    inputs=[BF16, BF16, BF16, BF16, I32, I32, I32, I32, I32],
-    outputs=[BF16, BF16, BF16], writes=[1, 2],  # 输出 1、2 为就地读写的 KV cache
-    link=["cublasLt"],
-    shape=lambda x, *rest: [x],
-)
+layer_norm = oi.op("kernel/layer_norm.cu")
+...
+y = layer_norm(x, self.weight, self.bias, eps=1e-6)
 ```
+
+声明只写这一次。框架直接读源码里的这行字，据此推出输出形状，并在录图时检查每次调用；写错了会立刻指出是哪个输入、哪个长度对不上，不需要 GPU 也不需要编译。`oi_run` 里不用再检查一遍。
+
+| 写法 | 意思 |
+|---|---|
+| `bf16 x[N, 64]` | 类型、名字、形状。同一个字母处处是同一个长度，数字必须相等 |
+| `T x[N], T y[N]` | 大写字母的类型由调用决定，处处相同。只有输出用到的，由 `oi.op(path, U=oi.f32)` 指定 |
+| `y[N, H / 2]`、`offsets[B + 1]`、`top[B, top_n]` | 长度可以算，也可以用整数参数。`/` 必须除得尽，`//` 向下取整 |
+| `x[..., H]` | 前面任意几维 |
+| `T y[N] over x` | 输出可以直接写在输入 `x` 的显存上 |
+| `strided T x[N, H]` | 行与行之间可以有间隔（切片） |
+| `cache T k[S, H]` | 模型的缓存。写在输出里就是要写入的缓存，调用时用 `out=[...]` 传 |
+| `OI_OP("...", "link cublasLt")` | 链接库 |
+| `OI_OP("...", "comm")` | 通信算子，调用时要给 `comm=` |
+
+完整说明：`python -c "import openinfer.ops; help(openinfer.ops)"`。
 
 ### 2. 定义模型
 
@@ -184,7 +192,7 @@ python -m openinfer serve run.json --port 9000
 
 ## 算子编写注意事项
 
-建议把算子写粗一些，比如整个 attention 层一个 `.cu`、整个 MLP 一个 `.cu`，Python 侧只负责传输入、权重和缓存。公共代码抽到 `.cuh` 里 `#include`，不要为了复用把一层拆成很多小算子。`examples/qwen3/kernel` 是按这种粒度写的，`examples/qwen3_5` 较早，还是细粒度拼装的写法。
+建议把算子写粗一些：`examples/qwen3_5` 里一层就是两个算子，注意力（或 Gated DeltaNet）一个 `.cu`，MLP 一个 `.cu`，各自带上前面的 norm 和后面的残差加法。Python 侧只负责传输入、权重和缓存，一层怎么算从头到尾在一个文件里读完。公共代码抽到 `.cuh` 里 `#include`，不要为了复用把一层拆成很多小算子。
 
 decode 阶段会录制成 CUDA Graph 反复重放，算子实现需要满足以下约束：
 
@@ -222,21 +230,52 @@ engine = oi.Engine(
 一个部署可以由几部分组成，比如视觉编码器、文本模型和 CPU 上的预处理。`oi.Stage` 是调用一次跑一次的图，`oi.host` 是在单独进程里跑的 Python 函数；`run` 决定每个请求怎么走，各部分放在哪些卡上由 `ranks=` 指定：
 
 ```python
-async def run(p, req):
+def run(p, req):
     if not req.media:
         return p.lm.generate(req.tokens)
-    x = await p.prepare(req.tokens, req.media)
-    media = [p.vision(**image).at(first) for image, first in zip(x.images, x.firsts)]   # 立刻返回句柄
-    return p.lm.generate(x.tokens, media=media, position_offset=x.position_offset)
+    x = p.prepare(req.tokens, req.media)
+    media = [p.vision(**call.inputs).at(call.first) for call in x.calls]   # 立刻返回句柄
+    return p.lm.generate(x.tokens, media=media, is_media=x.is_media)
 
 oi.serve(run, prepare=oi.host(prepare, workers=2), vision=vision, lm=lm, port=8000)
 ```
 
-完整的例子见 [Qwen3.5-4B-vision.py](examples/qwen3_5/Qwen3.5-4B-vision.py)，设计见 [docs/stages.md](docs/stages.md)。
+和模型无关的预处理由框架提供（`oi.media`，需要 `pillow` 和 `av`），模型只需要说明自己的规矩：缩放到多大、怎么切块、在 prompt 里怎么摆。
+
+```python
+def image(data):
+    pixels = oi.media.read_image(data, multiple=32, max_pixels=2 << 20)      # 边长是 32 的倍数，总像素不超过上限
+    patches, hw = oi.media.patches(pixels[None], 16, merge=2)                # 切成 16x16 的块，2x2 块对应一个 token
+    yield oi.media.Call((pixels.shape[0] // 32, pixels.shape[1] // 32), {"patches": patches, "hw": hw})
+
+def video(data):
+    for frames, seconds in oi.media.read_video(data, fps=2, multiple=32, group=2).groups():
+        yield f"<{seconds:.1f} seconds>"                                     # 文字也可以插进 prompt
+        ...
+
+prepare = oi.media.Prompt(tokenizer, image=("<|image_pad|>", image), video=("<|video_pad|>", video))
+```
+
+也可以直接当部件用：`decode=oi.media.VideoDecoder(fps=2)`，在 `run` 里写 `p.decode(req.media[0])`。
+
+一个模型也可以占多张卡。给 `Engine` 一个建图函数，它会为每张卡各调用一次；通信用 `oi.all_reduce`、`oi.all_gather`，或者自己写通信算子：
+
+```python
+def build(groups):
+    return oi.trace(Model(cfg, tp=groups["tp"]), oi.StepInputs(max_blocks=256))
+
+lm = oi.Engine(build, ckpt, ranks=[[0, 1]], groups={"tp": 2}, memory=20 << 30, max_seq_len=8192)
+```
+
+只想把一部分层放到另一张卡时，不用写通信：`model.ranks = [0]`，再 `oi.split_layers(model.layers, 2)`，或者逐个写 `layer.ranks = [1]`。值跨卡时框架自动搬。
+
+长提示词可以按 token 切到多张卡上（ring attention），见 [examples/ring_attention/ring.py](examples/ring_attention/ring.py)。prefill 和 decode 想用不同算法时，在 `forward` 里写 `if step.prefill:`，框架会各录一张图。
+
+完整的例子见 [Qwen3.5-4B.py](examples/qwen3_5/Qwen3.5-4B.py)。
 
 ## 调试与性能分析
 
-框架不校验算子精度。对齐数值时，可以在 `forward` 里多返回几个中间张量，用 `engine.start()` 跑一步后从 `e.last_outputs()` 取出来和 HuggingFace 逐层比较，例子见 [compare_hf.py](examples/qwen3_5/compare_hf.py)。
+框架不校验算子精度。对齐数值时，可以在 `forward` 里多返回几个中间张量，用 `engine.start()` 跑一步后从 `e.last_outputs()` 取出来和 HuggingFace 逐层比较（示例模型的 `trace(..., debug=True)` 就会多返回每层的输出）。端到端的对比见 [check_qwen3_5.py](scripts/check_qwen3_5.py)。
 
 看整体耗时可以给引擎加上 `oi.Trace`，生成的 trace 文件拖进 [ui.perfetto.dev](https://ui.perfetto.dev) 能看到调度、每步、每层到每个算子的时间：
 
@@ -255,7 +294,7 @@ python -m openinfer.summary trace.json
 
 ## 扩展组件
 
-自定义策略以 Rust 组件的形式实现（实现 trait 并注册名称），不需要改框架代码，Python 侧用 `oi.Component("name", ...)` 选用。目前开放了前缀索引的扩展点，其他组件会在有第二个实现时开放。完整示例（含独立 wheel 打包）见 [examples/third_party_component](examples/third_party_component)，机制见设计文档 2.3 和第 4 节。
+自定义策略以 Rust 组件的形式实现（实现 trait 并注册名称），不需要改框架代码，Python 侧用 `oi.Component("name", ...)` 选用。目前开放了前缀索引的扩展点，其他组件会在有第二个实现时开放。写法见 [custom_component.rs](crates/openinfer-core/tests/custom_component.rs)。
 
 ## 仓库结构与测试
 
@@ -268,7 +307,7 @@ crates/
   openinfer-cuda-sys/   CUDA shim 的 FFI 声明
 python/openinfer/       Python 包
 backends/cuda/          算子 C ABI（kernel_abi.h）与 CUDA shim
-examples/               模型与组件示例
+examples/               示例：Qwen3.5-4B 多模态、ring attention
 docs/                   设计文档
 ```
 

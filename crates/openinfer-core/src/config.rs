@@ -1,5 +1,5 @@
 //! The archive: what `oi.Engine` describes, what `save()` writes and what the serving worker
-//! reads (docs/design.md 2.3). One JSON object:
+//! reads. One JSON object:
 //!
 //! ```json
 //! {"version": 1, "openinfer_version": "0.1.0",
@@ -20,9 +20,11 @@
 //! and the parent process are not part of an archive. `serve` belongs to the server and is kept
 //! as given here.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use openinfer_api::cache::CacheSpec;
+use openinfer_api::comm::{check_order, GroupTable};
 use openinfer_api::graph::Graph;
 use openinfer_api::registry::{self, ConfigError, Env, Registry, Slot};
 use openinfer_api::weights::WeightManifest;
@@ -62,6 +64,9 @@ pub struct Archive {
 #[serde(deny_unknown_fields)]
 pub struct ModelSource {
     pub graph: Value,
+    /// Another graph of the model, for steps in which some row has more than one token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<Value>,
     pub cache: Value,
     pub manifest: Value,
     pub checkpoint: PathBuf,
@@ -102,9 +107,16 @@ fn default_max_rows() -> u32 {
 #[derive(Debug)]
 pub struct Model {
     pub graph: Graph,
+    pub prefill: Option<Graph>,
     pub cache: CacheSpec,
     pub manifest: WeightManifest,
     pub checkpoint: PathBuf,
+}
+
+impl Model {
+    pub fn graphs(&self) -> impl Iterator<Item = &Graph> {
+        std::iter::once(&self.graph).chain(&self.prefill)
+    }
 }
 
 /// A checked archive, ready to build ([`crate::engine::build_engine`]).
@@ -145,7 +157,22 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
     let cache = CacheSpec::from_json(&source.cache.to_string()).map_err(|e| at("model.cache", e))?;
     let manifest = WeightManifest::from_json(&source.manifest.to_string()).map_err(|e| at("model.manifest", e))?;
     graph.resolve_caches(&cache).map_err(|e| at("model.graph", e))?;
-    check_graph(&graph).map_err(|e| at("model.graph", message(e)))?;
+    let can = check_graph(&graph).map_err(|e| at("model.graph", message(e)))?;
+    let prefill = source.prefill.as_ref().map(|g| Graph::from_json(&g.to_string())).transpose();
+    let prefill = prefill.map_err(|e| at("model.prefill", e))?;
+    if let Some(prefill) = &prefill {
+        prefill.resolve_caches(&cache).map_err(|e| at("model.prefill", e))?;
+        if check_graph(prefill).map_err(|e| at("model.prefill", message(e)))? != can {
+            return Err(at("model.prefill", "samples in another way than model.graph"));
+        }
+        for (name, id) in prefill.inputs() {
+            let Some((_, other)) = graph.inputs().find(|(n, _)| *n == name) else { continue };
+            let (a, b) = (&prefill.tensors()[id], &graph.tensors()[other]);
+            if (&a.shape, a.dtype, &a.kind) != (&b.shape, b.dtype, &b.kind) {
+                return Err(at("model.prefill", format!("input {name:?} is another one in model.graph")));
+            }
+        }
+    }
     let trace = archive
         .trace
         .as_ref()
@@ -170,7 +197,7 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
     registry::check(&roots, &env, &provided())?;
 
     archive.openinfer_version = Some(env!("CARGO_PKG_VERSION").to_owned());
-    let model = Model { graph, cache, manifest, checkpoint: archive.model.checkpoint.clone() };
+    let model = Model { graph, prefill, cache, manifest, checkpoint: archive.model.checkpoint.clone() };
     Ok(Resolved { archive, model, trace })
 }
 
@@ -185,6 +212,51 @@ fn provided() -> Vec<&'static str> {
 
 fn at(path: &str, message: impl ToString) -> ConfigError {
     ConfigError { path: path.to_owned(), message: message.to_string() }
+}
+
+/// Check that archives (by rank) can be one engine: every rank runs the steps the first one makes, so
+/// it must understand them, and none may wait in a communicating op for a rank that does not come.
+pub fn check_ranks(ranks: &[&Resolved], table: &GroupTable) -> Result<(), String> {
+    let Some((first, others)) = ranks.split_first() else { return Err("no ranks".into()) };
+    let cache = |r: &Resolved| {
+        let groups = r.model.cache.groups().iter().map(|g| format!("{:?}: {:?}", g.name, g.kind));
+        groups.collect::<Vec<_>>()
+    };
+    let inputs = |r: &Resolved| -> BTreeMap<String, String> {
+        let of = |graph: &Graph| -> Vec<(String, String)> {
+            let one = |(name, id): (&str, usize)| {
+                let t = &graph.tensors()[id];
+                let shape: Vec<String> = t.shape.iter().map(|d| d.to_string()).collect();
+                (name.to_owned(), format!("{} [{}]", t.dtype, shape.join(", ")))
+            };
+            graph.inputs().map(one).collect()
+        };
+        r.model.graphs().flat_map(of).collect()
+    };
+    let (want, given) = (cache(first), inputs(first));
+    for (r, other) in others.iter().enumerate().map(|(r, o)| (r + 1, o)) {
+        if cache(other) != want {
+            return Err(format!(
+                "the ranks need the same cache groups: rank 0 has {want:?}, rank {r} {:?}",
+                cache(other)
+            ));
+        }
+        for (name, what) in inputs(other) {
+            match given.get(&name) {
+                Some(there) if *there == what => {}
+                Some(there) => return Err(format!("input {name:?} is {there} on rank 0 and {what} on rank {r}")),
+                None => return Err(format!("rank {r} reads input {name:?}, which rank 0 does not")),
+            }
+        }
+    }
+    let graphs: Vec<&Graph> = ranks.iter().map(|r| &r.model.graph).collect();
+    check_order(&graphs, table).map_err(|e| e.to_string())?;
+    let prefill: Vec<&Graph> = ranks.iter().filter_map(|r| r.model.prefill.as_ref()).collect();
+    match prefill.len() {
+        0 => Ok(()),
+        n if n == ranks.len() => check_order(&prefill, table).map_err(|e| format!("prefill: {e}")),
+        n => Err(format!("{n} of {} ranks have a graph of their own for prefill", ranks.len())),
+    }
 }
 
 #[cfg(test)]

@@ -4,22 +4,18 @@ from pathlib import Path
 import pytest
 
 import openinfer as oi
+from made_up import declare
 
-K = Path(__file__).parents[2] / "examples" / "qwen3_5" / "kernel"
+K = Path(__file__).parents[2] / "crates" / "openinfer-core" / "tests" / "kernel"
 BF16, I32, F32 = oi.bf16, oi.i32, oi.f32
 
-kv_write = oi.register_op(
-    "kv_write", source=K / "kv_write.cu", inputs=[BF16, BF16, I32], outputs=[BF16, BF16], writes=[0, 1],
-)
-attend = oi.register_op(
-    "paged_attention", source=K / "paged_attention.cu", inputs=[BF16, BF16, BF16, I32, I32, I32],
-    outputs=[BF16], attrs=oi.Attrs(scale=F32),
-)
+kv_write = oi.op(K / "kv_write.cu")
+attend = oi.op(K / "paged_attention.cu")
 # a recurrent op: reads x, updates its state in place, returns y
-recur = oi.register_op(
-    "recur", source=K / "add.cu", inputs=[BF16, I32, I32, I32], outputs=[F32, BF16], writes=[0],
-    shape=lambda x, cu, i, o: [x],
-)
+recur = declare("recur", "bf16 x[N, H], i32 offsets[B + 1], i32 from[B], i32 to[B] -> cache f32 state[...], bf16 y[N, H]")
+
+# reads a cache part and writes one
+rewrite = declare("rewrite", "cache T old[S, H, D], i32 slots[N] -> cache T new[S, H, D]")
 
 
 class Attn(oi.Module):
@@ -130,9 +126,9 @@ def test_write_errors():
     def run(out):
         oi.trace(M(out), inputs={"x": oi.Input([oi.T, 16], BF16), "s": oi.Input([oi.T], I32)})
 
-    with pytest.raises(TypeError, match=r"writes 2 cache parts \(out=\[...\]\), got 1"):
+    with pytest.raises(TypeError, match=r"writes the cache parts k_cache, v_cache \(out=\[...\]\), got 1"):
         run(lambda m, q: [m.c.k])
-    with pytest.raises(TypeError, match="expected cache parts"):
+    with pytest.raises(TypeError, match="v_cache: expected a cache part"):
         run(lambda m, q: [m.c.k, q])
 
 
@@ -145,17 +141,18 @@ def test_write_dtype_and_aliasing():
             self.f = oi.CacheGroup.paged("f32", block_size=16).entry(f=oi.CachePart([16, 2, 8], F32))
             self.mode = mode
 
-        def forward(self, x, s):
+        def forward(self, x, s, pages, offsets, lens):
             q = x.view(oi.T, 2, 8)
             if self.mode == "dtype":
                 return kv_write(q, q, s, out=[self.c.k, self.f.f])
             if self.mode == "alias":
-                return kv_write(q, self.c.k, s, out=[self.c.k, self.c.v])
+                return rewrite(self.c.k, s, out=[self.c.k])
             kv_write(q, q, s, out=[self.c.k, self.c.v])
-            return attend(q, self.c.k, self.c.v, s, s, s, scale=1.0)
+            return attend(q, self.c.k, self.c.v, pages, offsets, lens, scale=1.0)
 
-    inputs = {"x": oi.Input([oi.T, 16], BF16), "s": oi.Input([oi.T], I32)}
-    with pytest.raises(TypeError, match="declared bf16, got f32"):
+    inputs = {"x": oi.Input([oi.T, 16], BF16), "s": oi.Input([oi.T], I32), "pages": oi.Input([oi.B, 4], I32),
+              "offsets": oi.Input([oi.B + 1], I32), "lens": oi.Input([oi.B], I32)}
+    with pytest.raises(TypeError, match="got f32.*T is bf16"):
         oi.trace(M("dtype"), inputs=inputs)
     with pytest.raises(ValueError, match="both an input and out"):
         oi.trace(M("alias"), inputs=inputs)
@@ -247,10 +244,6 @@ def test_declaration_errors():
         e.q
     with pytest.raises(ValueError, match="positive ints"):
         oi.CachePart([oi.T, 2], BF16)
-    with pytest.raises(ValueError, match="distinct output indices"):
-        oi.register_op("x", source=K / "add.cu", inputs=[BF16], outputs=[BF16], writes=[1])
-    with pytest.raises(ValueError, match="both a cache write and in place"):
-        oi.register_op("x", source=K / "add.cu", inputs=[BF16], outputs=[BF16], writes=[0], inplace={0: 0})
     with pytest.raises(ValueError, match="block_size 24"):
         oi.CacheSpec.build([("e", oi.CacheGroup.paged("a", 24).entry(x=oi.CachePart([1], BF16)))], 16).validate()
     assert len(oi.CachePart([1] * 7, BF16).shape) == 7
@@ -266,10 +259,8 @@ def test_version_matches_rust():
 
 
 # reads token ids, like an embedding would
-attend_ids = oi.register_op(
-    "attend_ids", source=K / "paged_attention.cu", inputs=[I32, BF16, BF16, I32, I32, I32], outputs=[BF16],
-    attrs=oi.Attrs(scale=F32),
-)
+attend_ids = declare("attend_ids", "i32 ids[N], cache T k[S, H, D], cache T v[S, H, D], i32 pages[B, M],"
+                     "i32 offsets[B + 1], i32 lens[B] -> T y[N, D]", attrs="float scale;")
 
 
 def test_step_inputs():

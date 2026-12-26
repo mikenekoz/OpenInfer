@@ -1,12 +1,13 @@
 /* OpenInfer kernel C ABI (draft).
  *
- * The framework ships no kernels. Model authors write them: one op per source file. The
- * framework compiles each file on its own (nvcc, for the local GPU) into one shared library
- * and loads it. The op is declared on the Python side (oi.register_op: a name, the source
- * file, input / output dtypes, attrs layout); that declaration is the source of truth, the
- * name is only a label.
+ * Model authors write their ops: one per source file. The framework compiles each file on its
+ * own (nvcc, for the local GPU) into one shared library and loads it. The file also declares the
+ * op, and Python only names the file (oi.op("kernel/layer_norm.cu")).
  *
- * An op source file includes this header and defines, at global scope:
+ * An op source file includes this header and has, at global scope:
+ *
+ *     OI_OP("T x[N, H], T weight[H], T bias[H] -> T y[N, H]")
+ *     OI_ATTRS { float eps; };               if it has attributes
  *
  *     OI_EXPORT int32_t oi_run(...);         required
  *     OI_EXPORT size_t  oi_workspace(...);   optional: 0 bytes when absent
@@ -16,15 +17,22 @@
  *
  * with the signatures declared below. oi_abi_version() is defined by this header.
  *
+ * OI_OP says what the op takes and returns: `type name[dimensions]` each, a capital letter being
+ * any type and a name any length, the same in every place it stands. What can be said there and
+ * after it is in the Python module openinfer.ops (help(openinfer.ops)). The framework reads it from
+ * the text of the file itself, not of what it includes, and checks every call against it when the
+ * model is traced: oi_run gets as many tensors as declared, of these types, shapes and strides, and
+ * need not look at them again. It only has to refuse what OI_OP cannot say (an odd head size, a
+ * type it has no kernel for).
+ *
  * Rules:
  *   - Every struct starts with struct_size; new fields are only appended at the end
  *     (exception: oi_tensor_t is passed as an array on the hot path and stays compact,
  *     without struct_size).
  *   - Kernels never allocate device memory or create streams; the resources they need are
  *     created by the framework and passed in through oi_context_t.
- *   - attrs is a plain C struct whose layout is declared on the Python side (fields in
- *     declaration order, natural C alignment). It has no struct_size header; a kernel should
- *     check attrs_len == sizeof(its attrs struct).
+ *   - attrs points to the struct that OI_ATTRS declares, `struct oi_attrs`. It has no struct_size
+ *     header: caller and kernel read the same declaration.
  *
  * CUDA Graph rules (decode steps are captured once at startup and replayed):
  *   - run() may only enqueue work on the given stream: no synchronization, no allocation,
@@ -113,7 +121,12 @@ typedef struct {
     /* append only */
 } oi_init_args_t;
 
-/* The functions an op source file defines (see the top of this file). */
+/* The op's declaration (see the top of this file). Read from the source text: the compiler sees
+ * nothing of OI_OP. */
+#define OI_OP(...)
+#define OI_ATTRS struct oi_attrs
+
+/* The functions an op source file defines. */
 OI_EXPORT int32_t oi_run(
     const oi_context_t* ctx,
     const oi_tensor_t* inputs,  int32_t n_inputs,

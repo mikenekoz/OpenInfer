@@ -9,7 +9,7 @@ type Result<T> = std::result::Result<T, BackendError>;
 
 /// A non-blocking stream on the process's device.
 ///
-/// `!Send`: it lives on the device thread (design doc 3.2).
+/// `!Send`: it lives on the device thread.
 ///
 /// ```compile_fail
 /// fn needs_send<T: Send>() {}

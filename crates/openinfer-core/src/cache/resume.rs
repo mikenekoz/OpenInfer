@@ -1,4 +1,4 @@
-//! The usable prefix: the longest boundary a request can resume at (docs/design.md 7.4.2–7.4.3).
+//! The usable prefix: the longest boundary a request can resume at.
 //!
 //! The rules depend only on the cache spec and the startup restore mode, never on the prefix
 //! index implementation: an index says which boundaries exist on a request's path, these rules

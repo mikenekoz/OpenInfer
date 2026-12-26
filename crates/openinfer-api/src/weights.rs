@@ -1,4 +1,4 @@
-//! Weight manifests: how each graph weight is made from checkpoint tensors (docs/design.md 7.2.1).
+//! Weight manifests: how each graph weight is made from checkpoint tensors.
 //!
 //! The model author declares a recipe next to each `oi.Parameter`; the controller compiles it
 //! per rank into this data and ships it beside the graphs. A manifest is a flat list of

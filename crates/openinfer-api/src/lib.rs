@@ -1,7 +1,7 @@
 //! OpenInfer primitive interfaces and composition mechanism.
 //!
 //! The source-level interfaces that most need to be right the first time:
-//! - primitives: the few low-level mechanisms the kernel provides (docs/design.md, section 2.1)
+//! - primitives: the few low-level mechanisms the kernel provides
 //! - composition: trait + constructor + registered name
 //!
 //! Component-level traits are extracted on demand: one is added to this crate only when a

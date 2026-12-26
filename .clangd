@@ -1,0 +1,5 @@
+# clang does not know the extension .cuh
+If:
+  PathMatch: .*\.cuh
+CompileFlags:
+  Add: [-xcuda]

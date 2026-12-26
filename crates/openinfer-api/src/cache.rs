@@ -1,4 +1,4 @@
-//! Cache spec: everything a model keeps across steps (docs/design.md, section 7.4.1).
+//! Cache spec: everything a model keeps across steps.
 //!
 //! The model author declares it in Python; it reaches Rust as JSON next to the graphs. Block
 //! stores, the prefix index, the scheduler, transfers and the executor all work from it.

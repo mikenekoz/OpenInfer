@@ -23,6 +23,7 @@ use openinfer_core::api::weights::WeightManifest;
 use openinfer_core::engine::build::compile_ops;
 use openinfer_core::memory::plan_activations;
 use openinfer_core::weights::Checkpoint;
+use openinfer_server::tokenizer::TextTokenizer;
 
 fn parse(json: &str) -> PyResult<Graph> {
     Graph::from_json(json).map_err(|e| PyValueError::new_err(e.to_string()))
@@ -32,12 +33,44 @@ fn parse_cache(json: &str) -> PyResult<CacheSpec> {
     CacheSpec::from_json(json).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// The tokenizer of a checkpoint, as the server uses it.
+#[pyclass(frozen, module = "openinfer")]
+struct Tokenizer(TextTokenizer);
+
+#[pymethods]
+impl Tokenizer {
+    #[new]
+    fn new(checkpoint: std::path::PathBuf) -> PyResult<Self> {
+        TextTokenizer::from_dir(&checkpoint).map(Self).map_err(engine::value_err)
+    }
+
+    /// The tokens of `text`. Special tokens written out in it count as such; none are added.
+    fn encode(&self, text: &str) -> PyResult<Vec<u32>> {
+        self.0.encode(text, false).map_err(engine::value_err)
+    }
+
+    /// The text of `tokens`, special ones written out.
+    fn decode(&self, tokens: Vec<u32>) -> PyResult<String> {
+        self.0.decode(&tokens, false).map_err(engine::value_err)
+    }
+}
+
 /// Parse an archive (the JSON `oi.Engine` describes; openinfer_core::config), fill in every
 /// default and check all that needs neither the GPU nor the checkpoint files. Returns the resolved
 /// archive as compact JSON. Raises ValueError "<path>: <message>".
 #[pyfunction]
 fn resolve_config(archive_json: &str) -> PyResult<String> {
     serve::resolve_archive(archive_json).map_err(engine::value_err)
+}
+
+/// Check that resolved archives, one for each rank of an engine, fit together. `groups`: who talks to
+/// whom, as JSON. Raises ValueError.
+#[pyfunction]
+fn check_ranks(archives: Vec<String>, groups: &str) -> PyResult<()> {
+    let table = serde_json::from_str(groups).map_err(engine::value_err)?;
+    let ranks = archives.iter().map(|a| openinfer_core::config::resolve(a)).collect::<Result<Vec<_>, _>>();
+    let ranks = ranks.map_err(engine::value_err)?;
+    openinfer_core::config::check_ranks(&ranks.iter().collect::<Vec<_>>(), &table).map_err(engine::value_err)
 }
 
 /// Every component registered in this build: a list of dicts (slot, extensible, name, doc, crate,
@@ -159,6 +192,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("CUDA", cfg!(feature = "cuda"))?;
+    m.add_class::<Tokenizer>()?;
     m.add_class::<engine::LocalEngine>()?;
     m.add_class::<rank::Rank>()?;
     #[cfg(unix)]
@@ -174,6 +208,7 @@ pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("STAGE_VERSION", openinfer_core::stage::STAGE_VERSION)?;
     m.add("ARCHIVE_VERSION", openinfer_core::config::ARCHIVE_VERSION)?;
     m.add_function(wrap_pyfunction!(resolve_config, m)?)?;
+    m.add_function(wrap_pyfunction!(check_ranks, m)?)?;
     m.add_function(wrap_pyfunction!(list_components, m)?)?;
     m.add("GRAPH_VERSION", openinfer_core::api::graph::GRAPH_VERSION)?;
     m.add("CACHE_SPEC_VERSION", openinfer_core::api::cache::CACHE_SPEC_VERSION)?;

@@ -1,5 +1,5 @@
 //! Communication-group primitive: how the ranks of a job find each other, and the
-//! communicators ops run collectives with (docs/design.md 7.12).
+//! communicators ops run collectives with.
 //!
 //! ```text
 //! launcher:      rank, world size, address, token, group table
@@ -108,13 +108,15 @@ pub struct CommGroups {
 
 impl CommGroups {
     /// Create this rank's communicators on `device`, the calling thread's. Every rank of the job
-    /// calls this at the same point, and it returns once all are done.
+    /// calls this at the same point, and it returns once all are done. Without groups nothing is
+    /// created, and the device's library is not needed.
     pub fn init(job: &mut Job, device: u32) -> Result<Self, CommError> {
-        let library = backend::load()?;
         let Job { rendezvous, groups } = job;
+        let library = if groups.is_empty() { None } else { Some(backend::load()?) };
         let rank = rendezvous.rank();
         // ranks that see different groups, or run different versions of the library, would hang in it
-        let view = format!("{} {}", serde_json::to_string(groups).expect("plain data"), library.version());
+        let version = library.map(|l| l.version().to_string()).unwrap_or_default();
+        let view = format!("{} {version}", serde_json::to_string(groups).expect("plain data"));
         for (r, other) in rendezvous.all_gather("communication groups", view.as_bytes())?.iter().enumerate() {
             if other != view.as_bytes() {
                 return Err(CommError::Config(format!(
@@ -131,6 +133,8 @@ impl CommGroups {
                 rendezvous.world_size()
             )));
         }
+
+        let Some(library) = library else { return Ok(Self::default()) };
 
         // the first rank of each list makes its communicator's id; everyone gets all of them, by
         // the number of the rank that made them, in the order of that rank's groups

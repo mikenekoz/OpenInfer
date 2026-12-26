@@ -1,16 +1,19 @@
-"""`oi.Engine`: the description of an engine, and the ways to run it (docs/design.md 2.3)."""
+"""`oi.Engine`: the description of an engine, and the ways to run it."""
 
 import copy
 import json
 import os
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from . import _core
 from ._serve import run_worker
 from .cache import CacheSpec
+from .comm import CommGroup, make_groups
 from .config import _UNSET, Component, _to_json
 from .graph import Graph
+from .ops import check_sources
+from .placement import ALL, place
 from .timeline import Trace
 
 
@@ -27,28 +30,78 @@ class Engine:
     - `scheduler` (`oi.SplitScheduler()`), `kv` (`oi.KVManager()`), `executor` (`oi.Serial()`): the
       components; `oi.Component(name, ...)` selects any registered one.
     - `trace`: an `oi.Trace`, armed when the engine is ready (building it is not traced).
-    - `ranks`: where `oi.serve` puts it: a list of replicas, each the list of its ranks (so far one
-      rank each). Not kept by `save()`.
+    - `ranks`: where `oi.serve` puts it: a list of replicas, each the list of its ranks. Not kept by
+      `save()`.
+
+    One model on several ranks, such as `ranks=[[0, 1]]`: give a function instead of the graph, which
+    makes the graph of each rank, and say who talks to whom:
+
+        def build(groups):                     # called once for each rank of a replica
+            return oi.trace(Model(cfg, tp=groups["tp"]), oi.StepInputs(max_blocks=256))
+
+        lm = oi.Engine(build, checkpoint, ranks=[[0, 1]], groups={"tp": 2}, memory=..., max_seq_len=...)
+
+    - `groups`: the size of each group, or its lists of ranks (`{"tp": [[0, 1], [2, 3]]}`), counting
+      from 0 within a replica. Sizes make a grid whose product is the number of ranks; ranks next
+      to each other are in the first group. `build` gets them as `oi.CommGroup`s, by name.
+    - All ranks run every step together, each its own graph; `memory` is what each takes of its GPU.
+      Such an engine runs with `oi.serve`.
+    - Modules can be given to some of the ranks (`Module.ranks`, `oi.split_layers`). `moves` lists the
+      copies from rank to rank that every step then makes: few is what you want.
     """
 
-    def __init__(self, graph: Graph, checkpoint, *, memory: int, max_seq_len: int, max_tokens: int = _UNSET,
-                 max_rows: int = _UNSET, scheduler: Component = _UNSET, kv: Component = _UNSET,
-                 executor: Component = _UNSET, trace: Trace | None = None, ranks=((0,),)):
+    def __init__(self, graph: "Graph | Callable[[dict[str, CommGroup]], Graph]", checkpoint, *, memory: int,
+                 max_seq_len: int, max_tokens: int = _UNSET, max_rows: int = _UNSET, scheduler: Component = _UNSET,
+                 kv: Component = _UNSET, executor: Component = _UNSET, trace: Trace | None = None, ranks=((0,),),
+                 groups: dict | None = None):
         self.ranks = _check_ranks(ranks)
-        cache = graph.cache if graph.cache is not None else CacheSpec.build([])
+        size = len(self.ranks[0])
+        if isinstance(graph, Graph):
+            if size > 1 or groups:
+                raise TypeError("an engine on several ranks takes a function build(groups) that makes each rank's graph")
+            graphs = [graph]
+        else:
+            lists, seen = make_groups(groups, size)
+            graphs = [graph(g) for g in seen]
+            if wrong := [g for g in graphs if not isinstance(g, Graph)]:
+                raise TypeError(f"expected a graph, or a function that returns one, got {wrong[0]!r}")
+        placed = [place(g, r, size) for r, g in enumerate(graphs)]
+        graphs, self.moves = [g for g, _ in placed], placed[0][1]
         engine = dict(memory=memory, max_seq_len=max_seq_len, max_tokens=max_tokens, max_rows=max_rows,
                       scheduler=scheduler, kv=kv, executor=executor)
-        self._archive = _resolve({
+        engine = {k: _to_json(k, v) for k, v in engine.items() if v is not _UNSET}
+        self._archives = [_resolve({
             "version": _core.ARCHIVE_VERSION,
             "model": {
-                "graph": graph.data,
-                "cache": json.loads(cache.to_json()),
-                "manifest": json.loads(graph.weights.to_json()),
+                "graph": g.data,
+                **({} if g.prefill is None else {"prefill": g.prefill.data}),
+                "cache": json.loads((g.cache if g.cache is not None else CacheSpec.build([])).to_json()),
+                "manifest": json.loads(g.weights.to_json()),
                 "checkpoint": os.path.abspath(os.fspath(checkpoint)),
             },
-            "engine": {k: _to_json(k, v) for k, v in engine.items() if v is not _UNSET},
+            "engine": engine,
             "trace": None if trace is None else trace.to_dict(),
-        })
+        }) for g in graphs]
+        self._groups = None
+        if size > 1:
+            if ALL in lists:
+                raise ValueError(f"a group cannot be named {ALL!r}: that is the framework's")
+            # a group that no op uses would still take the memory of a communicator
+            used = {node["comm"] for a in self._archives for g in model_graphs(a) for node in g["nodes"] if "comm" in node}
+            lists = {**lists, ALL: [list(range(size))]}
+            self._groups = {"world_size": size,
+                            "groups": {name: [r for r in rows if len(r) > 1] for name, rows in lists.items() if name in used}}
+            _core.check_ranks([json.dumps(a) for a in self._archives], json.dumps(self._groups))
+
+    @property
+    def _archive(self) -> dict:
+        """Of the first rank."""
+        return self._archives[0]
+
+    def _one_rank(self, what: str) -> dict:
+        if len(self._archives) > 1:
+            raise NotImplementedError(f"{what} is for engines on one rank; run this one with oi.serve(run, name=engine)")
+        return self._archive
 
     @classmethod
     def load(cls, path) -> "Engine":
@@ -58,6 +111,8 @@ class Engine:
         with open(path) as f:
             archive = json.load(f)
         engine = cls._from(archive)
+        for graph in model_graphs(archive):
+            check_sources(graph)
         saved_by = archive.get("openinfer_version")
         if saved_by not in (None, _core.__version__):
             warnings.warn(f"{os.fspath(path)} was saved by openinfer {saved_by}; this is {_core.__version__}",
@@ -67,24 +122,26 @@ class Engine:
     @classmethod
     def _from(cls, archive: dict) -> "Engine":
         engine = cls.__new__(cls)
-        engine._archive = _resolve(archive)
+        engine._archives = [_resolve(archive)]
+        engine._groups, engine.moves = None, []
         engine.ranks = [[0]]
         return engine
 
     def to_dict(self) -> dict:
         """The whole archive, every default filled in."""
-        return copy.deepcopy(self._archive)
+        return copy.deepcopy(self._one_rank("to_dict"))
 
     def save(self, path, **serve) -> None:
         """Write the engine to `path` as JSON, for `oi.Engine.load` or `python -m openinfer serve`.
         `serve`: settings of `serve()` to keep with it."""
+        self._one_rank("save")
         archive = self._with_serve(serve)._archive
         with open(path, "w") as f:
             json.dump(archive, f, indent=1)
 
     def start(self, *, device: int = 0) -> "LocalEngine":
         """Build the engine in this process, on this thread and GPU `device`."""
-        return LocalEngine(json.dumps(self._archive), device=_gpu_index(device))
+        return LocalEngine(json.dumps(self._one_rank("start")), device=_gpu_index(device))
 
     def serve(self, *, host: str = _UNSET, port: int = _UNSET, served_model_name: str | None = _UNSET,
               sampling_defaults: dict = _UNSET, max_pending: int = _UNSET, timeout: float = _UNSET,
@@ -104,6 +161,7 @@ class Engine:
         A trace's seconds window closes on time even when the server is idle; any open window closes
         when the server stops.
         """
+        self._one_rank("serve")
         given = dict(host=host, port=port, served_model_name=served_model_name, sampling_defaults=sampling_defaults,
                      max_pending=max_pending, timeout=timeout)
         return run_worker(json.dumps(self._with_serve(given)._archive), _gpu_index(device))
@@ -126,12 +184,18 @@ class Engine:
     info = last_outputs = trace_status = stop_trace = _not_running
 
 
+def model_graphs(archive: dict) -> list[dict]:
+    """The graph of an archive's model, and the one for prefill if it has one."""
+    model = archive["model"]
+    return [model["graph"], *([model["prefill"]] if model.get("prefill") else [])]
+
+
 def _check_ranks(ranks) -> list[list[int]]:
     out = [list(replica) if isinstance(replica, (list, tuple)) else replica for replica in ranks]
     if not out or any(not isinstance(r, list) or not r or any(not isinstance(x, int) or x < 0 for x in r) for r in out):
         raise ValueError(f"ranks is a list of replicas, each a list of rank numbers, such as [[0], [1]]; got {ranks!r}")
-    if any(len(r) > 1 for r in out):
-        raise NotImplementedError(f"replicas of several ranks (tensor parallelism) cannot be served yet: {out}")
+    if any(len(r) != len(out[0]) for r in out):
+        raise ValueError(f"every replica needs as many ranks as the others, got {out}")
     return out
 
 
@@ -157,14 +221,15 @@ class LocalEngine:
     def _on(cls, rank, archive_json: str) -> "LocalEngine":
         """An engine sharing `rank` (`_core.Rank`) with stages."""
         engine = cls.__new__(cls)
-        engine._run(rank.build_engine(archive_json), archive_json)
+        engine._run(rank.build_engine(archive_json), archive_json, rank)
         return engine
 
-    def _run(self, engine, archive_json: str) -> None:
+    def _run(self, engine, archive_json: str, rank=None) -> None:
         self._engine = engine
+        self._rank = rank
         self._deferred = []
         # the model's own inputs (`step.input`): name -> dtype
-        self._inputs = {t["name"]: t["dtype"] for t in json.loads(archive_json)["model"]["graph"]["tensors"]
+        self._inputs = {t["name"]: t["dtype"] for g in model_graphs(json.loads(archive_json)) for t in g["tensors"]
                         if t["kind"] == "input" and "default" in t}
 
     def close(self) -> None:
@@ -198,7 +263,7 @@ class LocalEngine:
         inputs = inputs or {}
         if unknown := sorted(set(inputs) - set(self._inputs)):
             raise ValueError(f"the model has no input {unknown[0]!r} (its own inputs: {sorted(self._inputs)})")
-        inputs = {name: _request_input(name, value, self._inputs[name]) for name, value in inputs.items()}
+        inputs = {name: _request_input(name, value, self._inputs[name], self._rank) for name, value in inputs.items()}
         return self._engine.submit(prompt, max_new_tokens, stop, priority, temperature=temperature,
                                    top_p=top_p, top_k=top_k, min_p=min_p, seed=seed, top_logprobs=top_logprobs,
                                    checkpoint_hints=checkpoint_hints, inputs=inputs)
@@ -307,15 +372,16 @@ def _to_numpy(dtype: str, shape, raw: bytes):
     return values.reshape(shape)
 
 
-def _request_input(name: str, value, dtype: str):
-    """What a request gives for the model's input `name`: an array, or rows of handles."""
-    from .stage import Handle, Placement
+def _request_input(name: str, value, dtype: str, rank):
+    """What a request gives for the model's input `name`: an array, or rows of handles, which must be of `rank`,
+    the program that the engine is part of."""
+    from .stage import Handle, Placement, own_value
 
     placed = [value] if isinstance(value, Placement) else value
     if isinstance(placed, (list, tuple)) and any(isinstance(p, Placement) for p in placed):
         if not all(isinstance(p, Placement) for p in placed):
             raise TypeError(f"input {name!r}: a list of placements cannot hold anything else")
-        return [(p.handle._value, *run) for p in placed for run in p.runs]
+        return [(own_value(name, p.handle, rank), *run) for p in placed for run in p.runs]
     if isinstance(value, Handle):
         raise TypeError(f"input {name!r}: say which tokens the handle's rows are for, with handle.at(...)")
     return _host_tensor(name, value, dtype)

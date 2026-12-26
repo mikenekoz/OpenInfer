@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import openinfer as oi
+from made_up import declare
 from openinfer import _core
 from test_graph import has_gpu, load_example
 
@@ -21,8 +22,7 @@ def empty_checkpoint(tmp_path):
 def test_single_rank_engine_refuses_communicating_graph(empty_checkpoint, tmp_path, monkeypatch):
     # said at once, without asking for NCCL or a compiler first
     monkeypatch.delenv("OPENINFER_NCCL", raising=False)
-    (tmp_path / "op.cu").write_text("")
-    op = oi.register_op("all_reduce", source=tmp_path / "op.cu", inputs=[oi.i32], outputs=[oi.i32], comm=True)
+    op = declare("all_reduce", "i32 x[N] -> i32 y[N]", "comm")
     tp = oi.CommGroup("tp", [[0, 1]], world_rank=0)
 
     class M(oi.Module):
@@ -295,3 +295,40 @@ def test_bf16_rounding():
     out = np.frombuffer(_core.bf16_from_f32(np.array(values, np.float32).tobytes()), np.uint16)
     # ties go to even; what is past the largest bf16 to infinity
     assert [hex(x) for x in out] == ["0x3f80", "0x3f82", "0x3f81", "0xbf80", "0x7f80", "0x7f80", "0x7fc0", "0x8000", "0x0"]
+
+
+def test_a_graph_for_prefill(empty_checkpoint):  # noqa: F811
+    np = pytest.importorskip("numpy")
+
+    class Model(oi.Module):
+        def forward(self, step):
+            if step.prefill:
+                return {"oi.next_ids": step.seq_lens, "which": step.positions, "media": step.input("media", [oi.T], oi.i32)}
+            return {"oi.next_ids": step.seq_lens, "which": step.token_ids}
+
+    graph = oi.trace(Model(), oi.StepInputs(max_blocks=0))
+    assert set(graph.prefill.data["outputs"]) == {"oi.next_ids", "which", "media"}
+    engine = oi.Engine(graph, empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
+                       executor=oi.Serial(decode_buckets=[1, 2]))
+    with engine.start() as e:
+        e.submit([5, 6, 7, 8, 9, 10], 3, inputs={"media": np.arange(6)})
+        seen = []
+        while e.pending():
+            e.step()
+            seen.append({k: v.tolist() for k, v in e.last_outputs().items()})
+        # two chunks of the prompt, then one token at a time
+        assert seen == [{"which": [0, 1, 2, 3], "media": [0, 1, 2, 3]}, {"which": [4, 5], "media": [4, 5]},
+                        {"which": [6]}, {"which": [7]}]
+        # a prompt of one token is a step like any decode step
+        e.submit([9], 1)
+        e.step()
+        assert e.last_outputs()["which"].tolist() == [9]
+        assert e.info()["graph_steps"] == (3 if _core.CUDA else e.info()["graph_steps"]) and e.info()["eager_steps"] >= 2
+
+    class Fickle(Model):
+        def forward(self, step):
+            shape = [oi.T, 2] if step.prefill else [oi.T]
+            return {"oi.next_ids": step.seq_lens, "x": step.input("x", shape, oi.i32)}
+
+    with pytest.raises(ValueError, match='model.prefill: input "x" is another one'):
+        oi.Engine(oi.trace(Fickle(), oi.StepInputs(max_blocks=0)), empty_checkpoint, memory=1 << 20, max_seq_len=16)

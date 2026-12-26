@@ -1,4 +1,4 @@
-//! Scheduling: what the scheduler sees and decides (docs/design.md 7.5.2–7.5.3), and the M0
+//! Scheduling: what the scheduler sees and decides, and the M0
 //! scheduler [`SplitScheduler`].
 //!
 //! The scheduler decides logically: which requests advance this step and by how many tokens,

@@ -21,7 +21,7 @@
 //! with one launch; any other step launches node by node. Padding a batch up to a bucket is
 //! the caller's job ([`Executor::bucket_for`]): only it knows what a filler request is.
 //!
-//! GPU timestamps (tracing, docs/design.md 7.8): [`StepInputs::submit_stamped`] writes the GPU's
+//! GPU timestamps (tracing): [`StepInputs::submit_stamped`] writes the GPU's
 //! nanosecond timer before the input copies, at the group boundaries of the nodes, and after the
 //! output copies, and copies the raw values into the step's host output slot
 //! ([`StepOutputs::stamps`]). [`Stamps::Step`] treats the whole graph as one group

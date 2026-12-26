@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 
 
@@ -75,6 +76,33 @@ class CommGroup:
 
     def __repr__(self) -> str:
         return f"CommGroup({self.name!r}, {[list(r) for r in self.lists]!r}, world_rank={self.world_rank})"
+
+
+def make_groups(groups: dict | None, size: int) -> tuple[dict[str, list[list[int]]], list[dict[str, CommGroup]]]:
+    """The groups of `size` ranks that work as one: for each name its lists of ranks, and what each
+    rank sees of them.
+
+    `groups`: either how many ranks each group has, or its lists. With sizes the ranks form a grid, in
+    which ranks next to each other are in the first group: `{"tp": 2, "cp": 2}` is
+    tp = [[0, 1], [2, 3]] and cp = [[0, 2], [1, 3]].
+    """
+    groups = dict(groups or {})
+    sizes = {name: n for name, n in groups.items() if isinstance(n, int) and not isinstance(n, bool)}
+    if any(n < 1 for n in sizes.values()):
+        raise ValueError(f"group sizes are positive, got {sizes}")
+    if sizes and math.prod(sizes.values()) != size:
+        raise ValueError(f"groups {sizes} are for {math.prod(sizes.values())} ranks, but there are {size}")
+    lists, step = {}, 1
+    for name, given in groups.items():
+        if name not in sizes:
+            lists[name] = [list(row) for row in given]
+            continue
+        n = given
+        lists[name] = [[first + i * step for i in range(n)] for first in range(size) if first // step % n == 0]
+        step *= n
+    if wrong := sorted({r for rows in lists.values() for row in rows for r in row if not r < size}):
+        raise ValueError(f"groups are in positions 0 to {size - 1} of the ranks, got {wrong[0]}")
+    return lists, [{name: CommGroup(name, rows, rank) for name, rows in lists.items()} for rank in range(size)]
 
 
 def find_library(graph_data: dict) -> None:

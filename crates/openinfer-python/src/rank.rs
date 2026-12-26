@@ -6,12 +6,12 @@ use std::rc::Rc;
 
 use openinfer_core::config::resolve;
 use openinfer_core::rank::Rank as CoreRank;
-use openinfer_core::stage::{build_stage, resolve_stage as resolve_core};
+use openinfer_core::stage::{build_stage, resolve_stage as resolve_core, CallValue};
 use openinfer_core::values::ValueId;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::engine::{build_err, closed, engine_err, host_tensor, value_err, HostArray, LocalEngine};
+use crate::engine::{build_err, closed, engine_err, host_tensor, value_err, LocalEngine, StageInput};
 
 /// Parse and check a stage's archive (openinfer_core::stage) and fill in its defaults.
 #[pyfunction]
@@ -68,9 +68,13 @@ impl Rank {
     }
 
     /// Call a stage. Its outputs are known at once, each held until `release`.
-    fn call(&self, stage: usize, inputs: BTreeMap<String, HostArray>) -> PyResult<Vec<CallOutput>> {
+    fn call(&self, stage: usize, inputs: BTreeMap<String, StageInput>) -> PyResult<Vec<CallOutput>> {
         let rank = self.rank()?;
-        let inputs = inputs.into_iter().map(|(n, a)| Ok((n, host_tensor(a)?))).collect::<PyResult<_>>()?;
+        let value = |input| match input {
+            StageInput::Host(a) => Ok(CallValue::Host(host_tensor(a)?)),
+            StageInput::Rows((value, first, rows)) => rank.rows(ValueId(value), first, rows).map_err(engine_err),
+        };
+        let inputs: BTreeMap<_, _> = inputs.into_iter().map(|(n, a)| Ok((n, value(a)?))).collect::<PyResult<_>>()?;
         let out = rank.call(stage, inputs).map_err(engine_err)?;
         let values = rank.values().borrow();
         Ok(out

@@ -1,4 +1,4 @@
-//! The inputs a model defines itself (`step.input` in Python; docs/stages.md 3.5).
+//! The inputs a model defines itself (`step.input` in Python).
 //!
 //! The framework knows one thing about such an input: the axis its values follow. One dimension
 //! of its shape is `T` (a value for every token) or `B` (a value for every request); a request

@@ -1,4 +1,4 @@
-//! Loading: fill a [`WeightStore`] from a checkpoint by a manifest (docs/design.md 7.2.3).
+//! Loading: fill a [`WeightStore`] from a checkpoint by a manifest.
 //!
 //! Everything is checked before any tensor data is read: the manifest against the checkpoint
 //! ([`Evaluator::new`]), and the manifest's targets against the store, one to one with the same

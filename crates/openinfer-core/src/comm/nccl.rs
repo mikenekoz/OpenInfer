@@ -51,7 +51,7 @@ pub struct Library {
     version: c_int,
     get_unique_id: unsafe extern "C" fn(*mut UniqueId) -> Code,
     comm_init_rank: unsafe extern "C" fn(*mut RawComm, c_int, UniqueId, c_int) -> Code,
-    comm_destroy: unsafe extern "C" fn(RawComm) -> Code,
+    comm_abort: unsafe extern "C" fn(RawComm) -> Code,
     comm_mem_stats: unsafe extern "C" fn(RawComm, c_int, *mut u64) -> Code,
     all_reduce: unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, c_int, RawComm, *mut c_void) -> Code,
     last_error: unsafe extern "C" fn(RawComm) -> *const c_char,
@@ -108,7 +108,7 @@ fn open(root: &Path) -> Result<Library, Error> {
             version,
             get_unique_id: symbol!("ncclGetUniqueId"),
             comm_init_rank: symbol!("ncclCommInitRank"),
-            comm_destroy: symbol!("ncclCommDestroy"),
+            comm_abort: symbol!("ncclCommAbort"),
             comm_mem_stats: symbol!("ncclCommMemStats"),
             all_reduce: symbol!("ncclAllReduce"),
             last_error: symbol!("ncclGetLastError"),
@@ -167,7 +167,9 @@ impl Library {
     /// `comm` must be live, with no work of it queued and no CUDA graph holding such work (the
     /// call would wait for the graph forever), and must not be used afterwards.
     pub(super) unsafe fn destroy(&self, comm: RawComm) -> Result<(), Error> {
-        self.check("ncclCommDestroy", (self.comm_destroy)(comm))
+        // not ncclCommDestroy, which waits until the other ranks destroy theirs: when this one gives up
+        // they may be waiting for it somewhere else, and the reason would never be told
+        self.check("ncclCommAbort", (self.comm_abort)(comm))
     }
 
     /// Device bytes the communicator has allocated.

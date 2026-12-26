@@ -1,5 +1,5 @@
 //! The weight store: one device region holding every weight of a rank, which every executor
-//! binds to by name (docs/design.md 7.2.2).
+//! binds to by name.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

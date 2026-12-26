@@ -1,4 +1,4 @@
-"""`oi.Trace`: a bounded capture of an engine's timeline (docs/design.md 7.8)."""
+"""`oi.Trace`: a bounded capture of an engine's timeline."""
 
 import os
 from collections.abc import Sequence

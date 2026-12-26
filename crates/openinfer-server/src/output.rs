@@ -1,7 +1,7 @@
 //! Per-request output processing: detokenization, stop strings, the reasoning split.
 //!
-//! [`RequestOutput`] runs on the engine thread for every token a request generates (design doc
-//! 7.9): it decides whether a stop string ended the request, so the engine stops it on that very
+//! [`RequestOutput`] runs on the engine thread for every token a request generates: it
+//! decides whether a stop string ended the request, so the engine stops it on that very
 //! token, and turns the tokens into the text sent to the client.
 
 pub mod reasoning;

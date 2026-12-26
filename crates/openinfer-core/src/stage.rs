@@ -1,4 +1,4 @@
-//! Stages: computations that run once per call, without tokens or caches (docs/stages.md 3.2).
+//! Stages: computations that run once per call, without tokens or caches.
 //!
 //! A stage is a graph over *items* (`P`, whatever the model counts: patches, audio frames, ...). A
 //! call gives values for some number of items and gets one [value](crate::values) per graph output,
@@ -35,7 +35,7 @@ use crate::device::{self, DeviceArena, HostArena, Stream};
 use crate::engine::build::compile_ops;
 use crate::engine::components::{config_err, device_err, exec_err};
 use crate::engine::{EngineError, HostTensor};
-use crate::exec::{ExecConfig, ExecPlan, Executor, Shared};
+use crate::exec::{Base, Copy, ExecConfig, ExecPlan, Executor, InputContent, Shared};
 use crate::rank::Rank;
 use crate::values::{PoolId, ValueId, ValueInfo, Values, UNIT};
 use crate::weights::{load, Checkpoint, LoadConfig, LoadReport, WeightError, WeightStore};
@@ -101,12 +101,48 @@ pub struct StageSignature {
     identity: [u8; 32],
 }
 
+/// What a caller gives for an input.
+#[derive(Clone, Debug)]
+pub enum CallValue {
+    Host(HostTensor),
+    Rows(ValueRows),
+}
+
+impl From<HostTensor> for CallValue {
+    fn from(t: HostTensor) -> Self {
+        Self::Host(t)
+    }
+}
+
+/// Rows `first .. first + rows` (along the first dimension) of a value that a stage makes, as the items of
+/// an input. It need not be there yet.
+#[derive(Clone, Debug)]
+pub struct ValueRows {
+    /// The number the caller knows it by.
+    pub value: u64,
+    pub info: ValueInfo,
+    pub first: u32,
+    pub rows: u32,
+}
+
+/// An input of a checked call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallData {
+    Bytes(Vec<u8>),
+    /// Bytes `from .. from + bytes` of a value.
+    Value {
+        value: u64,
+        from: u64,
+        bytes: u64,
+    },
+}
+
 /// A checked call ([`StageSignature::prepare`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedCall {
     pub items: i64,
-    /// The inputs' bytes, in the signature's order.
-    pub inputs: Vec<Vec<u8>>,
+    /// In the signature's order.
+    pub inputs: Vec<CallData>,
     /// The outputs, in the order of [`StageSignature::output_names`].
     pub outputs: Vec<ValueInfo>,
 }
@@ -347,11 +383,36 @@ pub struct StageRunner {
 
 struct Call {
     items: i64,
-    /// By [`Layout::inputs`].
-    inputs: Vec<Vec<u8>>,
+    /// By [`Layout::inputs`]. The values among them are held.
+    inputs: Vec<CallData>,
     /// The values to fill: `(index in Layout::outputs, value)`. Outputs that were there already,
     /// or that an earlier call is about to fill, are not among them.
     fill: Vec<(usize, ValueId)>,
+}
+
+fn reads(inputs: &[CallData]) -> impl Iterator<Item = ValueId> + '_ {
+    inputs.iter().filter_map(|d| match d {
+        CallData::Value { value, .. } => Some(ValueId(*value)),
+        CallData::Bytes(_) => None,
+    })
+}
+
+impl PreparedCall {
+    /// The values it reads, one as often as it is an input.
+    pub fn reads(&self) -> impl Iterator<Item = ValueId> + '_ {
+        reads(&self.inputs)
+    }
+}
+
+impl Call {
+    /// The values it reads.
+    fn reads(&self) -> impl Iterator<Item = ValueId> + '_ {
+        reads(&self.inputs)
+    }
+
+    fn release(&self, values: &mut Values) {
+        self.reads().for_each(|id| values.release(id).expect("held by the call"));
+    }
 }
 
 impl StageSignature {
@@ -366,25 +427,39 @@ impl StageSignature {
     }
 
     /// Check a call. The error says what is wrong with its inputs.
-    pub fn prepare(&self, mut given: BTreeMap<String, HostTensor>) -> Result<PreparedCall, String> {
+    pub fn prepare(&self, mut given: BTreeMap<String, CallValue>) -> Result<PreparedCall, String> {
         let mut items: Option<(i64, &str)> = None;
         let mut inputs = Vec::with_capacity(self.layout.inputs.len());
         let mut hash = Sha256::new_with_prefix(b"openinfer.call.v1\0").chain_update(self.identity);
         for input in &self.layout.inputs {
             let name = &input.name;
-            let t = given.remove(name).ok_or_else(|| format!("input {name:?} is missing"))?;
-            let rest = if input.per_item { t.shape.get(1..) } else { Some(t.shape.as_slice()) };
-            if t.dtype != input.dtype || rest != Some(input.rest.as_slice()) {
+            let value = given.remove(name).ok_or_else(|| format!("input {name:?} is missing"))?;
+            let (shape, dtype) = match &value {
+                CallValue::Host(t) => (&t.shape, t.dtype),
+                CallValue::Rows(r) if input.per_item => (&r.info.shape, r.info.dtype),
+                CallValue::Rows(_) => {
+                    return Err(format!("input {name:?} is one value per call: give it as an array, not a handle"));
+                }
+            };
+            let rest = if input.per_item { shape.get(1..) } else { Some(shape.as_slice()) };
+            if dtype != input.dtype || rest != Some(input.rest.as_slice()) {
                 let first = if input.per_item { "items, " } else { "" };
                 let want = input.rest.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-                return Err(format!(
-                    "input {name:?} is {} [{first}{want}], got {} {:?}",
-                    input.dtype, t.dtype, t.shape
-                ));
+                return Err(format!("input {name:?} is {} [{first}{want}], got {dtype} {shape:?}", input.dtype));
             }
             let mut count = 1;
             if input.per_item {
-                count = t.shape[0];
+                count = match &value {
+                    CallValue::Host(t) => t.shape[0],
+                    CallValue::Rows(r) => {
+                        let have = r.info.shape[0];
+                        if i64::from(r.first) + i64::from(r.rows) > have {
+                            let last = i64::from(r.first) + i64::from(r.rows);
+                            return Err(format!("input {name:?}: rows {}..{last} of a value with {have}", r.first));
+                        }
+                        r.rows.into()
+                    }
+                };
                 match items {
                     Some((n, other)) if n != count => {
                         return Err(format!("input {name:?} has {count} items, {other:?} has {n}"));
@@ -395,12 +470,27 @@ impl StageSignature {
                     return Err(format!("a call has 1..={} items (max_items), got {count}", self.max_items));
                 }
             }
-            if t.bytes.len() != count as usize * input.bytes {
-                return Err(format!("input {name:?}: {} bytes do not make {} {:?}", t.bytes.len(), t.dtype, t.shape));
-            }
-            hash.update((t.bytes.len() as u64).to_le_bytes());
-            hash.update(&t.bytes);
-            inputs.push(t.bytes);
+            let bytes = count as usize * input.bytes;
+            inputs.push(match value {
+                CallValue::Host(t) => {
+                    if t.bytes.len() != bytes {
+                        let len = t.bytes.len();
+                        return Err(format!("input {name:?}: {len} bytes do not make {} {:?}", t.dtype, t.shape));
+                    }
+                    hash.update((bytes as u64).to_le_bytes());
+                    hash.update(&t.bytes);
+                    CallData::Bytes(t.bytes)
+                }
+                CallValue::Rows(r) => {
+                    let (from, bytes) = (u64::from(r.first) * input.bytes as u64, bytes as u64);
+                    // no array is this long
+                    hash.update(u64::MAX.to_le_bytes());
+                    hash.update(r.info.digest);
+                    hash.update(from.to_le_bytes());
+                    hash.update(bytes.to_le_bytes());
+                    CallData::Value { value: r.value, from, bytes }
+                }
+            });
         }
         if let Some(name) = given.keys().next() {
             let known: Vec<&str> = self.layout.inputs.iter().map(|i| i.name.as_str()).collect();
@@ -428,7 +518,17 @@ impl StageRunner {
         &self.signature
     }
 
-    /// Queue a call this stage's signature prepared. Its outputs, each held for the caller.
+    /// Whether what the call reads and what it makes can all be there at the same time: it never runs otherwise.
+    /// The error says what does not fit.
+    pub fn check_room(&self, values: &Values, call: &PreparedCall) -> Result<(), String> {
+        let made: u64 = call.outputs.iter().map(|o| o.bytes.div_ceil(UNIT)).sum();
+        values.fit_together(&call.reads().collect::<Vec<_>>(), &[(self.pool, made)]).map_err(|(have, need)| {
+            format!("the values this call needs take {need} bytes, but the memory they are in has room for {have}")
+        })
+    }
+
+    /// Queue a call this stage's signature prepared; the values it reads are the rank's, by
+    /// [`ValueId`], and are held until it has run. Its outputs, each held for the caller.
     pub fn enqueue(&mut self, values: &mut Values, call: PreparedCall) -> Vec<ValueId> {
         let PreparedCall { items, inputs, outputs } = call;
         let (mut out, mut fill) = (Vec::with_capacity(outputs.len()), Vec::new());
@@ -440,18 +540,25 @@ impl StageRunner {
             out.push(id);
         }
         if !fill.is_empty() {
-            self.calls.push_back(Call { items, inputs, fill });
+            let call = Call { items, inputs, fill };
+            call.reads().for_each(|id| values.hold(id).expect("the caller holds what it gives"));
+            self.calls.push_back(call);
         }
         out
     }
 
-    /// The oldest call that makes one of `ids`, if any, and all it makes. It becomes the next.
-    pub(crate) fn promote(&mut self, ids: &[ValueId]) -> Option<Vec<ValueId>> {
-        let at = self.calls.iter().position(|c| c.fill.iter().any(|(_, id)| ids.contains(id)))?;
-        let call = self.calls.remove(at).expect("found");
-        let made = call.fill.iter().map(|&(_, id)| id).collect();
-        self.calls.push_front(call);
-        Some(made)
+    /// The waiting call that makes `id`, if there is one: all it makes, and all it reads.
+    pub(crate) fn maker(&self, id: ValueId) -> Option<(Vec<ValueId>, Vec<ValueId>)> {
+        let call = self.calls.iter().find(|c| c.fill.iter().any(|&(_, made)| made == id))?;
+        Some((call.fill.iter().map(|&(_, made)| made).collect(), call.reads().collect()))
+    }
+
+    /// The call that makes `ids`, if it is one of this stage's, becomes the next.
+    pub(crate) fn promote(&mut self, ids: &[ValueId]) {
+        if let Some(at) = self.calls.iter().position(|c| c.fill.iter().any(|(_, id)| ids.contains(id))) {
+            let call = self.calls.remove(at).expect("found");
+            self.calls.push_front(call);
+        }
     }
 
     /// Calls no batch has taken yet.
@@ -459,19 +566,24 @@ impl StageRunner {
         self.calls.len()
     }
 
-    /// Run the oldest calls that fit in one batch, if there is memory for their outputs. Returns
-    /// whether a batch ran.
+    /// Run the oldest calls that fit in one batch, of those whose inputs are there, if there is memory for
+    /// their outputs. Returns whether a batch ran.
     pub(crate) fn step(&mut self, values: &mut Values) -> Result<bool, EngineError> {
         // calls whose outputs nobody wants any more
         self.calls.retain(|call| {
             let wanted = call.fill.iter().any(|&(_, id)| values.is_held(id));
             if !wanted {
                 call.fill.iter().for_each(|&(_, id)| values.drop_unfilled(id));
+                call.release(values);
             }
             wanted
         });
-        let (mut batch, mut items) = (Vec::new(), 0);
-        while let Some(call) = self.calls.front() {
+        let (mut batch, mut items, mut at) = (Vec::new(), 0, 0);
+        while let Some(call) = self.calls.get(at) {
+            if !call.reads().all(|id| values.is_ready(id).expect("held by the call")) {
+                at += 1; // later ones may have theirs
+                continue;
+            }
             let ids: Vec<ValueId> = call.fill.iter().map(|&(_, id)| id).collect();
             let (calls, total) = (batch.len() as i64 + 1, items + call.items);
             if calls > i64::from(self.spec.max_calls)
@@ -483,26 +595,48 @@ impl StageRunner {
                 break;
             }
             items += call.items;
-            batch.push(self.calls.pop_front().expect("the front"));
+            batch.push(self.calls.remove(at).expect("just seen"));
         }
         if batch.is_empty() {
             return Ok(false);
         }
         self.run(&batch, items, values).map_err(|e| EngineError::Device(e.to_string()))?;
         batch.iter().flat_map(|c| &c.fill).for_each(|&(_, id)| values.fill(id));
+        batch.iter().for_each(|c| c.release(values));
         Ok(true)
     }
 
     fn run(&mut self, batch: &[Call], items: i64, values: &Values) -> Result<(), Box<dyn std::error::Error>> {
         let mut step = self.exec.begin(bindings(items, batch.len() as i64))?;
         for (i, input) in self.signature.layout.inputs.iter().enumerate() {
-            match batch {
-                [call] => step.set_bytes(&input.name, &call.inputs[i])?,
-                _ => {
-                    let parts: Vec<&[u8]> = batch.iter().map(|c| c.inputs[i].as_slice()).collect();
-                    step.set_bytes(&input.name, &parts.concat())?
+            let given = || batch.iter().map(|c| &c.inputs[i]);
+            if let [Call { inputs, .. }] = batch {
+                if let CallData::Bytes(bytes) = &inputs[i] {
+                    step.set_bytes(&input.name, bytes)?;
+                    continue;
                 }
-            };
+            }
+            let (mut host, mut copies, mut at) = (Vec::new(), Vec::new(), 0);
+            let on_host = given().any(|d| matches!(d, CallData::Bytes(_)));
+            for data in given() {
+                match data {
+                    CallData::Bytes(bytes) => {
+                        host.resize(at as usize, 0);
+                        host.extend_from_slice(bytes);
+                        at += bytes.len() as u64;
+                    }
+                    CallData::Value { value, from, bytes } => {
+                        for (ptr, len) in values.segments(ValueId(*value), *from..from + bytes)? {
+                            copies.push(Copy { to: at, from: ptr, bytes: len });
+                            at += len;
+                        }
+                    }
+                }
+            }
+            host.resize(if on_host { at as usize } else { 0 }, 0);
+            let base = if on_host { Base::Bytes(host) } else { Base::Byte(0) };
+            // SAFETY: the calls hold the values, which were filled by work that is on this stream already
+            unsafe { step.set_content(&input.name, &InputContent { base, copies })? };
         }
         if self.signature.layout.offsets {
             let mut offsets = vec![0i32];

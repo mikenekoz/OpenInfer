@@ -270,7 +270,7 @@ fn executor_device_traced(g: Value, tracer: openinfer_api::trace::Tracer) -> Res
         graph_buckets: vec![],
         detail_groups: None,
     };
-    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), tracer, GpuDetail::Step)
+    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), None, tracer, GpuDetail::Step)
 }
 
 #[test]
@@ -449,6 +449,13 @@ fn executor_device_accepts_independent_packs_and_zero_top_width() {
         executor_device(sampling_only).unwrap().capabilities(),
         DeviceCapabilities { sampling: true, max_top_logprobs: None }
     );
+
+    // a rank of a model that samples for the first rank: it reads all that takes, and returns a stand-in
+    let mut for_another = sampler_graph();
+    let lengths = json!({"kind": "input", "id": 8, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"});
+    for_another["tensors"].as_array_mut().unwrap().push(lengths);
+    for_another["outputs"] = json!({"oi.next_ids": 8});
+    assert_eq!(executor_device(for_another).unwrap().capabilities().max_top_logprobs, None);
 
     let logprobs_only = json!({
         "version": 2, "ops": [], "nodes": [],
@@ -870,7 +877,7 @@ fn staged_device_with(
 ) -> Result<ExecutorDevice, EngineError> {
     let groups = openinfer_core::engine::device::detail_groups(&graph, groups_of);
     let exec = executor_with_groups(graph, Bindings { t: Some(4), b: Some(4), p: None }, vec![], groups).unwrap();
-    ExecutorDevice::new(exec, tracer, detail)
+    ExecutorDevice::new(exec, None, tracer, detail)
 }
 
 fn staged_device(tracer: openinfer_api::trace::Tracer, detail: GpuDetail) -> ExecutorDevice {

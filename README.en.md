@@ -22,7 +22,7 @@ On machines without a GPU (such as macOS), omit `--features cuda` to build and i
 Launch an example model:
 
 ```bash
-uv run --no-sync python examples/qwen3_5/Qwen3.5-4B.py /models/Qwen3.5-4B 8000
+uv run --no-sync python examples/qwen3_5/Qwen3.5-4B.py /models/Qwen3.5-4B --port 8000
 ```
 
 Send a request to the OpenAI-compatible endpoint:
@@ -38,50 +38,58 @@ Adding a new model does not require modifying the framework. A model typically l
 
 ```text
 my-model/
-  model.py        # op declarations, model definition, engine setup
-  kernel/*.cu     # CUDA operator implementations
+  model.py        # model definition, engine setup
+  kernel/*.cu     # CUDA ops: their declarations and code
 ```
 
-The snippets below are taken from [examples/qwen3/Qwen3-0.6B.py](examples/qwen3/Qwen3-0.6B.py).
+The snippets below show the main parts for Qwen3-0.6B. Complete examples that run are in `examples/`.
 
-### 1. Implementing and Registering Ops
+### 1. Writing Ops
 
-Each `.cu` file exports `oi_run` to enqueue work onto the provided CUDA stream. Optional hooks (`oi_workspace`, `oi_init`, `oi_prepare`, `oi_destroy`) are documented in [kernel_abi.h](backends/cuda/include/openinfer/kernel_abi.h).
+An op is one `.cu` file. `OI_OP` declares what it takes and returns, `OI_ATTRS` its attributes, and `oi_run` enqueues the work onto the CUDA stream it is given. Optional hooks (`oi_workspace`, `oi_init`, `oi_prepare`, `oi_destroy`) are documented in [kernel_abi.h](backends/cuda/include/openinfer/kernel_abi.h).
 
-```c
+```cpp
 #include <openinfer/kernel_abi.h>
+
+OI_OP("T x[N, H], T weight[H], T bias[H] -> T y[N, H]")
+OI_ATTRS {
+    float eps;
+};
 
 OI_EXPORT int32_t oi_run(
     const oi_context_t* ctx,
     const oi_tensor_t* inputs, int32_t n_inputs,
     oi_tensor_t* outputs, int32_t n_outputs,
-    const void* attrs, size_t attrs_len,
+    const void* attrs, size_t attrs_len,        // const oi_attrs*
     void* workspace, size_t workspace_bytes,
     void* stream);
 ```
 
-Bind the source file, type signature, linked libraries, and output shape inference in Python via `oi.register_op` (source paths are resolved relative to the current `.py` file):
+Python only names the file (relative to the current `.py` file):
 
 ```python
 import openinfer as oi
 
-BF16, F32, I32 = oi.bf16, oi.f32, oi.i32
-
-mlp = oi.register_op(
-    "mlp", source="kernel/mlp.cu",
-    inputs=[BF16, BF16, BF16], outputs=[BF16],
-    link=["cublasLt"],
-    shape=lambda x, *rest: [x],
-)
-
-full_attention = oi.register_op(
-    "full_attention", source="kernel/full_attention.cu",
-    inputs=[BF16, BF16, BF16, BF16, I32, I32, I32, I32, I32],
-    outputs=[BF16, BF16, BF16], writes=[1, 2],  # outputs 1 and 2 are in-place KV cache tensors
-    link=["cublasLt"],
-    shape=lambda x, *rest: [x],
-)
+layer_norm = oi.op("kernel/layer_norm.cu")
+...
+y = layer_norm(x, self.weight, self.bias, eps=1e-6)
 ```
+
+This is the only declaration. The framework reads that line from the source text, infers the output shapes from it and checks every call while the model is traced: a mistake is reported at once, with the input and the length that do not match, without a GPU or a compiler. `oi_run` need not check it again.
+
+| Written | Means |
+|---|---|
+| `bf16 x[N, 64]` | type, name, shape. A name is the same length everywhere, a number must match |
+| `T x[N], T y[N]` | a capital letter is a type the call decides, the same everywhere. One that only outputs have is given by `oi.op(path, U=oi.f32)` |
+| `y[N, H / 2]`, `offsets[B + 1]`, `top[B, top_n]` | lengths can be computed, also from integer attributes. `/` must come out even, `//` rounds down |
+| `x[..., H]` | any number of dimensions in front |
+| `T y[N] over x` | the output may be written over the input `x` |
+| `strided T x[N, H]` | there may be gaps between the rows (a slice) |
+| `cache T k[S, H]` | a part of the model's cache. As an output it is written, and passed as `out=[...]` |
+| `OI_OP("...", "link cublasLt")` | a library to link with |
+| `OI_OP("...", "comm")` | an op that communicates; calls take `comm=` |
+
+All of it: `python -c "import openinfer.ops; help(openinfer.ops)"`.
 
 ### 2. Defining the Model
 
@@ -184,7 +192,7 @@ python -m openinfer serve run.json --port 9000
 
 ## Writing Operators
 
-Coarse-grained ops work best here: put an entire attention block or MLP in a single `.cu` file and pass inputs, weights, and caches from Python. Share common CUDA code via `.cuh` headers rather than splitting layers into many small ops. `examples/qwen3/kernel` follows this layout; `examples/qwen3_5` was written earlier and still uses smaller composed ops.
+Coarse-grained ops work best here. In `examples/qwen3_5` a layer is two ops: attention (or Gated DeltaNet) in one `.cu` file and the MLP in another, each with the norm before it and the residual sum after it. Python only passes inputs, weights and caches, and how a layer computes can be read from top to bottom in one file. Share common CUDA code via `.cuh` headers rather than splitting a layer into many small ops.
 
 Because decode steps are captured into CUDA Graphs and replayed, ops must follow a few constraints:
 
@@ -222,21 +230,52 @@ Run `python -m openinfer components` to list all built-in components and their d
 A deployment can have several parts, such as a vision encoder, a text model and preprocessing on the CPU. An `oi.Stage` is a graph that runs once per call, an `oi.host` a Python function in processes of its own; `run` decides what each request goes through, and `ranks=` which GPUs each part is on:
 
 ```python
-async def run(p, req):
+def run(p, req):
     if not req.media:
         return p.lm.generate(req.tokens)
-    x = await p.prepare(req.tokens, req.media)
-    media = [p.vision(**image).at(first) for image, first in zip(x.images, x.firsts)]   # handles, at once
-    return p.lm.generate(x.tokens, media=media, position_offset=x.position_offset)
+    x = p.prepare(req.tokens, req.media)
+    media = [p.vision(**call.inputs).at(call.first) for call in x.calls]   # handles, at once
+    return p.lm.generate(x.tokens, media=media, is_media=x.is_media)
 
 oi.serve(run, prepare=oi.host(prepare, workers=2), vision=vision, lm=lm, port=8000)
 ```
 
-See [Qwen3.5-4B-vision.py](examples/qwen3_5/Qwen3.5-4B-vision.py) for a complete example and [docs/stages.md](docs/stages.md) for the design (in Chinese).
+The preprocessing that is the same for every model comes with the framework (`oi.media`, needs `pillow` and `av`). The model says what its own rules are: how large, cut into what, and how it lies in the prompt.
+
+```python
+def image(data):
+    pixels = oi.media.read_image(data, multiple=32, max_pixels=2 << 20)      # whole multiples of 32, at most this many pixels
+    patches, hw = oi.media.patches(pixels[None], 16, merge=2)                # 16x16 patches, 2x2 of them become a token
+    yield oi.media.Call((pixels.shape[0] // 32, pixels.shape[1] // 32), {"patches": patches, "hw": hw})
+
+def video(data):
+    for frames, seconds in oi.media.read_video(data, fps=2, multiple=32, group=2).groups():
+        yield f"<{seconds:.1f} seconds>"                                     # text can go into the prompt too
+        ...
+
+prepare = oi.media.Prompt(tokenizer, image=("<|image_pad|>", image), video=("<|video_pad|>", video))
+```
+
+There are also ready parts: `decode=oi.media.VideoDecoder(fps=2)`, then `p.decode(req.media[0])` in `run`.
+
+One model can also take several GPUs. Give `Engine` a function that builds the graph; it is called once for each GPU. Ranks talk through `oi.all_reduce` and `oi.all_gather`, or through your own communicating ops:
+
+```python
+def build(groups):
+    return oi.trace(Model(cfg, tp=groups["tp"]), oi.StepInputs(max_blocks=256))
+
+lm = oi.Engine(build, ckpt, ranks=[[0, 1]], groups={"tp": 2}, memory=20 << 30, max_seq_len=8192)
+```
+
+To only put some of the layers on another GPU, no communication has to be written: `model.ranks = [0]`, then `oi.split_layers(model.layers, 2)`, or `layer.ranks = [1]` one by one. Values are copied where they are needed.
+
+A long prompt can be spread over GPUs by its tokens (ring attention): see [examples/ring_attention/ring.py](examples/ring_attention/ring.py). To compute prefill and decode in different ways, write `if step.prefill:` in `forward`; each gets a graph of its own.
+
+See [Qwen3.5-4B.py](examples/qwen3_5/Qwen3.5-4B.py) for a complete example.
 
 ## Debugging & Profiling
 
-The framework does not validate operator numerical accuracy. To verify outputs against HuggingFace, return extra intermediate tensors from `forward`, run a step via `engine.start()`, and read them from `e.last_outputs()`. See [compare_hf.py](examples/qwen3_5/compare_hf.py) for an example.
+The framework does not validate operator numerical accuracy. To verify outputs against HuggingFace, return extra intermediate tensors from `forward`, run a step via `engine.start()`, and read them from `e.last_outputs()`. (`trace(..., debug=True)` of the example model returns every layer's output.) [check_qwen3_5.py](scripts/check_qwen3_5.py) compares end to end.
 
 For end-to-end timing, attach `oi.Trace` to the engine and open the output file in [ui.perfetto.dev](https://ui.perfetto.dev) to inspect scheduling, step, layer, and op timings:
 
@@ -255,7 +294,7 @@ For kernel-level profiling, use NVIDIA `ncu`. Ops are compiled with `-lineinfo` 
 
 ## Extending the Framework
 
-Custom policies are implemented as Rust components (implement the trait and register a name) without modifying framework source, then selected in Python via `oi.Component("name", ...)`. Currently the prefix index extension point is open, with others opening as additional implementations are added. See [examples/third_party_component](examples/third_party_component) for a full example (including wheel packaging) and sections 2.3 and 4 of the design doc for details.
+Custom policies are implemented as Rust components (implement the trait and register a name) without modifying framework source, then selected in Python via `oi.Component("name", ...)`. Currently the prefix index extension point is open, with others opening as additional implementations are added. See [custom_component.rs](crates/openinfer-core/tests/custom_component.rs) for one.
 
 ## Repository Layout & Tests
 
@@ -268,7 +307,7 @@ crates/
   openinfer-cuda-sys/   FFI declarations for the CUDA shim
 python/openinfer/       Python package
 backends/cuda/          operator C ABI (kernel_abi.h) and CUDA shim
-examples/               example models and third-party components
+examples/               Qwen3.5-4B with images and videos, and ring attention
 docs/                   design documents (in Chinese)
 ```
 

@@ -14,7 +14,7 @@ pub const MIN_MAX_BYTES: u64 = 4096;
 /// `oi.Trace`'s default `max_bytes`.
 pub const DEFAULT_MAX_BYTES: u64 = 256 << 20;
 
-/// GPU timing detail (docs/design.md 7.8). Prepared at engine startup; a capture cannot ask for
+/// GPU timing detail. Prepared at engine startup; a capture cannot ask for
 /// more than the engine prepared.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GpuDetail {

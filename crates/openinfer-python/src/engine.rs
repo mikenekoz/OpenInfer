@@ -49,6 +49,13 @@ pub(crate) fn closed() -> PyErr {
 /// A host array: dtype, shape, bytes.
 pub(crate) type HostArray = (String, Vec<i64>, PyBackedBytes);
 
+/// What a stage is called with: an array, or rows of a value as (value, first, rows).
+#[derive(FromPyObject)]
+pub(crate) enum StageInput {
+    Host(HostArray),
+    Rows((u64, u32, u32)),
+}
+
 pub(crate) fn host_tensor((dtype, shape, bytes): HostArray) -> PyResult<HostTensor> {
     Ok(HostTensor { shape, dtype: dtype.parse().map_err(value_err)?, bytes: bytes.to_vec() })
 }
@@ -257,7 +264,7 @@ impl LocalEngine {
         report.set_item("bytes", self.report.load.bytes)?;
         report.set_item("unused", &self.report.load.unused)?;
         info.set_item("load_report", report)?;
-        let stats = engine.device().executor().stats();
+        let stats = engine.device().stats();
         info.set_item("graph_steps", stats.graph_steps)?;
         info.set_item("eager_steps", stats.eager_steps)?;
         let stats = engine.stats();

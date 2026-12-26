@@ -17,12 +17,18 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::graph::{Graph, TensorId};
+use crate::ops::AttrValue;
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GroupError {
     #[error("world_size must be at least 1")]
     EmptyWorld,
     #[error("communication group {name:?}: {message}")]
     Group { name: String, message: String },
+    /// Ranks that would wait for each other for good.
+    #[error("{0}")]
+    Order(String),
 }
 
 /// Every communication group of a job. Checked when made or deserialized, so a value is valid.
@@ -87,6 +93,11 @@ impl GroupTable {
         self.world_size
     }
 
+    /// Whether nobody talks to anybody.
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
     /// The lists `rank` is in, by group name in name order, each with the rank's position.
     /// Name order is the order every rank creates its communicators in.
     pub fn of_rank(&self, rank: u32) -> impl Iterator<Item = (&str, &[u32], u32)> {
@@ -97,13 +108,216 @@ impl GroupTable {
     }
 }
 
+/// Check that ranks which run `graphs` (by rank) together get to the end. A communicating call returns
+/// only when every rank of its list has made it, so the ranks must make their calls in a
+/// matching order; if not, they hang, and nothing says why. Plays the calls through.
+pub fn check_order(graphs: &[&Graph], table: &GroupTable) -> Result<(), GroupError> {
+    if graphs.len() != table.world_size() as usize {
+        return Err(GroupError::Order(format!("{} graphs for {} ranks", graphs.len(), table.world_size())));
+    }
+    let calls = |g: &Graph| -> Vec<usize> { (0..g.nodes().len()).filter(|&n| g.nodes()[n].comm.is_some()).collect() };
+    let calls: Vec<Vec<usize>> = graphs.iter().map(|g| calls(g)).collect();
+    let mut at = vec![0; graphs.len()];
+    let next = |at: &[usize], r: usize| calls[r].get(at[r]).copied();
+    let what = |at: &[usize], r: usize| match next(at, r) {
+        Some(n) => {
+            let group = graphs[r].nodes()[n].comm.as_deref().unwrap_or_default();
+            format!("rank {r} is at {} in group {group:?}", graphs[r].describe_node(n))
+        }
+        None => format!("rank {r} is done"),
+    };
+    loop {
+        let mut progress = false;
+        for r in 0..graphs.len() {
+            let Some(n) = next(&at, r) else { continue };
+            let group = graphs[r].nodes()[n].comm.as_deref().unwrap_or_default();
+            let Some((_, list, position)) = table.of_rank(r as u32).find(|g| g.0 == group) else {
+                let message = format!("{} uses it, but rank {r} is in no list of it", graphs[r].describe_node(n));
+                return Err(GroupError::Group { name: group.into(), message });
+            };
+            // the framework's own copies are between two ranks of the list, not all of it
+            if let Some((sends, peer)) = exchange(graphs[r], n) {
+                let Some(&o) = usize::try_from(peer).ok().and_then(|p| list.get(p)) else {
+                    return Err(GroupError::Order(format!("{}: there is no rank {peer} in the group", what(&at, r))));
+                };
+                let o = o as usize;
+                let Some(m) = next(&at, o) else { continue };
+                if graphs[o].nodes()[m].comm.as_deref() != Some(group)
+                    || exchange(graphs[o], m) != Some((!sends, i64::from(position)))
+                {
+                    continue;
+                }
+                let (from, to) = if sends { ((r, n), (o, m)) } else { ((o, m), (r, n)) };
+                let sent = tensors(graphs[from.0], &graphs[from.0].nodes()[from.1].inputs);
+                let taken = tensors(graphs[to.0], &graphs[to.0].nodes()[to.1].outputs);
+                if sent != taken {
+                    let (a, b) = (what(&at, from.0), what(&at, to.0));
+                    return Err(GroupError::Order(format!("{a}, {b}: one sends {sent:?}, the other takes {taken:?}")));
+                }
+                at[r] += 1;
+                at[o] += 1;
+                progress = true;
+                continue;
+            }
+            let here = |&o: &u32| {
+                next(&at, o as usize).filter(|&m| graphs[o as usize].nodes()[m].comm.as_deref() == Some(group))
+            };
+            let Some(heads) = list.iter().map(here).collect::<Option<Vec<usize>>>() else { continue };
+            for (&o, &m) in list.iter().zip(&heads) {
+                if let Some(why) = differ((graphs[r], n), (graphs[o as usize], m)) {
+                    let (a, b) = (what(&at, r), what(&at, o as usize));
+                    return Err(GroupError::Order(format!("{a}, {b}: {why}")));
+                }
+            }
+            list.iter().for_each(|&o| at[o as usize] += 1);
+            progress = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+    if (0..graphs.len()).all(|r| next(&at, r).is_none()) {
+        return Ok(());
+    }
+    let ranks: Vec<String> = (0..graphs.len()).map(|r| what(&at, r)).collect();
+    Err(GroupError::Order(format!("the ranks would wait for each other for good: {}", ranks.join("; "))))
+}
+
+/// Whether node `n` is one half of a copy from rank to rank, which the framework puts into graphs: if it
+/// sends, and to or from which position in the group.
+fn exchange(g: &Graph, n: usize) -> Option<(bool, i64)> {
+    let node = &g.nodes()[n];
+    let name = &g.ops()[node.op].name;
+    let sends = name.starts_with("oi.send.");
+    if !sends && !name.starts_with("oi.recv.") {
+        return None;
+    }
+    let peer = node.attrs.iter().find(|(k, _)| k == "peer")?;
+    match peer.1 {
+        AttrValue::Int(peer) => Some((sends, peer)),
+        _ => None,
+    }
+}
+
+/// The dtypes and shapes of tensors.
+fn tensors(g: &Graph, ids: &[TensorId]) -> Vec<String> {
+    let one = |&id: &TensorId| {
+        let t = &g.tensors()[id];
+        let shape: Vec<String> = t.shape.iter().map(|d| d.to_string()).collect();
+        format!("{} [{}]", t.dtype, shape.join(", "))
+    };
+    ids.iter().map(one).collect()
+}
+
+/// Why two calls cannot be one collective, as far as can be told without knowing the op.
+fn differ(a: (&Graph, usize), b: (&Graph, usize)) -> Option<String> {
+    let name = |(g, n): (&Graph, usize)| g.ops()[g.nodes()[n].op].name.clone();
+    if name(a) != name(b) {
+        return Some("they are different ops".into());
+    }
+    // a root may have more to give or to take than the others, on one side
+    let (x, y) = (&a.0.nodes()[a.1], &b.0.nodes()[b.1]);
+    let (xi, yi) = (tensors(a.0, &x.inputs), tensors(b.0, &y.inputs));
+    let (xo, yo) = (tensors(a.0, &x.outputs), tensors(b.0, &y.outputs));
+    (xi != yi && xo != yo).then(|| format!("one gives {xi:?}, the other {yi:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A graph that makes these calls: (op, group, width of the tensor).
+    fn calls(calls: &[(&str, &str, i64)]) -> Graph {
+        let ops = ["reduce", "gather"].map(
+            |n| json!({"name": n, "source": "x.cu", "inputs": ["f32"], "outputs": ["f32"], "attrs": [], "comm": true}),
+        );
+        let mut tensors = Vec::new();
+        let mut nodes = Vec::new();
+        for (i, (op, group, width)) in calls.iter().enumerate() {
+            tensors.push(
+                json!({"id": 2 * i, "kind": "input", "name": format!("x{i}"), "dtype": "f32", "shape": ["T", width]}),
+            );
+            tensors.push(json!({"id": 2 * i + 1, "kind": "activation", "dtype": "f32", "shape": ["T", width]}));
+            let op = usize::from(*op == "gather");
+            nodes.push(json!({"op": op, "inputs": [2 * i], "outputs": [2 * i + 1], "comm": group}));
+        }
+        let graph = json!({"version": 2, "ops": ops, "tensors": tensors, "nodes": nodes, "outputs": {}});
+        Graph::from_json(&graph.to_string()).unwrap()
+    }
+
+    #[test]
+    fn calls_must_meet() {
+        let table = groups(&[("tp", vec![vec![0, 1], vec![2, 3]]), ("cp", vec![vec![0, 2], vec![1, 3]])]);
+        let table = GroupTable::new(4, table).unwrap();
+        let check = |ranks: [&[(&str, &str, i64)]; 4]| {
+            let graphs = ranks.map(calls);
+            check_order(&graphs.each_ref(), &table).map_err(|e| e.to_string())
+        };
+        let both: &[_] = &[("reduce", "tp", 4), ("gather", "cp", 4), ("reduce", "tp", 8)];
+        assert_eq!(check([both; 4]), Ok(()));
+        // the lists of a group do not wait for each other
+        let one: &[_] = &[("reduce", "tp", 4)];
+        assert_eq!(check([one, one, &[], &[]]), Ok(()));
+
+        // 0 waits for 2 in cp, 2 for 3 in tp, 3 for 1 in cp, 1 for 0 in tp
+        let (tp_first, cp_first): (&[_], &[_]) =
+            (&[("reduce", "tp", 4), ("reduce", "cp", 4)], &[("reduce", "cp", 4), ("reduce", "tp", 4)]);
+        let e = check([cp_first, tp_first, tp_first, cp_first]).unwrap_err();
+        assert!(e.contains("wait for each other") && e.contains("rank 3 is at node 0 (reduce) in group \"cp\""), "{e}");
+        let e = check([both, &both[..2], both, both]).unwrap_err();
+        assert!(e.contains("rank 1 is done"), "{e}");
+
+        let e = check([one, &[("gather", "tp", 4)], &[], &[]]).unwrap_err();
+        assert!(e.contains("different ops"), "{e}");
+        let e = check([one, &[("reduce", "tp", 5)], &[], &[]]).unwrap_err();
+        assert!(e.contains("f32 [T, 4]") && e.contains("f32 [T, 5]"), "{e}");
+        let e = check([&[("reduce", "pp", 4)], &[], &[], &[]]).unwrap_err();
+        assert!(e.contains("\"pp\"") && e.contains("in no list"), "{e}");
+    }
+
     fn groups(entries: &[(&str, Vec<Vec<u32>>)]) -> BTreeMap<String, Vec<Vec<u32>>> {
         entries.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()
+    }
+
+    /// A graph of copies, as (sends, peer, width).
+    fn copies(copies: &[(bool, i64, i64)]) -> Graph {
+        let ops = json!([
+            {"name": "oi.send.f32", "source": "s.cu", "inputs": ["f32"], "outputs": ["f32"], "attrs": [["peer", "i32"]], "comm": true},
+            {"name": "oi.recv.f32", "source": "r.cu", "inputs": [], "outputs": ["f32"], "attrs": [["peer", "i32"]], "comm": true},
+        ]);
+        let (mut tensors, mut nodes) = (Vec::new(), Vec::new());
+        for (i, &(sends, peer, width)) in copies.iter().enumerate() {
+            let made = if sends { json!([1]) } else { json!(["T", width]) };
+            tensors.push(
+                json!({"id": 2 * i, "kind": "input", "name": format!("x{i}"), "dtype": "f32", "shape": ["T", width]}),
+            );
+            tensors.push(json!({"id": 2 * i + 1, "kind": "activation", "dtype": "f32", "shape": made}));
+            let inputs = if sends { vec![2 * i] } else { vec![] };
+            nodes.push(json!({"op": usize::from(!sends), "inputs": inputs, "outputs": [2 * i + 1], "attrs": {"peer": peer}, "comm": "oi.ranks"}));
+        }
+        let graph = json!({"version": 2, "ops": ops, "tensors": tensors, "nodes": nodes, "outputs": {}});
+        Graph::from_json(&graph.to_string()).unwrap()
+    }
+
+    #[test]
+    fn copies_must_meet() {
+        let table = GroupTable::new(3, groups(&[("oi.ranks", vec![vec![0, 1, 2]])])).unwrap();
+        let check = |ranks: [&[(bool, i64, i64)]; 3]| {
+            let graphs = ranks.map(copies);
+            check_order(&graphs.each_ref(), &table).map_err(|e| e.to_string())
+        };
+        // only the two ranks of a copy take part in it
+        check([&[(true, 1, 4), (false, 2, 8)], &[(false, 0, 4)], &[(true, 0, 8)]]).unwrap();
+        // both send first
+        let e = check([&[(true, 1, 4), (false, 1, 4)], &[(true, 0, 4), (false, 0, 4)], &[]]).unwrap_err();
+        assert!(e.contains("wait for each other"), "{e}");
+        let e = check([&[(true, 1, 4)], &[(false, 2, 4)], &[]]).unwrap_err();
+        assert!(e.contains("wait for each other"), "{e}");
+        let e = check([&[(true, 1, 4)], &[(false, 0, 5)], &[]]).unwrap_err();
+        assert!(e.contains("one sends [\"f32 [T, 4]\"], the other takes [\"f32 [T, 5]\"]"), "{e}");
+        let e = check([&[(true, 7, 4)], &[], &[]]).unwrap_err();
+        assert!(e.contains("no rank 7"), "{e}");
     }
 
     #[test]

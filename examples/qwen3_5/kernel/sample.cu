@@ -1,23 +1,19 @@
 // In-graph sampler (f32 logits): greedy, top-k, top-p, min-p, temperature, and raw logprobs.
 //
-// Inputs (enum In):
-//   0 logits         [B, V] f32   contiguous row-major logits
-//   1 temperature    [B]    f32   <= 0 (or top_k == 1) selects greedy
-//   2 top_p          [B]    f32   nucleus threshold in (0, 1); >= 1 disables
-//   3 top_k          [B]    i32   <= 0 or >= V disables; 1 selects greedy
-//   4 min_p          [B]    f32   relative to max weight; <= 0 disables
-//   5 seed           [B]    i64   bit pattern of u64 Philox4x32-10 key (lo32, hi32)
-//   6 seq_lens       [B]    i32   u32 Philox counter word c0 (c1=c2=c3=0)
-//   7 sample_indices [B]    i32   < 0 marks inactive row
-//   8 top_logprobs   [B]    i32   -1: none; 0: chosen only; k > 0: also top k raw logprobs (k <= N)
+// Per row of logits:
+//   temperature     <= 0 (or top_k == 1) selects greedy
+//   top_p           nucleus threshold in (0, 1); >= 1 disables
+//   top_k           <= 0 or >= V disables; 1 selects greedy
+//   min_p           relative to max weight; <= 0 disables
+//   seed            bit pattern of u64 Philox4x32-10 key (lo32, hi32)
+//   seq_lens        u32 Philox counter word c0 (c1=c2=c3=0)
+//   sample_indices  < 0 marks inactive row
+//   top_logprobs    -1: none; 0: chosen only; k > 0: also top k raw logprobs (k <= top_n)
 //
-// Outputs (enum Out):
-//   0 next_ids       [B]    i32   chosen token id (-1 if row has no finite/+inf logit; 0 if inactive)
-//   1 logprobs       [B]    f32   raw T=1 log-softmax of chosen token (0 if inactive/invalid/disabled)
-//   2 top_ids        [B, N] i32   top k raw logit ids (ties: ascending id), padded with -1
-//   3 top_values     [B, N] f32   corresponding raw logprobs, padded with 0
-//
-// Attrs: struct SampleAttrs { int32_t top_n; } (must match N = out[2].shape[1] = out[3].shape[1]).
+//   next_ids        chosen token id (-1 if row has no finite/+inf logit; 0 if inactive)
+//   logprobs        raw T=1 log-softmax of chosen token (0 if inactive/invalid/disabled)
+//   top_ids         top k raw logit ids (ties: ascending id), padded with -1
+//   top_values      corresponding raw logprobs, padded with 0
 //
 // Q.40 conversion (must match CPU reference):
 //   w_i in [0, 1] is computed in IEEE-754 double, then converted via exact power-of-two scaling
@@ -34,36 +30,15 @@
 #include <cstdint>
 #include <cstring>
 
+OI_OP("f32 logits[B, V], f32 temperature[B], f32 top_p[B], i32 top_k[B], f32 min_p[B], i64 seed[B], i32 seq_lens[B],"
+      "i32 sample_indices[B], i32 top_logprobs[B]"
+      " -> i32 next_ids[B], f32 logprobs[B], i32 top_ids[B, top_n], f32 top_values[B, top_n]")
+OI_ATTRS {
+    int32_t top_n;
+};
+
 namespace oi {
 namespace {
-
-// Input tensor slot indices matching the Python oi.register_op declaration.
-enum In : int32_t {
-    IN_LOGITS = 0,         // [B, V] f32
-    IN_TEMPERATURE = 1,    // [B] f32
-    IN_TOP_P = 2,          // [B] f32
-    IN_TOP_K = 3,          // [B] i32
-    IN_MIN_P = 4,          // [B] f32
-    IN_SEED = 5,           // [B] i64 (u64 bit pattern)
-    IN_SEQ_LENS = 6,       // [B] i32
-    IN_SAMPLE_INDICES = 7, // [B] i32 (< 0 = inactive)
-    IN_TOP_LOGPROBS = 8,   // [B] i32
-    IN_COUNT = 9
-};
-
-// Output tensor slot indices matching the Python oi.register_op declaration.
-enum Out : int32_t {
-    OUT_NEXT_IDS = 0,   // [B] i32
-    OUT_LOGPROBS = 1,   // [B] f32
-    OUT_TOP_IDS = 2,    // [B, N] i32
-    OUT_TOP_VALUES = 3, // [B, N] f32
-    OUT_COUNT = 4
-};
-
-// Kernel attribute payload layout (natural C alignment, no header).
-struct SampleAttrs {
-    int32_t top_n; // number of columns N in top_ids and top_values (>= 0)
-};
 
 constexpr int32_t kThreads = 512;
 constexpr int32_t kWarps = kThreads >> 5;
@@ -1655,86 +1630,20 @@ __global__ __launch_bounds__(kThreads) void sample_kernel(
     }
 }
 
-// Host entry validation and single-block-per-row kernel launch (CUDA Graph capture safe).
-int32_t run_sample(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
-                   int32_t n_out, const void* attrs, size_t attrs_len, void*, size_t,
-                   void* stream) {
-    if (n_in != IN_COUNT || n_out != OUT_COUNT) return OI_ERR_INVALID_ARG;
-    if (attrs == nullptr || attrs_len != sizeof(SampleAttrs)) return OI_ERR_INVALID_ARG;
-
-    SampleAttrs a{};
-    std::memcpy(&a, attrs, sizeof(a));
-    if (a.top_n < 0) return OI_ERR_INVALID_ARG;
-
-    if (in[IN_LOGITS].dtype != OI_DTYPE_F32 ||
-        in[IN_TEMPERATURE].dtype != OI_DTYPE_F32 ||
-        in[IN_TOP_P].dtype != OI_DTYPE_F32 ||
-        in[IN_TOP_K].dtype != OI_DTYPE_I32 ||
-        in[IN_MIN_P].dtype != OI_DTYPE_F32 ||
-        in[IN_SEED].dtype != OI_DTYPE_I64 ||
-        in[IN_SEQ_LENS].dtype != OI_DTYPE_I32 ||
-        in[IN_SAMPLE_INDICES].dtype != OI_DTYPE_I32 ||
-        in[IN_TOP_LOGPROBS].dtype != OI_DTYPE_I32) {
-        return OI_ERR_INVALID_ARG;
-    }
-
-    if (out[OUT_NEXT_IDS].dtype != OI_DTYPE_I32 ||
-        out[OUT_LOGPROBS].dtype != OI_DTYPE_F32 ||
-        out[OUT_TOP_IDS].dtype != OI_DTYPE_I32 ||
-        out[OUT_TOP_VALUES].dtype != OI_DTYPE_F32) {
-        return OI_ERR_INVALID_ARG;
-    }
-
-    const oi_tensor_t& logits = in[IN_LOGITS];
-    if (logits.ndim != 2 || !is_contiguous(logits)) return OI_ERR_INVALID_ARG;
-    const int64_t B = logits.shape[0];
-    const int64_t V = logits.shape[1];
-    if (B < 0 || B > INT32_MAX) return OI_ERR_INVALID_ARG;
-
-    for (int32_t i = 1; i < IN_COUNT; ++i) {
-        if (in[i].ndim != 1 || in[i].shape[0] != B || !is_contiguous(in[i])) {
-            return OI_ERR_INVALID_ARG;
-        }
-    }
-    for (int32_t i = 0; i < 2; ++i) {
-        if (out[i].ndim != 1 || out[i].shape[0] != B || !is_contiguous(out[i])) {
-            return OI_ERR_INVALID_ARG;
-        }
-    }
-    for (int32_t i = 2; i < OUT_COUNT; ++i) {
-        if (out[i].ndim != 2 || out[i].shape[0] != B || out[i].shape[1] != a.top_n ||
-            !is_contiguous(out[i])) {
-            return OI_ERR_INVALID_ARG;
-        }
-    }
-
-    if (B == 0) return OI_OK;
-    if (V <= 0 || V > INT32_MAX) return OI_ERR_INVALID_ARG;
-
-    sample_kernel<<<static_cast<unsigned>(B), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const float*>(in[IN_LOGITS].data),
-        static_cast<const float*>(in[IN_TEMPERATURE].data),
-        static_cast<const float*>(in[IN_TOP_P].data),
-        static_cast<const int32_t*>(in[IN_TOP_K].data),
-        static_cast<const float*>(in[IN_MIN_P].data),
-        static_cast<const int64_t*>(in[IN_SEED].data),
-        static_cast<const int32_t*>(in[IN_SEQ_LENS].data),
-        static_cast<const int32_t*>(in[IN_SAMPLE_INDICES].data),
-        static_cast<const int32_t*>(in[IN_TOP_LOGPROBS].data),
-        static_cast<int32_t*>(out[OUT_NEXT_IDS].data),
-        static_cast<float*>(out[OUT_LOGPROBS].data),
-        static_cast<int32_t*>(out[OUT_TOP_IDS].data),
-        static_cast<float*>(out[OUT_TOP_VALUES].data),
-        static_cast<int32_t>(V),
-        a.top_n);
-    return launch_status();
-}
-
 }  // namespace
 }  // namespace oi
 
-OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t* in, int32_t n_in,
-                         oi_tensor_t* out, int32_t n_out, const void* attrs, size_t attrs_len,
-                         void* ws, size_t ws_bytes, void* stream) {
-    return oi::run_sample(ctx, in, n_in, out, n_out, attrs, attrs_len, ws, ws_bytes, stream);
+OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi_tensor_t* out, int32_t,
+                         const void* attrs, size_t, void*, size_t, void* stream) {
+    using namespace oi;
+    const int64_t rows = in[0].shape[0], vocab = in[0].shape[1];
+    if (rows == 0) return OI_OK;
+    if (vocab == 0 || vocab > INT32_MAX) return OI_ERR_INVALID_ARG;
+    // one block per row
+    sample_kernel<<<static_cast<unsigned>(rows), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        data<float>(in[0]), data<float>(in[1]), data<float>(in[2]), data<int32_t>(in[3]), data<float>(in[4]),
+        data<int64_t>(in[5]), data<int32_t>(in[6]), data<int32_t>(in[7]), data<int32_t>(in[8]), data<int32_t>(out[0]),
+        data<float>(out[1]), data<int32_t>(out[2]), data<float>(out[3]), static_cast<int32_t>(vocab),
+        static_cast<const oi_attrs*>(attrs)->top_n);
+    return launch_status();
 }

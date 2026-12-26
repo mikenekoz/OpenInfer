@@ -1,5 +1,5 @@
 //! The capture file: Chrome trace JSON (Trace Event Format), written as records arrive, kept
-//! within a byte budget and laid out for Perfetto (docs/design.md 7.8).
+//! within a byte budget and laid out for Perfetto.
 //!
 //! ```text
 //! {"traceEvents":[

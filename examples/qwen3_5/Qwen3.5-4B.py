@@ -1,35 +1,58 @@
-"""Qwen3.5-4B on OpenInfer: this file serves this model only.
+"""Qwen3.5-4B on OpenInfer: text, images and videos.
 
-    python Qwen3.5-4B.py CHECKPOINT [PORT]
+    python Qwen3.5-4B.py CHECKPOINT [--port 8000] [--gpus 0,1] [--vision-gpu 2]
 
-Serves an OpenAI-compatible HTTP API (needs nvcc and a GPU). Refuses any other checkpoint.
+Serves an OpenAI-compatible HTTP API; images come as `image_url` parts and videos as `video_url` parts,
+both with `data:` URLs. Needs nvcc and a GPU; for images the package pillow, for videos also av.
+
+By default the vision encoder shares GPU 0 with the text model, and while it encodes an image the
+others' tokens wait. `--vision-gpu` gives it a GPU of its own: then they do not. With several `--gpus`
+the text model's layers are split over them (tensor parallelism).
 """
 
-import sys
+import argparse
+import dataclasses
 
 import openinfer as oi
-from qwen3_5 import Config, trace
+import qwen3_5
+import vision
 
-NAME = "Qwen/Qwen3.5-4B"
-CONFIG = Config(
-    hidden=2560, intermediate=9216, vocab=248320, layers=32, full_attention_interval=4, eps=1e-6,
-    heads=16, kv_heads=4, head_dim=256, rope_theta=1e7, rotary_dim=64, mrope_section=(11, 11, 10),
-    mrope_interleaved=True, k_heads=16, v_heads=32, k_head_dim=128, v_head_dim=128, conv_kernel=4,
-    tie_embeddings=True, experts=0,
-)
+MAX_ITEMS = 2048  # tokens an image or a video can take; larger ones are scaled down (to about 1450 x 1450)
+VISION = dataclasses.replace(vision.VisionConfig(), max_pixels=MAX_ITEMS * 32 * 32,
+                             video_max_pixels=MAX_ITEMS * 2 * 32 * 32)
+
+
+def run(p, req):
+    if not req.media:
+        return p.lm.generate(req.tokens)
+    x, position_offset = p.prepare(req.tokens, req.media)
+    media = [p.vision(**call.inputs).at(call.first) for call in x.calls]
+    return p.lm.generate(x.tokens, media=media, is_media=x.is_media, position_offset=position_offset)
+
 
 if __name__ == "__main__":
-    ckpt = sys.argv[1]
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else 8000
-    if Config.from_checkpoint(ckpt) != CONFIG:
-        sys.exit(f"{ckpt} is not a {NAME} checkpoint")
-    # ~8.8 GiB of weights; a Gated DeltaNet state unit is ~49 MiB: 48 of them, the rest of 13 GiB
-    # for KV pages
-    oi.Engine(
-        trace(CONFIG, max_blocks=256), ckpt, memory=13 << 30, max_seq_len=4096, max_rows=16,
-        # state checkpoints for prefix caching: a tuning point (docs/state-checkpoints.md)
-        kv=oi.KVManager(state_units=48, checkpoints=oi.StateCheckpoints(per_request=2, spacing=256)),
-    ).serve(
-        port=port, served_model_name=NAME,
+    ap = argparse.ArgumentParser()
+    ap.add_argument("checkpoint")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--gpus", type=lambda s: [int(g) for g in s.split(",")], default=[0], help="of the text model")
+    ap.add_argument("--memory-gb", type=float, default=11.5, help="for the text model, on each of its GPUs")
+    ap.add_argument("--vision-gpu", type=int, help="of the vision encoder (default: the text model's first)")
+    a = ap.parse_args()
+    n, apart = len(a.gpus), a.vision_gpu is not None
+
+    prepare = vision.preparation(VISION, oi.Tokenizer(a.checkpoint), fps=2, min_frames=4, max_frames=64)
+    text = qwen3_5.Config.from_checkpoint(a.checkpoint)
+    stage = oi.Stage(vision.trace(VISION), a.checkpoint, memory=3 << 29, max_items=MAX_ITEMS,
+                     ranks=[[n]] if apart else [[0]])
+    lm = oi.Engine(
+        lambda groups: qwen3_5.trace(text, max_blocks=256, media=True, tp=groups["tp"]), a.checkpoint,
+        ranks=[list(range(n))], groups={"tp": n}, memory=int(a.memory_gb * (1 << 30)), max_seq_len=4096, max_rows=16,
+        # an image's tokens hold up the others' for as long as a step takes: about 80 ms for 256 (RTX 5060 Ti)
+        max_tokens=256,
+        kv=oi.KVManager(state_units=32, checkpoints=oi.StateCheckpoints(per_request=2, spacing=256)))
+    raise SystemExit(oi.serve(
+        run, prepare=oi.host(prepare, workers=2), vision=stage, lm=lm,
+        devices=[*a.gpus, a.vision_gpu] if apart else a.gpus,
+        port=a.port, served_model_name="Qwen/Qwen3.5-4B",
         sampling_defaults={"temperature": 0.6, "top_p": 0.95, "top_k": 20},
-    )
+    ))

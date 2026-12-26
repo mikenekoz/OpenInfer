@@ -1,4 +1,4 @@
-//! OpenInfer's OpenAI-compatible server (docs/design.md 7.9).
+//! OpenInfer's OpenAI-compatible server.
 //!
 //! - [`tokenizer`]: the model's tokenizer, EOS ids, token bytes, incremental detokenization.
 //! - [`template`]: the checkpoint's chat template, rendered like HuggingFace's `apply_chat_template`.

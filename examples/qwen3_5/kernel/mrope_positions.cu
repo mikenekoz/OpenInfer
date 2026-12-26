@@ -1,7 +1,7 @@
-// mrope_positions (i32): positions on the three rotary axes
-//   inputs: positions [T], offset [3, T]
-//   outputs: y [3, T] = positions + offset (may alias offset)
+// Positions on the three rotary axes: y = positions + offset
 #include "common.cuh"
+
+OI_OP("i32 positions[N], i32 offset[3, N] -> i32 y[3, N] over offset")
 
 namespace oi {
 namespace {
@@ -17,18 +17,13 @@ __global__ void mrope_positions_kernel(const int32_t* __restrict__ positions, co
 }  // namespace
 }  // namespace oi
 
-OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t n_in, oi_tensor_t* out,
-                         int32_t n_out, const void*, size_t, void*, size_t, void* stream) {
+OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi_tensor_t* out, int32_t,
+                         const void*, size_t, void*, size_t, void* stream) {
     using namespace oi;
-    if (n_in != 2 || n_out != 1 || !dtypes_are(in, 2, OI_DTYPE_I32) || out[0].dtype != OI_DTYPE_I32 ||
-        in[0].ndim != 1 || in[1].ndim != 2 || in[1].shape[0] != 3 || in[1].shape[1] != in[0].shape[0] ||
-        !same_shape(in[1], out[0]) || !is_contiguous(in[0]) || !is_contiguous(in[1]) || !is_contiguous(out[0]))
-        return OI_ERR_INVALID_ARG;
-    const int64_t t = in[0].shape[0];
-    if (t == 0) return OI_OK;
-    mrope_positions_kernel<<<static_cast<unsigned>((3 * t + kThreads - 1) / kThreads), kThreads, 0,
+    const int64_t n = in[0].shape[0];
+    if (n == 0) return OI_OK;
+    mrope_positions_kernel<<<static_cast<unsigned>((3 * n + kThreads - 1) / kThreads), kThreads, 0,
                              static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const int32_t*>(in[0].data), static_cast<const int32_t*>(in[1].data),
-        static_cast<int32_t*>(out[0].data), t);
+        data<int32_t>(in[0]), data<int32_t>(in[1]), data<int32_t>(out[0]), n);
     return launch_status();
 }

@@ -29,7 +29,7 @@ my-model/
 `pip install openinfer` 之后 `python abc.py` 即开始推理：
 
 - **abc.py 只做选择和配置**：并行方式、KV 管理、调度、采样等都从框架内置的组件里选，填参数；不在 abc.py 里写策略。新策略是 Rust 组件，走源码级扩展（第 4 节）。
-- **算子由框架编译**：`register_op` 指向算子的源文件，框架调用 nvcc 编译（见第 5 节、7.11），用户不写构建文件，也不写注册代码。
+- **算子由框架编译**：`oi.op` 指向算子的源文件，框架调用 nvcc 编译（见第 5 节、7.11），用户不写构建文件，也不写注册代码。
 - **多卡由 abc.py 进程拉起**：abc.py 进程是主控，拉起各 rank 进程；abc.py 退出时通知所有 rank 进程退出（见 3.2）。
 - **一个部署可以有多个计算**（编码器、文本模型、预处理），由用户决定各放在哪些 rank、数据怎么流，框架只管理资源：`oi.serve(run, ...)`，见 [stages.md](stages.md)。
 - **目前只做单机**：一台机器上的多卡。多机以后再扩展，仍由一个 abc.py 指挥整个集群（单控制器，见 7.12）；内核原语不区分单机和多机。
@@ -273,7 +273,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> { openinfer_python::init_modul
 - **框架不测试算子**。算子的精度由写算子的人自己对，比如和 HF 逐层比较（`examples/qwen3_5/compare_hf.py`）。仓库里的测试只测框架：编译与缓存、执行器、录图、缓存池、调度、服务；GPU 上的框架测试（`tests/framework_gpu.rs`）借用示例算子，只是拿它们当用户算子的替身。早期的算子测试已经删除，下文提到它们的地方是当时的记录。
 - 多卡时通信仍是单独的算子（7.1），所以层内需要通信的地方要断开。
 
-例子是 `examples/qwen3/Qwen3-0.6B.py`。`examples/qwen3_5/` 早于这条约定，仍是小算子拼成的。
+例子是 `examples/qwen3_5/`：一层是两个算子，注意力（或 Gated DeltaNet）一个，MLP 一个，各自带上前面的 norm 和后面的残差加法。
 
 **一个源文件就是一个算子**。框架用 nvcc 单独编译这个文件，得到一个 `.so`，加载后得到这一个算子。没有算子包、没有条目表，也不需要构建文件或注册代码。
 
@@ -297,26 +297,25 @@ OI_EXPORT int32_t oi_init(const oi_init_args_t* args, void** op_state);   // 每
 OI_EXPORT void    oi_destroy(void* op_state);
 ```
 
+声明也写在源文件里，Python 只写文件名：
+
+```cpp
+OI_OP("T x[..., H], T w[H] -> T y[..., H]")
+OI_ATTRS { float eps; int32_t weight_offset_one; };
+```
+
 ```python
-rmsnorm = oi.register_op(
-    "rmsnorm_bf16",                    # 只是标签，用于报错和追踪
-    source  = "kernel/rmsnorm.cu",     # 相对于 abc.py 所在目录
-    inputs  = [oi.bf16, oi.bf16], outputs = [oi.bf16],
-    attrs   = oi.Attrs(eps=oi.f32, weight_offset_one=oi.i32),
-)
-add = oi.register_op("add_bf16", source="kernel/add.cu",
-                     inputs=[oi.bf16, oi.bf16], outputs=[oi.bf16],
-                     inplace={0: 0})    # 输出 0 可以写在输入 0 上（见 7.3）
+rmsnorm = oi.op("kernel/rmsnorm.cu")   # 相对于 abc.py 所在目录
 ```
 
 - **函数名固定**：每个算子都导出 `oi_run` / `oi_workspace` / `oi_init` / `oi_destroy`，每个 `.so` 单独以 `RTLD_LOCAL` 加载，不会冲突。`oi_abi_version()` 由头文件定义，加载时检查，不兼容就拒绝加载并给出明确报错。
-- **Python 侧的声明是唯一依据**：名字、源文件、各输入输出的 dtype、attrs 的结构都由 `register_op` 给出。名字只是标签，框架不检查它和代码是否一致（写着 gelu、实际是 relu，是作者自己的错）。同一个源文件可以用不同名字注册多次，比如一个文件按运行时 dtype 分派，分别注册成 `rmsnorm_bf16`、`rmsnorm_f16`；它们共用一个编译结果。
+- **源文件里的 `OI_OP` 是唯一依据**：类型、形状、哪些输出可以写在输入上、哪些是缓存，都写在这一行（语法见 `python/openinfer/ops.py` 开头）。框架读的是源码文本，不需要编译，所以没有 GPU 也能录图。录图时按符号形状检查每次调用，输出形状由它推出；`oi_run` 不再重复检查，只保留声明表达不了的约束（如头维度的上限）。算子的名字取自文件名和类型，如 `rmsnorm_bf16`，用于报错和追踪。
 - **算子是纯计算**：不分配显存、不创建 stream。workspace 由显存规划器统一分配；需要多 rank 协调的资源（通信器）由框架创建，经 `oi_context_t` 传入。只属于本机一张卡的库句柄（如 cuBLASLt handle）由算子自己在 `oi_init` 里按设备共享一份（引用计数，`oi_destroy` 归还），框架核心因此不链接这些库。
-- **链接库**：`register_op(..., link=["cublasLt"])` 声明算子要链接的库（只允许库名字符），计入编译缓存的 key。通信库不写在这里：声明了 `comm=True` 的算子由框架链接当前设备的通信库（7.12）。
+- **链接库**：`OI_OP("...", "link cublasLt")` 声明算子要链接的库（只允许库名字符），计入编译缓存的 key。通信库不写在这里：声明了 `"comm"` 的算子由框架链接当前设备的通信库（7.12）。
 - **可选的 `oi_prepare`**：`int32_t oi_prepare(const oi_context_t*, const oi_tensor_t* inputs, int32_t n, const oi_tensor_t* outputs, int32_t m, const void* attrs, size_t len, size_t workspace_bytes)` 只给张量描述（形状、步长、dtype，不读写数据）。执行器在捕获每个 CUDA Graph 桶之前，对每个节点按该桶的形状调用一次，让算子在捕获之外做主机端的准备（如 GEMM 选算法并缓存）；eager 执行的形状由算子在 `oi_run` 里自己准备。不能拿真实数据做预热：图里有写缓存的算子，输入区的旧数据会写坏缓存。
 - **C 结构体**：首字段都是 `struct_size`，新字段只能追加在末尾（`oi_tensor_t` 例外：它在热路径上按数组传递，保持紧凑）。
-- **attrs**：按声明的字段顺序、C 结构体的自然对齐规则打包（标量 `i32/i64/u32/f32/f64/bool` 与定长数组）；没有 `struct_size` 头，算子应检查 `attrs_len == sizeof(结构体)`。
-- **校验**：构建执行计划时检查张量个数与 dtype 符合声明；**形状不做校验**。
+- **attrs**：按声明的字段顺序、C 结构体的自然对齐规则打包（标量 `i32/i64/u32/f32/f64/bool` 与定长数组）；没有 `struct_size` 头：两边读的是同一份 `OI_ATTRS`。
+- **校验**：形状、类型、是否连续在录图时按 `OI_OP` 检查；构建执行计划时再检查一次张量个数与 dtype。
 - **CUDA Graph 约束**：`oi_run` 只能往传入的 stream 上提交工作（不同步、不分配、不做同步拷贝），以便被捕获；每步都会变的值（序列长度、块表、位置等）必须放在显存张量里，形状和 attrs 会被固定进 graph。
 
 ---
@@ -395,7 +394,7 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 ```
 
 - **形状符号由框架定义**：`T`（本步 token 数）、`B`（本步序列数）、`P`（Stage 本批的条目数，含义由用户定，见 [stages.md](stages.md)），执行器每步绑定。模型不声明自己的符号；其余维度都是常数。维度表达式支持 `+ - * //` 和括号。
-- **图的内容**：算子声明表（来自 `register_op`）、张量表（输入 / 权重 / 激活 / 视图 / 缓存，缓存见 7.4.4）、节点表、具名输出。一个模型可以导出多张图（文本步、视觉编码器）。
+- **图的内容**：算子声明表（来自各源文件的 `OI_OP`）、张量表（输入 / 权重 / 激活 / 视图 / 缓存，缓存见 7.4.4）、节点表、具名输出。一个模型可以导出多张图（文本步、视觉编码器）。
 - **激活是 SSA**：每个激活张量只被一个节点写一次；只有用到的权重进入图。
 - **视图**：`view`（只用于连续张量）、`slice` 与 `unflatten`（把步长为 1 的最后一维拆成多维，可用于按行跨步的张量，如 `[T, 8192]` 切出的 `[T, 2048]` 拆成 `[T, 16, 128]`）由框架处理，不需要算子；视图总是指向根张量（偏移 + 步长），目前只读，不能作为算子输出。越界在绑定形状时检查。算子在注释里写明接受哪些布局（如“最后一维连续、行可跨步”），在 `oi_run` 里检查。
 - **两层校验**：Python 侧在调用时就检查输入个数、dtype、attrs；Rust 侧解析 JSON 时再完整校验一遍（id 顺序、名字唯一、先写后读、dtype 与声明一致、attrs 能打包等），所以手写或改过的 JSON 也安全。
@@ -409,12 +408,12 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
   - `rope`：只转每个头的前 `rotary_dim` 维（Qwen3.5：64 / 256），NeoX 式 `rotate_half`，频率与 cos/sin 在 f32 里现算（HF 先把 cos/sin 转成 bf16，这点差异由容差覆盖）；位置接受 `[T]`，也接受以后视觉用的 `[3, T]`（按 `mrope_section` 与 interleaved 规则选轴）；原地写回 q、k。
   - `sigmoid_mul`：全注意力的输出门 `o · sigmoid(gate)`，原地。
   - `rmsnorm_gated`：线性注意力的输出 `rmsnorm(o, w) · silu(z)`，`w` 是普通的乘数（不是 `1 + w`，f32）；照 HF 的顺序：f32 里归一化，转回 bf16，乘 `w`，乘 `silu(z)`，转 bf16。
-- **全注意力层**：`input_layernorm` → `q`、`gate`、`k`、`v` 四个 GEMM（`q_proj` 用配方按头拆成 query 与 gate 两个权重）→ q / k 各自按头 `rmsnorm`（`1 + w`）→ `rope` → `kv_write` → `paged_attention`（scale = 1/16）→ `sigmoid_mul` → `o_proj` → 加残差。
-- **线性注意力层（Gated DeltaNet）**：`input_layernorm` → `in_proj_qkv`（checkpoint 里就是 q 2048 | k 2048 | v 4096）、`z`、`a`、`b` 四个 GEMM → `gdn_conv`（silu）→ `unflatten` 出按行跨步的 q `[T,16,128]`、k、v `[T,32,128]` → `gdn_gates`（`dt_bias` 由配方转成 f32）→ `gated_delta_rule`（`l2norm_qk`，scale = 1/√128；第 h 个 value 头用第 h/2 个 key 头）→ `rmsnorm_gated` → `out_proj` → 加残差。缓存：一个 state 组，每层 `conv [3, 8192] bf16` 与 `ssm [32, 128, 128] f32`，24 层一份约 49 MiB。
-- **MLP**：`gate+up` 由配方拼成 `[18432, 2560]`，一个 GEMM 后接 `silu_mul`，再 `down_proj`。
-- **lm_head**：与 embedding 共用同一个 `Parameter`；`gather_rows` 先挑出采样的行，再 final norm，再乘 embedding 的转置，logits 用 **f32**（248320 个候选在 20 附近 bf16 的间隔是 0.125，容易并列；采样也要 f32）。
-- **为 M1 的 TP 留好结构**：模型里用 `ColumnLinear(in, parts=[...])` 与 `RowLinear(...)`，每个 part 记下自己的配方、按头还是按通道切；M0 下就是一个本地 GEMM。M1 只改这两个模块：每个 part 各自切片再拼接，`RowLinear` 在加残差之前 allreduce。`conv1d.weight` 与 `in_proj_qkv` 按 q / k / v 三段同步切；KV 头只有 4 个，TP 大于 4 时要复制。各种 norm 的权重整份复制。
-- **融合推迟到 M1**：add + rmsnorm、qk_norm + rope + kv_write、更大的投影拼接，都等有了时间线再定。M1 的大头是把逐 token 的 DeltaNet 换成分块算法（2026-12-25 完成）、注意力换成 FlashAttention 式实现。
+- **全注意力层**（`full_attention.cu`）：norm → 一次矩阵乘法得到 q、gate、k、v（权重 `proj` 由配方拼成一个，`q_proj` 本来就是每个头的 query 接着 gate）→ q / k 的 norm、rope，k / v 写进缓存 → 分页注意力 → 乘 sigmoid 门 → `o_proj`，收尾时加残差。
+- **线性注意力层**（`gated_delta_net.cu`）：norm → 一次矩阵乘法得到 q 2048 | k 2048 | v 4096 | z 4096 | a 32 | b 32 → 带状态的因果卷积（silu）→ 门控 delta 规则（q、k 做 l2norm，scale = 1/√128；第 h 个 value 头用第 h/2 个 key 头；`g = -exp(A_log)·softplus(a + dt_bias)`，`beta = sigmoid(b)`）→ norm 乘 silu(z) → `out_proj`，收尾时加残差。缓存：一个 state 组，每层 `conv [3, 8192] bf16` 与 `state [32, 128, 128] f32`，24 层一份约 49 MiB。
+- **MLP**（`mlp.cu`）：norm → `gate+up` 由配方拼成 `[18432, 2560]`，一次矩阵乘法 → `silu(gate) * up` → `down_proj`，收尾时加残差。
+- **lm_head**（`head.cu`）：与 embedding 共用同一个 `Parameter`；先挑出采样的行，再 final norm，再乘 embedding 的转置，logits 用 **f32**（248320 个候选在 20 附近 bf16 的间隔是 0.125，容易并列；采样也要 f32）。
+- **多卡（TP）**：每张卡取权重里属于自己的头或通道（`qwen3_5.py` 的 `part`），q / k / v 各段分别切再拼。每个算子算出自己那一份 y，由 0 号卡加上残差（参数 `residual`），然后 `oi.all_reduce` 求和。KV 头只有 4 个，TP 大于 4 时要复制。各种 norm 的权重整份复制。
+- **矩阵乘法是手写的**（`gemm.cuh`，张量核）：不链接 cuBLASLt，编译更稳定，也不用为每种形状预先挑算法。每个元素全程用 f32 累加、只舍入一次，次序只取决于这一行，所以结果和批大小无关；cuBLASLt 在 65 到 256 行时会分几趟算，每趟都舍入到 bf16。
 - **与 HF 对齐**：
   - GPU 机器上另建 uv 环境装 torch 与 transformers（固定 5.27.0）。16 GB 放不下两份模型：HF 跑完把中间结果与 logits 写盘再退出，OpenInfer 读入比对。
   - 模型带调试开关，把指定层的输出作为额外的具名输出导出；Python 侧有最小的同步引擎 `oi.Engine(...).start()`（加载图、配方、checkpoint，提交 token、执行一步，返回 token 与调试输出）。
@@ -447,7 +446,7 @@ g.validate(); g.shapes(T=5); g.resolve_ops()
 | `moe_combine` | `y_sorted`, `inv`, `weights` → `out [T,H]` | 每个 token 按 k = 0..7 的固定顺序在 f32 里累加，最后转 bf16；无原子操作 |
 | `shared_gate_mul` | `shared [T,H]`, `h [T,H]`, `w_gate [1,H]` → `sigmoid(h·w_gate) × shared` | 融合点积与缩放，避开 N=1 的 GEMM 与广播 |
 
-共享专家的主干用现有的 `ColumnLinear(gate, up) → silu_mul → RowLinear(down)`，最后与路由专家的输出相加。不融合成一个大的 `moe_ffn`：dispatch 与 combine 是 M1 接入专家并行通信的边界，分开也便于逐步对齐。
+共享专家的主干和 `mlp.cu` 相同，最后与路由专家的输出相加。不融合成一个大的 `moe_ffn`：dispatch 与 combine 是接入专家并行通信的边界，分开也便于逐步对齐。
 
 **`moe_gemm` 自己写**，不用 cuBLAS / cuBLASLt / CUTLASS：cuBLAS 的分组接口要在主机上给出每组大小；cuBLASLt 的设备端分组布局不支持 sm_120；CUTLASS 的新版本依赖 wgmma / tcgen05，sm_120 都没有。这张卡上 MoE GEMM 从 T = 1 到 T = 2048 都受显存带宽限制（T = 2048 时每个专家平均 64 行，低于算力拐点约 140 行），要做到的是"每个命中专家的权重只读一次、读得连续"。
 - 指令：`mma.sync.m16n8k16` bf16、f32 累加，配合 `cp.async` 与 `ldmatrix`；权重直接用 checkpoint 的 `[E,N,K]` 布局（每个专家是行主序 `[N,K]`），不重排。
@@ -533,7 +532,7 @@ self.norm = oi.Parameter([2560], oi.bf16, name="model.language_model.norm.weight
   - **大小上界**：每个符号的取值范围是 `[1, 最大值]`（最大值来自 abc.py 的配置，如 max_batched_tokens），每个维度用区间运算求上界（`Graph::max_shapes`）。不能直接代入各符号的最大值：`T - B` 代入得 `T_max - B_max`，但 B = 1 的步需要 `T_max - 1`。执行器每步绑定形状后再用 `ActivationPlan::check` 兜底检查。
   - **存活区间**：时刻 0 在第一个节点之前，节点 i 在时刻 i+1，n+1 在最后一个节点之后。激活从写它的节点活到最后一个读它的节点（读它的视图也算），图的输出活到 n+1；workspace 只在所属节点那一刻存活。
   - **布局**：按大小降序贪心，每个放进与它存活区间重叠的已放置 buffer 之间最小的够用空隙（best fit），否则放在最后；256 字节对齐。同时给出下界（任一时刻同时存活字节数的最大值），用来衡量布局的浪费。
-  - **原地算子**：`register_op(inplace={输出: 输入})` 声明 kernel 在该输出与该输入是同一块显存时也能算对（两者不同时也必须能算对）。规划器在输入之后没人再读、输入是激活（不是权重、图的输入或视图）、且这个节点的其他输入不指向同一块显存时，让两者共用槽位（并查集合并，区间取并、大小取最大）；否则各占一块，结果相同。图仍是 SSA，对模型代码来说张量不可变。
+  - **原地算子**：`OI_OP("T a[N], T b[N] -> T c[N] over a")` 声明 kernel 在该输出与该输入是同一块显存时也能算对（两者不同时也必须能算对）。规划器在输入之后没人再读、输入是激活（不是权重、图的输入或视图）、且这个节点的其他输入不指向同一块显存时，让两者共用槽位（并查集合并，区间取并、大小取最大）；否则各占一块，结果相同。图仍是 SSA，对模型代码来说张量不可变。
   - **多张图共用**：在同一条 stream 上串行执行的图（文本步、视觉编码器）各自从偏移 0 规划，激活区取最大值（`shared_size`）。Stage 的输出要跨步保留，放在它自己的按块管理的池里（`values.rs`，[stages.md](stages.md) 4.1）。
   - `Graph.memory_plan(T=, B=, P=)` 在 Python 里查看规划结果（不含 workspace）。
 - **输入区**：图的输入（token id、位置、块表……）不进激活区。主机侧的暂存区有 K 个 slot，第 s 步用 `s % K` 号 slot，每个 slot 配一个 event，slot 只在它的步结束后复用（同图形学的 frames in flight），K 默认为 2。设备侧的输入区只有一份：所有拷贝和计算在同一条 stream 上，第 k+1 步拷入设备输入区的操作排在第 k 步的 kernel 之后，不会覆盖；这样输入地址固定，每个 CUDA Graph 桶只需录一个图。以后如果用单独的拷贝 stream 让拷贝与计算重叠，再改为设备侧 K 份。由执行器管理。
@@ -691,12 +690,12 @@ class Attention(oi.Module):
     def __init__(self, kv):
         self.cache = kv.entry(k=oi.CachePart([16, 4, 256], oi.bf16), v=oi.CachePart([16, 4, 256], oi.bf16))
     def forward(self, x, ...):
-        kv_write(k, v, slots, out=[self.cache.k, self.cache.v])          # register_op(..., writes=[0, 1])
+        kv_write(k, v, slots, out=[self.cache.k, self.cache.v])          # OI_OP("... -> cache T k_cache[S, H, D], cache T v_cache[S, H, D]")
         return paged_attention(q, self.cache.k, self.cache.v, ...)       # read-only: an ordinary input
 ```
 
 - 条目名默认取它在被 trace 的模块树里的属性路径（如 `layers.3.cache`），与 `Parameter` 相同；每次 trace 时重新计算、不写回条目，所以同一层单独 trace 和放进模型里 trace 都能得到正确的名字。part 最多 7 维（kernel 看到的张量前面还有一维单元数，总共不超过 8 维）。`oi.trace` 收集模块树里的全部条目，生成缓存声明 `Graph.cache`；`base_block_size` 默认取所有 `block_size` 与 `checkpoint_align` 的最大公约数。
-- `register_op(writes=[...])` 声明哪些输出是被写的缓存 part：调用时用 `out=[...]` 传入，不返回；`shape=` 只给其余输出。同一个 part 不能既是输入又在 `out` 里（在 `out` 里时本来就可以读）。
+- 声明里带 `cache` 的输出是被写的缓存 part：调用时用 `out=[...]` 传入，不返回。只读的缓存是带 `cache` 的输入。同一个 part 不能既是输入又在 `out` 里（在 `out` 里时本来就可以读）。
 - `Graph.validate()` 在 Rust 侧同时校验图、缓存声明，以及每个缓存张量与声明的 dtype、单元形状是否一致。
 
 **Rust**：
@@ -1021,11 +1020,11 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 
 ### 7.11 构建与分发
 - **框架发二进制 wheel**：`pip install openinfer` 不需要 Rust 工具链。按 CUDA 主版本发 wheel（先做 cu13）；CUDA 运行时来自 NVIDIA 的 pip 包，框架和各算子共用进程里同一份 `libcudart`，用户只需要装驱动。另发一个不带 CUDA 的 wheel，可以建图、校验，但不能执行（用于 Mac 等开发机）。
-- **算子由框架编译**：`register_op` 的 `source` 指向算子源文件，框架调用 nvcc 把它单独编译成一个 `.so`。ABI 头文件编进框架、编译时写到缓存目录并加上 include 路径；架构由 `nvidia-smi` 查本机 GPU 得到（9.0 起用 `sm_XXa`，可以用架构专属指令），各卡架构不一致就报错。
+- **算子由框架编译**：`oi.op` 指向算子源文件，框架调用 nvcc 把它单独编译成一个 `.so`。ABI 头文件编进框架、编译时写到缓存目录并加上 include 路径；架构由 `nvidia-smi` 查本机 GPU 得到（9.0 起用 `sm_XXa`，可以用架构专属指令），各卡架构不一致就报错。
   - 缓存：`~/.cache/openinfer/ops/<文件名>-<哈希>.so`。哈希覆盖 nvcc 版本、编译参数，以及 `nvcc -M` 列出的所有依赖文件的内容，所以改了公共头文件，用到它的算子会重新编译，其余的不会。
   - 多个算子并行编译；编到临时文件再改名，多个进程同时编译也不会读到半个文件。
   - 因此运行时需要 nvcc。可以用 `OPENINFER_NVCC`、`OPENINFER_CUDA_ARCH`、`OPENINFER_CACHE_DIR` 覆盖默认值。
-- **相对路径以调用 `register_op` 的文件所在目录为准**，不依赖当前工作目录。
+- **相对路径以调用 `oi.op` 的文件所在目录为准**，不依赖当前工作目录。
 - 线上部署时，在构建容器镜像阶段跑一次 abc.py 的编译步骤，把缓存打进镜像，不影响服务启动速度。
 - 扩展了 Rust 组件的人从源码构建自己的发行版（第 4 节）。NIXL 等依赖较重的组件放在可选 cargo feature 后面。
 
@@ -1033,17 +1032,16 @@ trace_instant!(self.tracer, STORAGE, "storage.read", bytes = n);
 
 M0 只有机制：一个 rank 进程拿到自己的位置后，能找到其他 rank、建好通信器、跑通信算子。拉起多个 rank、`ParallelConfig` 和并行模块是 M1。
 
-**声明**：通信算子是普通算子，加 `comm=True`，调用时给出通信组。
+**声明**：通信算子是普通算子，在 `OI_OP` 里加 `"comm"`，调用时给出通信组。
 
 ```python
 tp = oi.CommGroup("tp", [[0, 1]], world_rank=0)     # .rank、.size 是组内的编号和大小
-all_reduce = oi.register_op("all_reduce", source="kernel/all_reduce.cu", inputs=[BF16], outputs=[BF16],
-                            inplace={0: 0}, comm=True)
+all_reduce = oi.op("kernel/all_reduce.cu")          # OI_OP("T x[...] -> T y[...] over x", "comm")
 h = all_reduce(h, comm=tp)
 ```
 
 - **组**：一个名字对应若干个互不相交的 rank 列表，每个 rank 最多在其中一个里；在列表中的位置就是组内编号。只有 1 个 rank 的组可以构造（`tp=1` 时模型照样读 `tp.size`），但不能传给通信算子。
-- 通信算子的 `shape=` 函数会多收到一个 `comm` 参数，用来算输出形状（如 all_gather）。`oi_workspace` 拿不到通信组，需要组大小的算子把它声明成 attr（见 `examples/qwen3/kernel/all_gather.cu`）。
+- 输出形状或 `oi_workspace` 需要组大小的算子，把它声明成参数（见 `python/openinfer/kernels/all_gather.cu`）。
 - **图只写组名**（`ops[i].comm`、`nodes[n].comm`）。组的成员表 `GroupTable` 放在图旁边，所有 rank 相同。
 - **算子自己调通信库**：框架不包装集合通信，只把通信器放进 `ctx->comm`：`oi_comm_t {struct_size, rank, size, handle}`，`handle` 在 CUDA 上是 `ncclComm_t`。没声明 `comm` 的算子拿到空指针。
 
@@ -1079,7 +1077,7 @@ h = all_reduce(h, comm=tp)
 ```python
 import openinfer as oi
 
-gemm = oi.register_op("gemm_bf16_sm90", source="kernel/gemm.cu", ...)  # 模型自己的算子，框架编译
+gemm = oi.op("kernel/gemm_sm90.cu")  # 模型自己的算子，框架编译
 par = oi.ParallelConfig(tp=4)
 
 class LlamaBlock(oi.Module):

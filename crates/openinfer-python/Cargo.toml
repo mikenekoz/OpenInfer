@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 # The cdylib is the wheel's `openinfer._core`. The rlib is for distributions that add their own
-# components (docs/design.md 4; examples/third_party_component).
+# components.
 [lib]
 name = "openinfer_python"
 crate-type = ["cdylib", "rlib"]

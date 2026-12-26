@@ -1,4 +1,4 @@
-"""The engine's config tree (docs/design.md 2.3): which components run it, and their parameters.
+"""The engine's config tree: which components run it, and their parameters.
 
 These classes only describe: each becomes a JSON node, and Rust fills in the defaults, checks the
 tree and builds it. A parameter left out takes Rust's default; `None` is passed on as null.
@@ -91,7 +91,7 @@ class KVManager(Component):
 
 
 class StateCheckpoints(_Params):
-    """Where requests save recurrent state for later requests (docs/state-checkpoints.md): each
+    """Where requests save recurrent state for later requests: each
     adds at most `per_request` (2) checkpoints, at least `spacing` (256) tokens apart, counting the
     one it resumed from. One checkpoint is a whole state unit, so these trade State-pool space for
     how deep later requests resume."""

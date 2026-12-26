@@ -1,4 +1,4 @@
-"""Weight recipes: where each graph weight comes from in the checkpoint (docs/design.md 7.2.1).
+"""Weight recipes: where each graph weight comes from in the checkpoint.
 
     g = oi.src(f"{hf}.mlp.gate_proj.weight").slice(0, lo, hi)
     u = oi.src(f"{hf}.mlp.up_proj.weight").slice(0, lo, hi)

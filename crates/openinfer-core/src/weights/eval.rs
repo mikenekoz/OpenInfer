@@ -1,5 +1,4 @@
-//! Evaluating a manifest on the host: any box of any target, reading only what it needs
-//! (docs/design.md 7.2.3).
+//! Evaluating a manifest on the host: any box of any target, reading only what it needs.
 //!
 //! `eval(value, region)` maps the wanted box of an op's output back to boxes of its inputs:
 //! - `Source`: read that box from the [`Source`].

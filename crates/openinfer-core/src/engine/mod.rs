@@ -1,5 +1,4 @@
-//! The engine: requests, scheduling, and turning scheduling decisions into executor steps
-//! (docs/design.md 7.5).
+//! The engine: requests, scheduling, and turning scheduling decisions into executor steps.
 //!
 //! - [`sched`]: the scheduler's view and decisions, and the M0 scheduler.
 //! - [`lower`]: from resolved rows to the graph inputs, with bucket padding; [`inputs`]: the ones
@@ -21,7 +20,7 @@ pub use self::core::{
     Device, DeviceCapabilities, Engine, EngineConfig, EngineError, EngineStats, Finish, NewRequest, Output, Sampling,
     StepResult, TokenLogprobs, TopLogprobs,
 };
-pub use build::{build_engine, build_engine_on, BuildError, BuildReport};
+pub use build::{build_engine, build_engine_on, build_follower_on, BuildError, BuildReport, Follower};
 pub use inputs::{HostTensor, InputValue, PlacedRows};
 pub use sched::CheckpointPolicy;
 

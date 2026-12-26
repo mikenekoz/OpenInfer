@@ -1,5 +1,4 @@
-//! Transfer primitive: copy units of one cache group between two pools of it, without waiting
-//! (docs/design.md 2.1, 7.4).
+//! Transfer primitive: copy units of one cache group between two pools of it, without waiting.
 //!
 //! The pools are places, not roles: GPU memory to pinned host memory (evicting to a tier), back
 //! (fetching), or within one pool (a copy of a unit). Their layouts may differ: every entry and

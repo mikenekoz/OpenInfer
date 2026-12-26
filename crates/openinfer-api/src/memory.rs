@@ -1,6 +1,6 @@
 //! Device and memory primitive: the memory handles components see.
 //!
-//! Memory model (design doc 7.3):
+//! Memory model:
 //! - At startup the kernel asks the driver for two large blocks, once each: a device arena
 //!   (free device memory × p) and a pinned host arena. No driver-level allocation happens
 //!   after that.

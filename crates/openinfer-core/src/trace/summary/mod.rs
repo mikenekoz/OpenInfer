@@ -1,4 +1,4 @@
-//! The offline summary of a capture file (docs/design.md 7.8): one pass over the Chrome trace JSON
+//! The offline summary of a capture file: one pass over the Chrome trace JSON
 //! this crate writes (`json.rs`), folding events straight into per-domain accumulators, then plain
 //! numbers in a [`Summary`] (serde, so Python and stored reports can read it) and one text report
 //! ([`Summary`]'s `Display`).
@@ -12,8 +12,8 @@
 //! - Shares (`_pct`) are 0..100. Rates (`_per_s`) are per second of the window.
 //! - Maps are `BTreeMap`s, so the JSON is deterministic.
 //!
-//! What the file holds and how events are recognized: see the module docs of `json.rs` and the
-//! event list in docs/design.md 7.8. Events come in the order their spans ended (a child before its
+//! What the file holds and how events are recognized: see the module docs of `json.rs`.
+//! Events come in the order their spans ended (a child before its
 //! parent, threads interleaved): spans are sorted per thread, request events per request, after the
 //! pass. Names are recognized by structure where they vary: on the engine thread, a round span is
 //! named `decode B=<rows>`, `prefill`, `mixed`, or `idle`; on the GPU track (the pseudo-thread named
@@ -232,8 +232,8 @@ pub struct Gpu {
     /// Per device round: its step's top-level GPU spans (matched by `step`) over the round.
     pub round_busy_pct: Stats<f64>,
     /// Per device round: the round minus the union of the leaf CPU phases without `exec.wait`
-    /// and its step's top-level GPU spans, all clipped to the round (the acceptance measure of
-    /// design.md 7.8).
+    /// and its step's top-level GPU spans, all clipped to the round (what the trace fails
+    /// to account for).
     pub unexplained_ns: Stats<u64>,
     pub unexplained_pct: Stats<f64>,
 }

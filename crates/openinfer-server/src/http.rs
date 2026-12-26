@@ -1,4 +1,4 @@
-//! The HTTP server: OpenAI-compatible routes over the engine thread (docs/design.md 7.9).
+//! The HTTP server: OpenAI-compatible routes over the engine thread.
 
 use std::collections::hash_map::RandomState;
 use std::future::Future;
@@ -65,7 +65,7 @@ pub enum ServeError {
     Io(#[from] std::io::Error),
 }
 
-/// What a program's `run` makes of a request (docs/stages.md 3.4).
+/// What a program's `run` makes of a request.
 pub trait Program: Send + Sync + 'static {
     /// Start `run` on a request; the answer goes to `reply`. It may take its time: this is not
     /// called on an async thread. What it returns stops the run when dropped before the answer.
@@ -414,6 +414,7 @@ async fn completions(State(app): State<Arc<App>>, Extension(room): Extension<Bod
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
 
+// Tokenize the text and temporarily replace each image with a placeholder token.
 async fn chat(State(app): State<Arc<App>>, Extension(room): Extension<BodyRoom>, body: Bytes) -> Response {
     let run = async {
         let trace = RequestTrace::begin(&app, true);

@@ -1,5 +1,4 @@
-//! Cache pools: device memory for every group of a model's [`CacheSpec`] (docs/design.md,
-//! section 7.4), and the [`BlockStore`] bookkeeping of their units.
+//! Cache pools: device memory for every group of a model's [`CacheSpec`], and the [`BlockStore`] bookkeeping of their units.
 //!
 //! [`CachePools::carve`] cuts one region per group from the arena, placed as the group's
 //! layout says. Pools are carved once and never move, so the executor can bind cache tensors

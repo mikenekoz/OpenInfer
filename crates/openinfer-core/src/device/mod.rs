@@ -1,6 +1,6 @@
 //! Kernel implementation of the device and memory primitive, and of streams / events.
 //!
-//! Process and thread model (design doc 3.2): one process per rank and one GPU per process;
+//! Process and thread model: one process per rank and one GPU per process;
 //! inside the process only the device thread calls CUDA. The device thread calls [`select`]
 //! once at startup and never switches devices afterwards. Objects bound to the device thread
 //! ([`Stream`], [`Event`], op instances) are `!Send`, so the compiler keeps them there.
@@ -29,7 +29,7 @@ pub(crate) fn debug_assert_current(device: u32) {
             current.as_ref().ok(),
             Some(&device),
             "openinfer: device {device} used from a thread whose current device is {current:?}; \
-             only the device thread may call CUDA (design doc 3.2)"
+             only the device thread may call CUDA"
         );
     }
 }

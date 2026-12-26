@@ -1,5 +1,4 @@
-//! Values: tensors that stages leave in device memory for the computations after them
-//! (docs/stages.md 4).
+//! Values: tensors that stages leave in device memory for the computations after them.
 //!
 //! A value is known before it exists: [`Values::open`] gives its shape, dtype and content digest a
 //! [`ValueId`] while the call that will fill it still waits, so that whoever takes it can be
@@ -111,9 +110,11 @@ impl Values {
         PoolId(self.pools.len() - 1)
     }
 
-    /// Whether `ids` can all be there at the same time; else the pool's bytes and what they take.
-    pub fn fit_together(&self, ids: &[ValueId]) -> Result<(), (u64, u64)> {
+    /// Whether `ids`, and `more` units in some pools, can all be there at the same time; else the bytes of a
+    /// pool where they cannot, and what they take.
+    pub fn fit_together(&self, ids: &[ValueId], more: &[(PoolId, u64)]) -> Result<(), (u64, u64)> {
         let mut need = vec![0u64; self.pools.len()];
+        more.iter().for_each(|&(pool, units)| need[pool.0] += units);
         for id in ids.iter().collect::<std::collections::BTreeSet<_>>() {
             let Some(e) = self.entries.get(id) else { continue };
             need[e.pool] += e.info.bytes.div_ceil(UNIT);
@@ -247,15 +248,15 @@ impl Values {
         self.entries.values().any(|e| e.pool == pool.0 && e.pins > 0)
     }
 
-    /// Those of `ids` that are in `pool` and not ready.
-    pub(crate) fn missing(&self, pool: PoolId, ids: &[ValueId]) -> Vec<ValueId> {
-        let missing = |id: &ValueId| self.entries.get(id).is_some_and(|e| e.pool == pool.0 && !e.ready);
-        ids.iter().copied().filter(missing).collect()
+    /// Keep `pool`'s memory for `ids` (which are not ready) until they are. Returns whether that is new.
+    pub(crate) fn reserve(&mut self, pool: PoolId, ids: Vec<ValueId>) -> bool {
+        let new = self.pools[pool.0].reserved != ids;
+        self.pools[pool.0].reserved = ids;
+        new
     }
 
-    /// Keep `pool`'s memory for `ids` (which are not ready) until they are.
-    pub(crate) fn reserve(&mut self, pool: PoolId, ids: Vec<ValueId>) {
-        self.pools[pool.0].reserved = ids;
+    pub(crate) fn pool_of(&self, id: ValueId) -> Option<PoolId> {
+        self.entries.get(&id).map(|e| PoolId(e.pool))
     }
 
     /// What to move out of `pool` so that `ids` fit, sparing `keep`: values that are held but not
@@ -388,8 +389,9 @@ mod tests {
         // nothing is evicted for what does not fit anyway
         let (e, _) = v.open(pool, info(5, 2 * UNIT));
         assert!(!v.allocate(&[e]) && v.is_ready(a).is_ok());
-        assert_eq!(v.fit_together(&[a, d, a]), Ok(()));
-        assert_eq!(v.fit_together(&[a, c, d, e]), Err((4 * UNIT, 6 * UNIT)));
+        assert_eq!(v.fit_together(&[a, d, a], &[]), Ok(()));
+        assert_eq!(v.fit_together(&[a, d], &[(pool, 2)]), Err((4 * UNIT, 5 * UNIT)));
+        assert_eq!(v.fit_together(&[a, c, d, e], &[]), Err((4 * UNIT, 6 * UNIT)));
         v.release(e).unwrap();
         v.drop_unfilled(e);
         assert!(v.info(e).is_err());

@@ -90,6 +90,84 @@ def test_an_engine_reads_a_stage(empty_checkpoint):  # noqa: F811
         assert p.lm.last_outputs()["media"].tolist() == [[0, 0]]
 
 
+def test_a_stage_reads_a_stage(empty_checkpoint):  # noqa: F811
+    with oi.start(first=echo(empty_checkpoint), second=echo(empty_checkpoint, max_items=6), lm=reader(empty_checkpoint)) as p:
+        a, b = p.first(x=rows(0, 5), tag=1)["rows"], p.first(x=rows(100, 4), tag=2)["rows"]
+        # known, and callable with, before anything ran; in one batch with an array
+        c, d, e = (p.second(x=x, tag=7)["rows"] for x in (a[1:4], rows(50, 1), b[2:]))
+        assert (c.shape, d.shape, e.shape) == ((3, 2), (1, 2), (2, 2)) and p.info()["waiting_calls"] == 5
+        assert e.numpy().tolist() == rows(104, 2).tolist()
+        assert c.ready and c.numpy().tolist() == rows(2, 3).tolist() and d.numpy().tolist() == rows(50, 1).tolist()
+        # the same rows are the same call, whoever asks; others are not
+        before = p.info()["computed"]
+        assert p.second(x=a[1:4], tag=7)["rows"].ready and not p.second(x=a[2:5], tag=7)["rows"].ready
+        assert p.second(x=p.first(x=rows(0, 5), tag=1)["rows"][1:4], tag=7)["rows"].ready
+        assert p.info()["computed"] == before
+        # all of a handle, on to a request; nobody else holds what is in between
+        late = p.second(x=p.first(x=rows(300, 2), tag=5)["rows"], tag=6)["rows"]
+        assert p.lm.generate([[1, 2, 3]], 1, inputs=[{"media": late.at(1)}]) == [[3]]
+        assert p.lm.last_outputs()["media"].tolist() == [[0, 0], *rows(300, 2).tolist()]
+        for wrong, match in [(a[0:0], "1..=6 items"), (p.first(x=rows(0, 7), tag=1)["rows"], "1..=6 items .*got 7"),
+                             (p.first(x=rows(0, 2), tag=1)["tag"], r"input \"x\" is f32 \[items, 2\], got i32")]:
+            with pytest.raises(ValueError, match=match):
+                p.second(x=wrong, tag=0)
+        with pytest.raises(ValueError, match="one value per call"):
+            p.second(x=a, tag=p.first(x=rows(0, 2), tag=1)["tag"])
+        with pytest.raises(TypeError, match="consecutive rows"):
+            a[::2]
+
+
+def test_stages_in_a_row_with_little_room(empty_checkpoint):  # noqa: F811
+    # each has room for one output (two units with the tag's), and everybody wants several
+    small = dict(memory=(2 << 18) + (64 << 10))
+    with oi.start(a=echo(empty_checkpoint, **small), b=echo(empty_checkpoint, **small), c=echo(empty_checkpoint, **small)) as p:
+        firsts = [p.a(x=rows(10 * i, 3), tag=i)["rows"] for i in range(5)]
+        seconds = [p.b(x=h[: 1 + i % 3], tag=i)["rows"] for i, h in enumerate(firsts)]
+        thirds = [p.c(x=h, tag=i)["rows"] for i, h in enumerate(seconds)]
+        for i in (4, 0, 2, 3, 1):
+            assert thirds[i].numpy().tolist() == rows(10 * i, 1 + i % 3).tolist()
+        assert [h.numpy().tolist() for h in firsts] == [rows(10 * i, 3).tolist() for i in range(5)]
+
+
+def test_a_stage_that_reads_its_own_outputs(empty_checkpoint):  # noqa: F811
+    # room for three outputs: what a call reads must not be moved away to make room for what it writes
+    with oi.start(a=echo(empty_checkpoint, memory=(3 << 19) + (64 << 10)), lm=reader(empty_checkpoint)) as p:
+        firsts = [p.a(x=rows(10 * i, 3), tag=i)["rows"] for i in range(6)]
+        halves = [[p.a(x=h[:1], tag=i)["rows"], p.a(x=h[1:], tag=i)["rows"]] for i, h in enumerate(firsts)]
+        for i in (5, 0, 3):
+            assert halves[i][1].numpy().tolist() == rows(10 * i + 2, 2).tolist()
+        asked = {p.lm.submit([1, 2, 3], 1, inputs={"media": [a.at(0), b.at(1)]}) for a, b in halves}
+        del halves
+        for _ in range(200):
+            asked -= {r for r, _, end in p.lm.step() if end}
+        assert not asked and not p.lm.pending()
+        assert [h.numpy().tolist() for h in firsts] == [rows(10 * i, 3).tolist() for i in range(6)]
+
+
+@pytest.mark.parametrize("first, second, held, asked", [(1, 1, 1, 4), (1, 2, 3, 3), (2, 2, 2, 3), (3, 1, 3, 4), (3, 2, 2, 6)])
+def test_requests_that_need_stages_in_a_row_take_turns(empty_checkpoint, first, second, held, asked):  # noqa: F811
+    # What one request needs next is in the way of another's, in both pools: if each made room for itself, they
+    # would undo each other's work for good.
+    class One(oi.Module):
+        def forward(self, x):
+            return x
+
+    def one(outputs):  # with room for this many
+        graph = oi.trace(One(), inputs={"x": oi.Input([oi.P, 2], oi.f32)})
+        return oi.Stage(graph, empty_checkpoint, memory=(outputs << 18) + (64 << 10), max_items=8, max_calls=1)
+
+    with oi.start(a=one(first), b=one(second), lm=reader(empty_checkpoint)) as p:
+        kept = [p.b(x=rows(1000 + 10 * i, 2)) for i in range(held)]
+        assert [h.numpy().tolist() for h in kept] == [rows(1000 + 10 * i, 2).tolist() for i in range(held)]
+        between = [p.a(x=rows(10 * i, 2)) for i in range(asked)]
+        open_ = {p.lm.submit([1, 2, 3], 1, inputs={"media": p.b(x=h).at(1)}) for h in between}
+        for _ in range(300):
+            open_ -= {r for r, _, end in p.lm.step() if end}
+        assert not open_
+        assert [h.numpy().tolist() for h in kept + between] == [
+            *(rows(1000 + 10 * i, 2).tolist() for i in range(held)), *(rows(10 * i, 2).tolist() for i in range(asked))]
+
+
 def test_requests_without_handles_do_not_wait(empty_checkpoint):  # noqa: F811
     # one call per batch, one batch per step of the engine
     with oi.start(enc=echo(empty_checkpoint, max_calls=1), lm=reader(empty_checkpoint)) as p:
@@ -167,6 +245,18 @@ def test_errors(empty_checkpoint):  # noqa: F811
     with pytest.raises(RuntimeError, match="closed"):
         h.numpy()
     del h
+
+
+def test_handles_of_another_program(empty_checkpoint):  # noqa: F811
+    with oi.start(enc=echo(empty_checkpoint), lm=reader(empty_checkpoint)) as p:
+        with oi.start(enc=echo(empty_checkpoint)) as q:
+            theirs = q.enc(x=rows(0, 2), tag=1)["rows"]
+            p.enc(x=rows(100, 2), tag=1)  # has the same number here
+            with pytest.raises(ValueError, match="'x': this handle is from another program"):
+                p.enc(x=theirs, tag=1)
+            with pytest.raises(ValueError, match="'media': this handle is from another program"):
+                p.lm.submit([1, 2, 3], 1, inputs={"media": theirs.at(1)})
+            del theirs
 
 
 def test_wrong_stages(empty_checkpoint):  # noqa: F811

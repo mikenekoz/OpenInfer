@@ -1,4 +1,4 @@
-//! Prefix matching: which cached boundaries a request's prefix reaches (docs/design.md 7.4.3).
+//! Prefix matching: which cached boundaries a request's prefix reaches.
 //!
 //! A *boundary* is a position `p` (a multiple of the spec's `base_block_size`) on a request's
 //! path: it identifies the prefix "these `p` tokens, after this namespace". A [`PrefixIndex`] only

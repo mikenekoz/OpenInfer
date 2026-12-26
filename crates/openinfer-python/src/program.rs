@@ -9,18 +9,17 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use openinfer_core::engine::HostTensor;
 use openinfer_server::backend::{Backend, EngineInfo, GivenInput, GivenRows, Submission};
 use openinfer_server::http::{Generation, Program, ProgramError, ProgramReply, ProgramRequest, ServeConfig, Server};
 use openinfer_server::program::{PartArchive, ProgramSpec};
-use openinfer_server::remote::Remote;
+use openinfer_server::remote::{CallArg, Remote};
 use openinfer_server::worker::{run_rank, Connections};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use tokio::sync::Notify;
 
-use crate::engine::{host_tensor, runtime_err, value_err, HostArray, Input};
+use crate::engine::{host_tensor, runtime_err, value_err, Input, StageInput};
 use crate::serve::{exit_with_parent, ServeSpec};
 
 /// Check a program's description (openinfer_server::program).
@@ -82,9 +81,12 @@ impl Front {
     }
 
     /// Call stage `part`; its outputs are held until `release`.
-    fn call(&self, py: Python<'_>, part: usize, inputs: BTreeMap<String, HostArray>) -> PyResult<Vec<CallOutput>> {
-        let inputs =
-            inputs.into_iter().map(|(n, a)| Ok((n, host_tensor(a)?))).collect::<PyResult<BTreeMap<_, HostTensor>>>()?;
+    fn call(&self, py: Python<'_>, part: usize, inputs: BTreeMap<String, StageInput>) -> PyResult<Vec<CallOutput>> {
+        let arg = |input| match input {
+            StageInput::Host(a) => Ok::<_, PyErr>(CallArg::Host(host_tensor(a)?)),
+            StageInput::Rows((value, first, rows)) => Ok(CallArg::Rows { value, first, rows }),
+        };
+        let inputs: BTreeMap<_, _> = inputs.into_iter().map(|(n, a)| Ok((n, arg(a)?))).collect::<PyResult<_>>()?;
         let out = py.detach(|| self.remote.call(part, inputs)).map_err(value_err)?;
         Ok(out.into_iter().map(|(name, value, info)| (name, value, info.shape, info.dtype.name())).collect())
     }

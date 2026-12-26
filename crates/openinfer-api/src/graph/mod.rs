@@ -349,6 +349,10 @@ struct RawOp {
     link: Vec<String>,
     #[serde(default)]
     comm: bool,
+    /// What the source declared when the model was traced. Python compares it when a graph is loaded.
+    #[allow(dead_code)]
+    #[serde(default)]
+    declared: Option<String>,
 }
 
 /// `"f32"` or `["i32", 3]`

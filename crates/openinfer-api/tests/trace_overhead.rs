@@ -1,4 +1,4 @@
-//! The cost of a disabled trace site (docs/design.md 7.8): at most 3 ns, including the guard's drop.
+//! The cost of a disabled trace site: at most 3 ns, including the guard's drop.
 //! Measured in optimized builds only: `cargo test --release -p openinfer-api --test trace_overhead`.
 
 use std::hint::black_box;

@@ -1,4 +1,4 @@
-//! Lowering: resolved rows -> the framework-defined graph inputs (docs/design.md 7.5.4).
+//! Lowering: resolved rows -> the framework-defined graph inputs.
 //!
 //! A row is one request advancing by `tokens.len()` tokens from position `start`. Rows are packed
 //! in order: row `b` owns tokens `cu_seqlens_q[b] .. cu_seqlens_q[b + 1]`.
