@@ -1,12 +1,12 @@
-"""Programs: stages and engines on the ranks the user chose, and the user's `run` that decides for each
-request what goes where.
+"""Programs: stages and engines on the ranks the user chose, and the user's `run` that builds a
+per-request execution plan before any CPU or GPU work starts.
 
     def run(p, req):
-        x = p.prepare(req.tokens, req.media)                # on the CPU, in another process
-        image = p.vision(patches=x.patches)                 # returns at once
-        return p.lm.generate(x.tokens, media=image.at(x.at))
+        x = p.prepare(req.tokens, req.media)                # deferred CPU host call
+        image = p.vision(patches=x["patches"])              # deferred stage call
+        return oi.generate(p.lm.forward, tokens, media=image.at(start))
 
-    oi.serve(run, prepare=oi.host(prepare, workers=4), vision=vision, lm=lm, port=8000)
+    oi.serve(run, prepare=oi.host(prepare, out=prepare_out, workers=4), vision=vision, lm=lm, port=8000)
 
 This process has HTTP, the tokenizer and `run`, and never touches a GPU. Each rank is a process with
 one GPU. Between them go handles; the data of a handle goes from rank to rank directly.
@@ -34,28 +34,44 @@ from . import _core
 from ._host import HostPools
 from .comm import find_library
 from .config import _UNSET, _to_json
-from .engine import Engine, _request_input, _to_numpy, model_graphs
-from .stage import Handle, Stage, stage_input
+from .engine import Engine, _to_numpy
+from .plan import (
+    EngineEntry,
+    EngineSpec,
+    Generation,
+    HostSpec,
+    RequestPlan,
+    StageSpec,
+    generate,
+)
+from .stage import Handle, Stage
 
 
 class HostFunction:
     """A function on the CPU, in processes of its own (`oi.host`)."""
 
-    def __init__(self, function: Callable, workers: int):
+    def __init__(self, function: Callable, workers: int = 1, out: Callable | None = None):
         if not callable(function):
             raise TypeError(f"oi.host takes a function, got {function!r}")
-        if workers < 1:
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
             raise ValueError(f"workers must be positive, got {workers}")
+        if out is not None and not callable(out):
+            raise TypeError(f"oi.host out must be a callable, got {out!r}")
         self.function = function
         self.workers = workers
+        self.out = out
 
 
-def host(function: Callable, *, workers: int = 1) -> HostFunction:
-    """Run `function` in `workers` processes, as part of a program: `p.name(...)` in `run` calls it and
-    returns its result. For work that would hold up everything else in the front process, such as decoding images.
-    Arguments and results are pickled. A process that dies fails the call it was working on, and is
-    replaced."""
-    return HostFunction(function, workers)
+def host(function: Callable, *, out: Callable | None = None, workers: int = 1) -> HostFunction:
+    """Run `function` in `workers` processes, as part of a program: `p.name(...)` in `run` records
+    a deferred host call and returns logical refs described by `out(*args, **kwargs)`.
+
+    `out(*args, **kwargs)` runs in the front process during `run` and returns either a single
+    `oi.Input(shape, dtype)` or a `dict[str, oi.Input(shape, dtype)]` with concrete sizes.
+    `function` runs in the worker pool only after `run` returns a valid plan, and must return a
+    matching array or dict of arrays. Arguments and results are pickled. A process that dies fails
+    the call it was working on, and is replaced."""
+    return HostFunction(function, workers, out=out)
 
 
 class Medium(NamedTuple):
@@ -77,27 +93,22 @@ class Request:
         self.media = [Medium(*m) for m in request.media]
 
 
-class Generation:
-    """What `run` returns: generate after `tokens`, with an engine of the program."""
-
-    def __init__(self, part: int, tokens: list[int], inputs: dict, keep: list):
-        self._part = part
-        self._tokens = tokens
-        self._inputs = inputs
-        self._keep = keep
-
-
 class _Cancelled(BaseException):
     """Ends a `run` whose client is gone. Not an `Exception`: users catch those."""
 
 
 class _Call:
-    """One call of the user's `run`, on a thread of its own. The `p` it is given and the handles it gets belong to
-    it: whatever thread uses them, it ends with the call."""
+    """One call of the user's `run` and its plan execution, on a thread of its own. The `p` it is
+    given and the handles it creates belong to it: whatever thread uses them, it ends with the call."""
 
     def __init__(self):
         self._changed = threading.Condition()
         self._cancelled = False
+        self._watched: set[Future] = set()
+
+    def _wake(self, _future) -> None:
+        with self._changed:
+            self._changed.notify_all()
 
     def cancel(self) -> None:
         """End it at its next use of the program, or now if it waits for something."""
@@ -111,11 +122,7 @@ class _Call:
 
     def wait(self, future: Future):
         """The future's result, unless the call is cancelled before."""
-        def wake(_):
-            with self._changed:
-                self._changed.notify_all()
-
-        future.add_done_callback(wake)
+        future.add_done_callback(self._wake)
         with self._changed:
             while not future.done() and not self._cancelled:
                 self._changed.wait()
@@ -123,6 +130,25 @@ class _Call:
             future.cancel()  # if nobody has begun with it
             raise _Cancelled
         return future.result()
+
+    def wait_any(self, futures: list[Future]) -> list[Future]:
+        """Wait until at least one future is done, unless the call is cancelled before."""
+        for future in futures:
+            if future not in self._watched:
+                self._watched.add(future)
+                future.add_done_callback(self._wake)
+        with self._changed:
+            while not self._cancelled and not any(f.done() for f in futures):
+                self._changed.wait()
+        if self._cancelled:
+            self._watched.clear()
+            for future in futures:
+                future.cancel()
+            raise _Cancelled
+        done = [f for f in futures if f.done()]
+        for future in done:
+            self._watched.discard(future)
+        return done
 
 
 class RemoteHandle(Handle):
@@ -132,10 +158,20 @@ class RemoteHandle(Handle):
     def __init__(self, front, call: _Call, value: int, shape, dtype: str):
         super().__init__(front, value, shape, dtype)
         self._call = call
+        self._released = False
 
     @property
     def ready(self) -> bool:
         raise AttributeError("a handle in a served program does not know whether it is ready: use it, or read it")
+
+    def release(self) -> None:
+        """Release the rank's hold on this value once."""
+        if not self._released:
+            self._released = True
+            self._rank.release(self._value)
+
+    def __del__(self) -> None:
+        self.release()
 
     def numpy(self):
         """The data in this process (bf16 as f32)."""
@@ -158,64 +194,74 @@ class _Part:
     """A part of the program, as one call of `run` uses it."""
 
     _call: _Call
+    _plan: RequestPlan
 
-    def of(self, call: _Call) -> "_Part":
+    def of(self, call: _Call, plan: RequestPlan) -> "_Part":
         part = copy.copy(self)
         part._call = call
+        part._plan = plan
         return part
 
 
 class _ServedStage(_Part):
-    """Call it with the values of the graph's inputs, as `oi.start`'s; returns handles at once."""
+    """Deferred stage part: calling it infers output shapes and records a stage op in the plan."""
 
-    def __init__(self, front, part: int, archive: dict):
-        self._front = front
-        self._part = part
-        self._inputs = {t["name"]: t["dtype"] for t in archive["model"]["graph"]["tensors"]
-                        if t["kind"] == "input" and not t["name"].startswith("oi.")}
+    def __init__(self, front, part: int, name: str, archive: dict, infer_shapes=None):
+        self._spec = StageSpec.from_archive(name, part, archive, front, infer_shapes=infer_shapes)
 
     def __call__(self, **inputs):
         self._call.check()
-        if unknown := sorted(set(inputs) - set(self._inputs)):
-            raise ValueError(f"the stage has no input {unknown[0]!r} (its inputs: {sorted(self._inputs)})")
-        arrays = {name: stage_input(name, value, self._inputs[name], self._front) for name, value in inputs.items()}
-        outputs = {name: RemoteHandle(self._front, self._call, *output) for name, *output in self._front.call(self._part, arrays)}
-        return outputs if len(outputs) > 1 else next(iter(outputs.values()))
+        return self._plan.record_stage(self._spec, inputs)
 
 
 class _ServedEngine(_Part):
-    def __init__(self, front, part: int, archive: dict):
+    """Deferred engine part: exposes each entry by name (`p.lm.<entry>`) plus `p.lm.generate(...)`
+    as a shorthand for single-entry models."""
+
+    def __init__(self, front, part: int, name: str, archive: dict):
         self._front = front
-        self._part = part
-        self._inputs = {t["name"]: t["dtype"] for g in model_graphs(archive) for t in g["tensors"]
-                        if t["kind"] == "input" and "default" in t}
+        self._spec = EngineSpec.from_archive(name, part, archive)
+
+    def _entry(self, index: int) -> EngineEntry:
+        return EngineEntry(self._plan, self._call, self._spec, self._spec.entries[index])
 
     def generate(self, tokens, **inputs) -> Generation:
-        """Generate after `tokens`; `inputs` are values of the model's own inputs (`step.input`), as
-        arrays or as rows of handles. To be returned from `run`: the reply goes to the client from the
-        rank, without passing through Python."""
+        """Shorthand for single-entry models: expands to `oi.generate(p.<engine>.<entry>, tokens, **inputs)`."""
         self._call.check()
-        if unknown := sorted(set(inputs) - set(self._inputs)):
-            raise ValueError(f"the model has no input {unknown[0]!r} (its own inputs: {sorted(self._inputs)})")
-        given = {name: _request_input(name, value, self._inputs[name], self._front) for name, value in inputs.items()}
-        return Generation(self._part, [int(t) for t in tokens], given, list(inputs.values()))
+        if len(self._spec.entries) != 1:
+            names = [e.name for e in self._spec.entries]
+            raise ValueError(
+                f"engine {self._spec.name!r} has {len(names)} entries ({names}); "
+                f"use oi.generate(p.{self._spec.name}.<entry>, ...) instead of p.{self._spec.name}.generate(...)"
+            )
+        return generate(self._entry(0), tokens, **inputs)
+
+    def __getattr__(self, name: str) -> EngineEntry:
+        spec = self._spec.entries_by_name.get(name)
+        if spec is not None:
+            return EngineEntry(self._plan, self._call, self._spec, spec)
+        entries = [e.name for e in self._spec.entries]
+        raise AttributeError(f"engine {self._spec.name!r} has no entry named {name!r} (its entries: {entries})")
 
 
 class _HostCall(_Part):
-    def __init__(self, pools: HostPools, name: str):
-        self._pools = pools
-        self._name = name
+    """Deferred host part: calling it records a CPU host op in the plan without executing eagerly."""
+
+    def __init__(self, pools: HostPools, name: str, out: Callable | None = None):
+        self._spec = HostSpec(name=name, out=out, submit=pools.submit)
 
     def __call__(self, *args, **kwargs):
         self._call.check()
-        return self._call.wait(self._pools.submit(self._name, args, kwargs))
+        return self._plan.record_host(self._spec, args, kwargs)
 
 
 class ServedProgram:
     """The program's parts by name, as one call of `run` uses them."""
 
-    def __init__(self, parts: dict[str, _Part], call: _Call):
-        self.__dict__.update({name: part.of(call) for name, part in parts.items()})
+    def __init__(self, parts: dict[str, _Part], call: _Call, plan: RequestPlan | None = None):
+        if plan is None:
+            plan = RequestPlan()
+        self.__dict__.update({name: part.of(call, plan) for name, part in parts.items()})
 
     def __getattr__(self, name):
         raise AttributeError(f"the program has no part named {name!r}")
@@ -232,11 +278,12 @@ def serve(run: Callable, *, checkpoint=None, devices: list[int] | None = None, t
     rank; what is on different ranks does not hold each other up.
 
     `run(p, request)`: a function called for every request, with the parts as attributes of `p` and
-    a `Request`. It returns `p.<engine>.generate(...)`. A `ValueError` it raises is the
-    client's mistake (HTTP 400, with its message); any other exception is printed here, and the client
-    gets an HTTP 500 that does not say what it was. Each request has a thread of its own, but
-    Python runs one of them at a time: long computations belong in an `oi.host`. When the client goes
-    away, `run` ends at its next use of `p`, and so do threads it started that use it.
+    a `Request`. Calls to host functions, stages and engine entries record dependencies and return
+    logical results without submitting work. After `run` returns a generation plan (`oi.generate(...)`,
+    `p.<engine>.generate(...)`, or `p.<engine>.<entry>.loop(...)`), the full plan is validated and
+    then executed. A `ValueError` raised during planning or execution is the client's mistake
+    (HTTP 400, with its message); any other exception is printed here, and the client gets an
+    HTTP 500 that does not say what it was.
 
     Messages can carry images, videos and sound as `image_url`, `video_url` (`data:` URLs) and
     `input_audio` parts.
@@ -298,10 +345,14 @@ def serve(run: Callable, *, checkpoint=None, devices: list[int] | None = None, t
     try:
         ranks_running = _Ranks(len(devices), _environment(engines, devices))
         front = ranks_running.connect(spec)
-        served = {name: _HostCall(pools, name) for name in functions}
+        served: dict[str, _Part] = {name: _HostCall(pools, name, f.out) for name, f in functions.items()}
         for i, (name, part) in enumerate(placed.items()):
             is_stage = isinstance(part, Stage)
-            served[name] = _ServedStage(front, i, part._archive) if is_stage else _ServedEngine(front, i, part._archive)
+            served[name] = (
+                _ServedStage(front, i, name, part._archive)
+                if is_stage
+                else _ServedEngine(front, i, name, part._archive)
+            )
         with _Runs(run, served) as runs, _signals(front.stop):
             front.serve(settings, body_memory, runs.start)
         return 0
@@ -316,11 +367,17 @@ def serve(run: Callable, *, checkpoint=None, devices: list[int] | None = None, t
                 ranks_running.stop()
 
 
+def _engine_graphs(archive: dict) -> list[dict]:
+    """Every entry graph of an engine archive (v2 `model.entries`)."""
+    model = archive["model"]
+    return [entry["graph"] for entry in model["entries"]]
+
+
 def _environment(engines: list[Engine], devices: list[int]) -> dict[str, str]:
     """What the rank processes need to know to reach each other's GPUs."""
     for engine in engines:
         for archive in engine._archives:
-            for graph in model_graphs(archive):
+            for graph in _engine_graphs(archive):
                 find_library(graph)
     env = dict(os.environ)
     if any(len({devices[r] for r in replica}) < len(replica) for e in engines for replica in e.ranks):
@@ -395,16 +452,25 @@ class _Runs:
                 self._idle += 1
 
     def _answer(self, call: _Call, request) -> None:
+        keep: list[RemoteHandle] = []
         try:
-            answer = self._run(ServedProgram(self._parts, call), Request(request))
-            if not isinstance(answer, Generation):
-                raise TypeError(f"run must return p.<engine>.generate(...), got {answer!r}")
-            request.generate(answer._part, answer._tokens, answer._inputs, answer._keep)
+            plan = RequestPlan()
+            answer = self._run(ServedProgram(self._parts, call, plan), Request(request))
+            validated = plan.finalize(answer)
+            part, tokens, given_inputs, keep, plan_json = validated.execute(call, RemoteHandle)
+            call.check()
+            request.generate(part, tokens, given_inputs, keep, plan_json)
+            keep = []  # ownership transferred to Rust's Keep
         except _Cancelled:
-            pass
+            for handle in keep:
+                handle.release()
         except ValueError as e:
+            for handle in keep:
+                handle.release()
             request.fail(str(e), True)
         except BaseException:
+            for handle in keep:
+                handle.release()
             traceback.print_exc()
             # what went wrong is for the log: it can name files, or repeat what others sent
             request.fail("the program failed on this request", False)
