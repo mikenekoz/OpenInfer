@@ -1105,14 +1105,27 @@ class RequestPlan:
         for name, value in raw_inputs.items():
             validated_inputs[name] = _validate_engine_input(self, engine.inputs[name], value, prompt_len)
 
-        # Reverse pass: compute absolute retained row interval [min_start, max_end) per producer op.
-        retention: dict[int, tuple[int, int]] = {}
-        for op in reversed(engine_ops):
-            if op.op != "loop" and op.source is not None:
-                prev = retention.get(op.source)
-                retention[op.source] = (
-                    (op.start, op.end) if prev is None else (min(prev[0], op.start), max(prev[1], op.end))
-                )
+        if engine_ops[-1].source != len(engine_ops) - 2:
+            raise ValueError("loop must consume the immediately preceding sample")
+        if any(op.entry.has_next_ids for op in engine_ops[:-2]):
+            raise ValueError("only the initial sample and the loop may produce oi.next_ids")
+
+        # Match the per-rank reservation. Two slices may overlap or leave a gap.
+        ranges: dict[int, list[tuple[int, int]]] = {}
+        for op in engine_ops[:-1]:
+            if op.source is not None:
+                ranges.setdefault(op.source, []).append((op.start, op.end))
+        retention: dict[int, list[tuple[int, int]]] = {}
+        for source, slices in ranges.items():
+            merged = retention[source] = []
+            for start, end in sorted(slices):
+                if merged and start <= merged[-1][1]:
+                    merged[-1] = merged[-1][0], max(end, merged[-1][1])
+                else:
+                    merged.append((start, end))
+        rows = sum(end - start for spans in retention.values() for start, end in spans)
+        if rows > engine.max_tokens:
+            raise ValueError(f"retained rows ({rows}) exceed max_tokens ({engine.max_tokens})")
 
         wire_ops = [
             {
@@ -1359,7 +1372,7 @@ class ValidatedPlan:
         inputs: dict[str, _EngineInput],
         wire_ops: list[dict],
         plan_json: str,
-        retention: dict[int, tuple[int, int]],
+        retention: dict[int, list[tuple[int, int]]],
     ):
         self.ops = ops
         self.engine = engine
@@ -1370,8 +1383,9 @@ class ValidatedPlan:
         self.retention = retention
 
     def retained_rows(self, op_index: int) -> tuple[int, int] | None:
-        """Absolute `[start, end)` row range retained from engine op `op_index`, or None."""
-        return self.retention.get(op_index)
+        """Outer bounds of retained rows for this producer, or None."""
+        spans = self.retention.get(op_index)
+        return (spans[0][0], spans[-1][1]) if spans else None
 
     def execute(self, call=None, make_handle=_SimpleHandle) -> tuple[int, list[int], dict, list, str]:
         """Run all host and stage ops in dependency order and build `(part, tokens, inputs, keep, plan_json)`.

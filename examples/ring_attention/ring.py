@@ -43,9 +43,9 @@ finish = oi.op("kernel/finish.cu")
 class Tokens:
     """The tokens of a step that this rank works on: its own in prefill, all of them in decode."""
 
-    def __init__(self, step: oi.Step, cp: oi.CommGroup, kv: oi.CacheGroup):
+    def __init__(self, step: oi.Step, cp: oi.CommGroup, kv: oi.CacheGroup, apart: bool):
         slots = step.paged(kv).write_slots
-        self.apart, self.pages, self.cp = step.prefill, step.paged(kv).block_table, cp
+        self.apart, self.pages, self.cp = apart, step.paged(kv).block_table, cp
         if self.apart:
             pick = lambda r: own_tokens(step.token_ids, step.positions, step.cu_seqlens_q, slots,  # noqa: E731
                                         step.sample_indices, rank=r, size=cp.size, block=BLOCK)
@@ -101,8 +101,16 @@ class Model(oi.Module):
         self.layers = oi.ModuleList(Layer(cfg, i, self.kv, cp) for i in range(cfg.layers) if cfg.is_full_attention(i))
         self.norm = norm(f"{HF}.norm.weight", cfg.hidden)
 
-    def forward(self, step: oi.Step):
-        tokens = Tokens(step, self.cp, self.kv)
+    @oi.entry(chunkable=True)
+    def read(self, step: oi.Step):
+        return self._compute(step, apart=True)
+
+    @oi.entry
+    def advance(self, step: oi.Step):
+        return self._compute(step, apart=False)
+
+    def _compute(self, step, *, apart):
+        tokens = Tokens(step, self.cp, self.kv, apart)
         h = embedding(tokens.ids, self.embed_tokens)
         for layer in self.layers:
             h = layer(h, tokens)
@@ -117,8 +125,7 @@ def engine(checkpoint: str, ranks: list[int], *, memory: int, max_seq_len: int =
     """`ranks`: those that share the tokens. Every row can leave most of a block unused on every rank: with many
     rows the activations take much more than the tokens need."""
     cfg = Config.from_checkpoint(checkpoint)
-    pages = oi.StepInputs(max_blocks=-(-max_seq_len // (BLOCK * len(ranks))))
-    return oi.Engine(lambda groups: oi.trace(Model(cfg, groups["cp"]), pages), checkpoint, ranks=[ranks],
+    return oi.Engine(lambda groups: Model(cfg, groups["cp"]), checkpoint, ranks=[ranks],
                      groups={"cp": len(ranks)}, memory=memory, max_seq_len=max_seq_len, max_tokens=max_tokens,
                      max_rows=max_rows)
 
@@ -131,4 +138,4 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args()
     lm = engine(a.checkpoint, list(range(len(a.gpus))), memory=int(a.memory_gb * (1 << 30)))
-    raise SystemExit(oi.serve(lambda p, req: p.lm.generate(req.tokens), lm=lm, devices=a.gpus, port=a.port))
+    raise SystemExit(oi.serve(lambda p, req: p.lm.advance.loop(p.lm.read.scan(req.tokens)), lm=lm, devices=a.gpus, port=a.port))

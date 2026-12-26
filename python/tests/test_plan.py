@@ -437,7 +437,7 @@ def test_multi_consumer_union_chained_reuse_and_unused_state_op():
     front = FakeFront({})
     parts = {"lm": _ServedEngine(front, 0, "lm", archive)}
 
-    # Unused state-writing op `aux` is preserved in call order, and retention takes union [100, 1000).
+    # Unused state-writing op `aux` is preserved in call order, and the gap between slices costs no storage.
     plan = RequestPlan()
     prog = ServedProgram(parts, _Call(), plan)
     h = prog.lm.read.scan(list(range(1000)))
@@ -450,7 +450,14 @@ def test_multi_consumer_union_chained_reuse_and_unused_state_op():
         {"entry": 2, "op": "call", "start": 872, "end": 1000, "source": 0},
         {"entry": 4, "op": "loop", "start": 0, "end": 0, "source": 2},
     ]
-    assert val.retained_rows(0) == (100, 1000)
+    assert val.retention[0] == [(100, 200), (872, 1000)]
+
+    too_big = RequestPlan()
+    lm = ServedProgram(parts, _Call(), too_big).lm
+    hidden = lm.read.scan(list(range(1000)))
+    lm.aux(hidden[:129])
+    with pytest.raises(ValueError, match="retained rows"):
+        too_big.finalize(lm.advance.loop(lm.refine(hidden[-128:])))
 
     # Chained reuse: read -> aux(h[-128:]) -> refine2(h2[-32:]) -> advance.loop.
     plan2 = RequestPlan()

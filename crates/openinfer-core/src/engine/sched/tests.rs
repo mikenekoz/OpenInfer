@@ -67,7 +67,7 @@ impl View for FakeView {
         self.limits
     }
 
-    fn prefill(&self, id: ReqId) -> (Pos, Vec<Checkpoint>) {
+    fn resume(&self, id: ReqId) -> (Pos, Vec<Checkpoint>) {
         let req = self.request(id).unwrap();
         let resume = self.resume_lens.get(&id).copied().unwrap_or(0);
         let start = if req.idle() { req.committed_len } else { resume };
@@ -96,7 +96,7 @@ fn default_demand(view: &FakeView, plan: &StepPlan) -> Vec<u32> {
     let mut paged = 0;
     for row in &plan.rows {
         let start = if plan.admit.contains(&row.req) {
-            view.prefill(row.req).0
+            view.resume(row.req).0
         } else {
             view.request(row.req).expect("row request exists").committed_len
         };
@@ -116,6 +116,9 @@ fn row(req: ReqId, num_tokens: u32) -> Row {
 
 fn waiting_req(id: ReqId, known_len: Pos) -> ReqView {
     ReqView {
+        entry: 0,
+        op: Op::Scan,
+        end: known_len,
         id,
         status: ReqStatus::Waiting,
         arrival: id,
@@ -129,6 +132,9 @@ fn waiting_req(id: ReqId, known_len: Pos) -> ReqView {
 
 fn running_req(id: ReqId, known_len: Pos, committed_len: Pos, output_remaining: u32) -> ReqView {
     ReqView {
+        entry: 0,
+        op: if known_len == committed_len + 1 { Op::Loop } else { Op::Scan },
+        end: known_len,
         id,
         status: ReqStatus::Running,
         arrival: id,
@@ -142,6 +148,9 @@ fn running_req(id: ReqId, known_len: Pos, committed_len: Pos, output_remaining: 
 
 fn inflight_req(id: ReqId, known_len: Pos, scheduled_len: Pos, committed_len: Pos) -> ReqView {
     ReqView {
+        entry: 0,
+        op: Op::Scan,
+        end: known_len,
         id,
         status: ReqStatus::Running,
         arrival: id,
@@ -155,6 +164,9 @@ fn inflight_req(id: ReqId, known_len: Pos, scheduled_len: Pos, committed_len: Po
 
 fn preempted_req(id: ReqId, known_len: Pos) -> ReqView {
     ReqView {
+        entry: 0,
+        op: Op::Scan,
+        end: known_len,
         id,
         status: ReqStatus::Preempted,
         arrival: id,
@@ -215,14 +227,17 @@ fn admit_in_order_limited_by_max_rows() {
     sched.on_events(0, &[arrived(1, 1), arrived(2, 2), arrived(3, 3)], &view);
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 10), row(2, 12)] }) }
+        Decision {
+            preempt: vec![],
+            step: Some(StepPlan { entry: 0, admit: vec![1, 2], rows: vec![row(1, 10), row(2, 12)] })
+        }
     );
 
     view.requests[0] = inflight_req(1, 10, 10, 0);
     view.requests[1] = inflight_req(2, 12, 12, 0);
     assert_eq!(
         sched.schedule(1, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 8)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![3], rows: vec![row(3, 8)] }) }
     );
 }
 
@@ -239,7 +254,10 @@ fn admit_limited_by_max_tokens_no_skipping() {
     // request 2 gets the 20 tokens left in the step; request 3 waits behind it
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![1, 2], rows: vec![row(1, 20), row(2, 20)] }) }
+        Decision {
+            preempt: vec![],
+            step: Some(StepPlan { entry: 0, admit: vec![1, 2], rows: vec![row(1, 20), row(2, 20)] })
+        }
     );
 
     view.requests[0] = inflight_req(1, 20, 20, 0);
@@ -247,7 +265,10 @@ fn admit_limited_by_max_tokens_no_skipping() {
     view.limits.max_tokens = 60;
     assert_eq!(
         sched.schedule(1, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(2, 30), row(3, 10)] }) }
+        Decision {
+            preempt: vec![],
+            step: Some(StepPlan { entry: 0, admit: vec![3], rows: vec![row(2, 30), row(3, 10)] })
+        }
     );
 }
 
@@ -265,7 +286,7 @@ fn admit_limited_by_budget_and_reserve_no_skipping() {
     // Available is 5; running(1) + admit(1) reserves 2, so req 2 (demand 3) fits, req 3 does not.
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 48)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![2], rows: vec![row(2, 48)] }) }
     );
 
     // First waiting request fails budget: must not skip ahead to smaller request 2.
@@ -277,7 +298,7 @@ fn admit_limited_by_budget_and_reserve_no_skipping() {
     view2.budgets[0] = budget(4, 0);
     assert_eq!(
         sched2.schedule(1, &view2),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![1], rows: vec![row(1, 48)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![1], rows: vec![row(1, 48)] }) }
     );
 }
 
@@ -299,7 +320,10 @@ fn decode_step_for_idle_running_requests() {
 
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1), row(5, 1)] }) }
+        Decision {
+            preempt: vec![],
+            step: Some(StepPlan { entry: 0, admit: vec![], rows: vec![row(1, 1), row(5, 1)] })
+        }
     );
 }
 
@@ -313,12 +337,13 @@ fn decode_streak_yields_to_waiting_requests() {
     );
     sched.on_events(0, &[arrived(1, 2)], &view);
 
-    let decode_one = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1)] }) };
+    let decode_one =
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![], rows: vec![row(1, 1)] }) };
     assert_eq!(sched.schedule(0, &view), decode_one);
     assert_eq!(sched.schedule(1, &view), decode_one);
     assert_eq!(
         sched.schedule(2, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 16)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![2], rows: vec![row(2, 16)] }) }
     );
 
     // Streak reset to 0; when waiting request 3 cannot fit, decode still runs past the streak limit.
@@ -327,8 +352,10 @@ fn decode_streak_yields_to_waiting_requests() {
     view.budgets[0] = budget(2, 0);
     sched.on_events(3, &[arrived(2, 3)], &view);
 
-    let decode_two =
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1), row(2, 1)] }) };
+    let decode_two = Decision {
+        preempt: vec![],
+        step: Some(StepPlan { entry: 0, admit: vec![], rows: vec![row(1, 1), row(2, 1)] }),
+    };
     assert_eq!(sched.schedule(3, &view), decode_two);
     assert_eq!(sched.schedule(4, &view), decode_two);
     assert_eq!(sched.schedule(5, &view), decode_two);
@@ -336,7 +363,7 @@ fn decode_streak_yields_to_waiting_requests() {
     view.budgets[0] = budget(20, 0);
     assert_eq!(
         sched.schedule(6, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 64)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![3], rows: vec![row(3, 64)] }) }
     );
     assert_eq!(sched.schedule(7, &view), decode_two);
 }
@@ -367,7 +394,7 @@ fn preemption_newest_first_spares_oldest_and_readmits_first() {
 
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![3, 2], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1)] }) }
+        Decision { preempt: vec![3, 2], step: Some(StepPlan { entry: 0, admit: vec![], rows: vec![row(1, 1)] }) }
     );
 
     // Preempted requests are readmitted in preemption order (3, then 2) before waiting req 4.
@@ -381,14 +408,17 @@ fn preemption_newest_first_spares_oldest_and_readmits_first() {
 
     assert_eq!(
         sched.schedule(1, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3, 2], rows: vec![row(3, 1), row(2, 17)] }) }
+        Decision {
+            preempt: vec![],
+            step: Some(StepPlan { entry: 0, admit: vec![3, 2], rows: vec![row(3, 1), row(2, 17)] })
+        }
     );
 
     view.requests[0] = inflight_req(2, 17, 17, 0);
     view.requests[1] = inflight_req(3, 17, 17, 16);
     assert_eq!(
         sched.schedule(2, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![4], rows: vec![row(4, 16)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![4], rows: vec![row(4, 16)] }) }
     );
 
     // Even if demand exceeds available in a secondary group, the oldest running request is spared.
@@ -402,7 +432,7 @@ fn preemption_newest_first_spares_oldest_and_readmits_first() {
 
     assert_eq!(
         sched_zero.schedule(0, &view_zero),
-        Decision { preempt: vec![2], step: Some(StepPlan { admit: vec![], rows: vec![row(1, 1)] }) }
+        Decision { preempt: vec![2], step: Some(StepPlan { entry: 0, admit: vec![], rows: vec![row(1, 1)] }) }
     );
 }
 
@@ -416,7 +446,7 @@ fn cancelled_requests_never_scheduled() {
 
     assert_eq!(
         sched.schedule(0, &view),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![2], rows: vec![row(2, 16)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![2], rows: vec![row(2, 16)] }) }
     );
 
     // Cancelled preempted request is removed from the front queue and never readmitted.
@@ -434,7 +464,7 @@ fn cancelled_requests_never_scheduled() {
     view2.budgets[0] = budget(100, 0);
     assert_eq!(
         sched2.schedule(1, &view2),
-        Decision { preempt: vec![], step: Some(StepPlan { admit: vec![3], rows: vec![row(3, 16)] }) }
+        Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![3], rows: vec![row(3, 16)] }) }
     );
 }
 

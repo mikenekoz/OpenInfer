@@ -23,11 +23,13 @@
       "count": 2,
       "total_ns": 200000
     },
-    "decode": {
-      "count": 2,
-      "total_ns": 200000
-    },
-    "committed_rows_per_s": 4000.0
+    "committed_rows_per_s": 4000.0,
+    "operations": {
+      "entry 0 loop": {
+        "count": 2,
+        "total_ns": 200000
+      }
+    }
   },
   "gpu": {
     "h2d_ns": {

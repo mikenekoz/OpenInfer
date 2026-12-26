@@ -56,10 +56,10 @@ fn defaults_are_filled_in_and_stable() {
         resolved["engine"],
         json!({
             "memory": 65536, "max_seq_len": 16, "max_tokens": 2048, "max_rows": 8,
-            "scheduler": {"component": "split", "decode_streak": 8},
+            "scheduler": {"component": "split", "loop_streak": 8},
             "kv": {"component": "kv_manager", "state_units": null, "index": {"component": "hash"},
                    "checkpoints": {"per_request": 2, "spacing": 256}},
-            "executor": {"component": "serial", "decode_buckets": null},
+            "executor": {"component": "serial", "buckets": null},
         })
     );
     assert_eq!(resolved["openinfer_version"], env!("CARGO_PKG_VERSION"));
@@ -75,7 +75,7 @@ fn given_parameters_are_kept() {
     let mut a = archive();
     a["engine"]["kv"] =
         json!({"component": "kv_manager", "index": {"component": "none"}, "checkpoints": {"spacing": 4}});
-    a["engine"]["executor"] = json!({"component": "serial", "decode_buckets": [1, 8]});
+    a["engine"]["executor"] = json!({"component": "serial", "buckets": [1, 8]});
     a["serve"] = json!({"anything": "the server reads this"});
     let resolved = serde_json::to_value(resolve(&a.to_string()).unwrap().archive).unwrap();
     assert_eq!(
@@ -83,7 +83,7 @@ fn given_parameters_are_kept() {
         json!({"component": "kv_manager", "state_units": null, "index": {"component": "none"},
                "checkpoints": {"per_request": 2, "spacing": 4}})
     );
-    assert_eq!(resolved["engine"]["executor"]["decode_buckets"], json!([1, 8]));
+    assert_eq!(resolved["engine"]["executor"]["buckets"], json!([1, 8]));
     assert_eq!(resolved["serve"], a["serve"]);
 }
 
@@ -118,8 +118,8 @@ fn limits_are_checked() {
         assert_eq!(error_with(&format!("/engine/{name}"), json!(0)), format!("engine.{name}: must be positive"));
     }
     assert_eq!(
-        error_with("/engine/executor", json!({"component": "serial", "decode_buckets": [8, 9]})),
-        "engine.executor: decode bucket 9 is outside 1..=8 (max_rows and max_tokens)"
+        error_with("/engine/executor", json!({"component": "serial", "buckets": [8, 9]})),
+        "engine.executor: bucket 9 is outside 1..=8 (max_rows and max_tokens)"
     );
     assert_eq!(
         error_with("/engine/kv", json!({"component": "kv_manager", "state_units": 0})),

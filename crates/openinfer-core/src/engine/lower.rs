@@ -91,7 +91,7 @@ pub struct LowerRow<'a> {
     /// Per `Layout::state` entry: the unit read (`None`: zero state) and the unit written.
     pub state: Vec<(Option<UnitId>, Option<UnitId>)>,
     /// Reserved checkpoints: absolute token count and destination units in `Layout::state` order.
-    pub checkpoints: Vec<(Pos, &'a [UnitId])>,
+    pub checkpoints: Vec<(Pos, &'a [Option<UnitId>])>,
 }
 
 /// A framework input ready to copy into the executor's staging buffer.
@@ -107,6 +107,8 @@ pub enum HostInput {
 /// A lowered step with its shape bindings and typed framework inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lowered {
+    pub entry: usize,
+    pub transfers: Vec<super::plan::Transfer>,
     pub bindings: Bindings,
     pub inputs: Vec<(String, HostInput)>,
 }
@@ -205,7 +207,7 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
             in_slots[i] = read.map_or(-1, |unit| unit.0 as i32);
             out_slots[i] = write.map_or(-1, |unit| unit.0 as i32);
             for &(pos, units) in &row.checkpoints {
-                ckpt_slots[row_start + (pos - row.start - 1) as usize] = units[g].0 as i32;
+                ckpt_slots[row_start + (pos - row.start - 1) as usize] = units[g].map_or(-1, |u| u.0 as i32);
             }
             row_start += row.tokens.len();
         }
@@ -225,7 +227,12 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
         inputs.push((input.name.clone(), HostInput::Own(input.pack(i, count, values))));
     }
 
-    Ok(Lowered { bindings: Bindings { t: Some(t as i64), b: Some(b as i64), p: None }, inputs })
+    Ok(Lowered {
+        entry: 0,
+        transfers: vec![],
+        bindings: Bindings { t: Some(t as i64), b: Some(b as i64), p: None },
+        inputs,
+    })
 }
 
 impl LowerRow<'_> {

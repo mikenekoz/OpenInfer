@@ -80,7 +80,7 @@ def test_end_to_end_cpu_capture(empty_checkpoint, tmp_path):
             return {"oi.next_ids": step.seq_lens}
 
     graph = oi.trace(Lengths(), inputs=oi.StepInputs(max_blocks=0))
-    cfg = dict(memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2, executor=oi.Serial(decode_buckets=[]))
+    cfg = dict(memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2, executor=oi.Serial(buckets=[]))
     path = tmp_path / "trace.json"
     engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(0, 3), gpu="step")).start()
     req = engine.submit([5, 6, 7], 3)
@@ -97,8 +97,8 @@ def test_end_to_end_cpu_capture(empty_checkpoint, tmp_path):
 
     assert summary["rounds"]["all"]["count"] == 3
     assert summary["rounds"]["idle"]["count"] == 0
-    assert summary["rounds"]["prefill"]["count"] == 1
-    assert summary["rounds"]["decode"]["count"] == 2
+    assert summary["rounds"]["operations"]["entry 0 scan"]["count"] == 1
+    assert summary["rounds"]["operations"]["entry 0 loop"]["count"] == 2
 
     assert summary["gpu"]["steps"] == 3
     assert summary["gpu"]["eager_steps"] == 3

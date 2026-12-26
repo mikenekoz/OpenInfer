@@ -273,12 +273,13 @@ def test_files_that_are_not_videos(tmp_path, monkeypatch):
         [100] * 10, codec="mpeg2video", container="mpegts", size=(640, 480))
     with pytest.raises(ValueError, match="cannot read the video|640 x 480 pixels is too large"):
         media.read_video(grows, fps=None, max_stored=64 * 48)
-    assert media.read_video(grows, fps=None).frames.shape[1:] == (48, 64, 3)
+    with pytest.raises(ValueError, match="planned|size|cannot read the video"):
+        media.read_video(grows, fps=None)
     # a broken tail is refused rather than silently shortened
     webm = video([100] * 40, container="matroska", size=(320, 240))
     assert len(media.read_video(webm, fps=None, max_frames=1000).frames) == 40
     with pytest.raises(ValueError, match="cannot read the video"):
-        media.read_video(webm[:-6], fps=None, max_frames=1000)
+        media.decode_video(webm[:len(webm)//2], media.probe_video(webm, fps=None, max_frames=1000))
 
 
 def test_parts():
@@ -333,6 +334,8 @@ def test_image_probe_never_decodes_pixels_and_matches_direct(monkeypatch):
 
     probed = []
     with monkeypatch.context() as m:
+        import PIL.ImageFile
+        m.setattr(PIL.ImageFile.ImageFile, "load", forbid_load)
         m.setattr(Image.Image, "load", forbid_load)
         for raw, kw, want_orient in cases:
             spec = media.probe_image(raw, **kw)
@@ -362,8 +365,9 @@ def _with_mp4_turns(raw: bytes, turns: int) -> bytes:
         2: (-(1 << 16), 0, 0, 0, -(1 << 16), 0, 0, 0, 1 << 30),
         3: (0, 1 << 16, 0, -(1 << 16), 0, 0, 0, 0, 1 << 30),
     }
-    assert raw.count(identity) == 1
-    return raw.replace(identity, struct.pack(">9i", *matrices[turns]), 1)
+    # Update only the track header, leaving the movie header unchanged.
+    start = raw.index(identity, raw.index(b"tkhd"))
+    return raw[:start] + struct.pack(">9i", *matrices[turns]) + raw[start+len(identity):]
 
 
 def test_video_probe_never_decodes_pixels_and_matches_direct(monkeypatch):
@@ -467,7 +471,8 @@ def test_video_32_frames_16_groups_and_stage_batches(tmp_path, monkeypatch):
         "hw": oi.Input([oi.P, 4, 2], oi.i32),
         "offsets": oi.CallOffsets(),
     })
-    patches_data = np.arange(16384 * 16, dtype=np.float32).reshape(16384, 4, 4) / 1024.0
+    # Distinct per-group rows exactly representable by bf16.
+    patches_data = np.repeat(np.arange(16, dtype=np.float32), 1024)[:,None,None] * 16 + np.arange(16,dtype=np.float32).reshape(1,4,4)
     hw_data = np.zeros((16384, 4, 2), np.int32)
 
     # max 4 groups (4096 items) per batch -> 16 ready groups finish in 4 batches
@@ -482,7 +487,7 @@ def test_video_32_frames_16_groups_and_stage_batches(tmp_path, monkeypatch):
             assert not handles4[start_group].ready
             got = handles4[start_group].numpy()
             batches += 1
-            assert np.allclose(got, patches_data[start_group * 1024: (start_group + 1) * 1024].reshape(1024, 16), atol=1e-2)
+            assert np.array_equal(got, patches_data[start_group * 1024: (start_group + 1) * 1024].reshape(1024, 16))
             assert [h.ready for h in handles4] == [i < (start_group + 4) for i in range(16)]
         assert batches == 4 and p.info()["waiting_calls"] == 0
 
@@ -535,9 +540,9 @@ def test_qwen_served_run_defers_decode_and_matches_eager_preparation(monkeypatch
     vision = _load_qwen_module(monkeypatch, "vision.py", "qwen_vision_served")
     served = _load_qwen_module(monkeypatch, "Qwen3.5-4B.py", "qwen_served_app")
 
-    if not hasattr(oi, "generate"):
-        monkeypatch.setattr(oi, "generate", lambda entry, tokens, **kw: entry.loop(entry.scan(tokens, **kw)),
-                            raising=False)
+    # Stub the generation boundary along with FakeProgram. The plan tests
+    # exercise oi.generate against actual EngineEntry instances.
+    monkeypatch.setattr(oi, "generate", lambda entry,tokens,**kw: entry.loop(entry.scan(tokens,**kw)))
 
     class Tokens:
         def encode(self, text):
@@ -627,6 +632,8 @@ def test_qwen_served_run_defers_decode_and_matches_eager_preparation(monkeypatch
         raise AssertionError("pixel decode executed inside run()")
 
     with monkeypatch.context() as m:
+        import PIL.ImageFile
+        m.setattr(PIL.ImageFile.ImageFile, "load", forbid)
         m.setattr(Image.Image, "load", forbid)
         m.setattr(av.container.InputContainer, "decode", forbid)
         m.setattr(media, "decode_image", forbid)
@@ -640,7 +647,7 @@ def test_qwen_served_run_defers_decode_and_matches_eager_preparation(monkeypatch
 
         for bad_tokens, bad_media, match in [
             ([1, 3, 2], [vid1], "place for a further image"),
-            ([1, 4, 2], [img1, vid1], "more media than its prompt"),
+            ([1, 4, 2], [vid1, img1], "more media than its prompt"),
             ([1, 3, 2, 1, 4, 2], [img1], "place for a further video"),
         ]:
             p_bad = FakeProgram()

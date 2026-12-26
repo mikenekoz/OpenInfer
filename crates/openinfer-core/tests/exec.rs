@@ -241,6 +241,8 @@ fn executor_device_keeps_extra_outputs_from_the_last_step() {
     for tokens in [vec![11i32, 12, 13], vec![42]] {
         let len = tokens.len() as i64;
         let step = Lowered {
+            entry: 0,
+            transfers: vec![],
             bindings: Bindings { t: Some(len), b: Some(1), p: None },
             inputs: vec![
                 ("oi.token_ids".into(), HostInput::I32(tokens.clone())),
@@ -270,7 +272,7 @@ fn executor_device_traced(g: Value, tracer: openinfer_api::trace::Tracer) -> Res
         graph_buckets: vec![],
         detail_groups: None,
     };
-    ExecutorDevice::new(Executor::new(graph, vec![], &arena, &host, cfg).unwrap(), None, tracer, GpuDetail::Step)
+    ExecutorDevice::new(vec![Executor::new(graph, vec![], &arena, &host, cfg).unwrap()], tracer, GpuDetail::Step)
 }
 
 #[test]
@@ -338,6 +340,8 @@ fn executor_device_stamps_steps_in_calibrated_windows() {
     let mut device = executor_device_traced(g, tracer.clone()).unwrap();
     assert_eq!(device.gpu_timing(), openinfer_core::trace::GpuDetail::Step);
     let step = Lowered {
+        entry: 0,
+        transfers: vec![],
         bindings: Bindings { t: Some(2), b: Some(1), p: None },
         inputs: vec![
             ("oi.token_ids".into(), HostInput::I32(vec![7, 8])),
@@ -482,6 +486,8 @@ fn executor_device_returns_requested_sampler_results_and_preserves_i64_seeds() {
     let seeds = [i64::MIN + 3, i64::MAX];
     for k in [-1, 0, 1] {
         let step = Lowered {
+            entry: 0,
+            transfers: vec![],
             bindings: Bindings { t: Some(2), b: Some(2), p: None },
             inputs: vec![
                 ("oi.sample.temperature".into(), HostInput::F32(vec![0.0, 0.75])),
@@ -877,7 +883,7 @@ fn staged_device_with(
 ) -> Result<ExecutorDevice, EngineError> {
     let groups = openinfer_core::engine::device::detail_groups(&graph, groups_of);
     let exec = executor_with_groups(graph, Bindings { t: Some(4), b: Some(4), p: None }, vec![], groups).unwrap();
-    ExecutorDevice::new(exec, None, tracer, detail)
+    ExecutorDevice::new(vec![exec], tracer, detail)
 }
 
 fn staged_device(tracer: openinfer_api::trace::Tracer, detail: GpuDetail) -> ExecutorDevice {
@@ -890,6 +896,8 @@ fn executor_device_reports_stages_and_nodes() {
     use openinfer_core::engine::Device;
 
     let step = Lowered {
+        entry: 0,
+        transfers: vec![],
         bindings: Bindings { t: Some(2), b: Some(1), p: None },
         inputs: vec![
             ("oi.token_ids".into(), HostInput::I32(vec![7, 8])),

@@ -165,6 +165,10 @@ pub trait Component: 'static {
 #[derive(Clone, Copy, Debug)]
 pub struct Env<'a> {
     pub graph: &'a Graph,
+    /// Further entry graphs, in archive order.
+    pub additional_graphs: &'a [&'a Graph],
+    /// State groups initialized by an operation that reuses positions.
+    pub local_states: &'a [&'a str],
     pub cache: &'a CacheSpec,
     /// Longest request (prompt and output).
     pub max_seq_len: u32,
@@ -185,7 +189,7 @@ impl<'a> Env<'a> {
         max_rows: u32,
         memory: u64,
     ) -> Self {
-        Self { graph, cache, max_seq_len, max_tokens, max_rows, memory }
+        Self { graph, additional_graphs: &[], local_states: &[], cache, max_seq_len, max_tokens, max_rows, memory }
     }
 }
 

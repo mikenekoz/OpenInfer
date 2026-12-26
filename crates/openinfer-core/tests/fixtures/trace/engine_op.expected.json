@@ -92,69 +92,72 @@
         "max": 0
       }
     },
-    "decode": {
-      "count": 3,
-      "duration_ns": {
+    "committed_rows_per_s": 5000.0,
+    "operations": {
+      "entry 0 loop": {
         "count": 3,
-        "min": 80000,
-        "mean": 100000.0,
-        "p50": 100000,
-        "p90": 120000,
-        "p99": 120000,
-        "max": 120000
+        "duration_ns": {
+          "count": 3,
+          "min": 80000,
+          "mean": 100000.0,
+          "p50": 100000,
+          "p90": 120000,
+          "p99": 120000,
+          "max": 120000
+        },
+        "total_ns": 300000,
+        "real_rows": {
+          "count": 3,
+          "min": 1,
+          "mean": 1.3333333333333333,
+          "p50": 1,
+          "p90": 2,
+          "p99": 2,
+          "max": 2
+        },
+        "tokens": {
+          "count": 3,
+          "min": 1,
+          "mean": 1.6666666666666667,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "max": 2
+        }
       },
-      "total_ns": 300000,
-      "real_rows": {
-        "count": 3,
-        "min": 1,
-        "mean": 1.3333333333333333,
-        "p50": 1,
-        "p90": 2,
-        "p99": 2,
-        "max": 2
-      },
-      "tokens": {
-        "count": 3,
-        "min": 1,
-        "mean": 1.6666666666666667,
-        "p50": 2,
-        "p90": 2,
-        "p99": 2,
-        "max": 2
+      "entry 0 scan": {
+        "count": 1,
+        "duration_ns": {
+          "count": 1,
+          "min": 160000,
+          "mean": 160000.0,
+          "p50": 160000,
+          "p90": 160000,
+          "p99": 160000,
+          "max": 160000
+        },
+        "total_ns": 160000,
+        "real_rows": {
+          "count": 1,
+          "min": 1,
+          "mean": 1.0,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "max": 1
+        },
+        "tokens": {
+          "count": 1,
+          "min": 4,
+          "mean": 4.0,
+          "p50": 4,
+          "p90": 4,
+          "p99": 4,
+          "max": 4
+        }
       }
     },
-    "prefill": {
-      "count": 1,
-      "duration_ns": {
-        "count": 1,
-        "min": 160000,
-        "mean": 160000.0,
-        "p50": 160000,
-        "p90": 160000,
-        "p99": 160000,
-        "max": 160000
-      },
-      "total_ns": 160000,
-      "real_rows": {
-        "count": 1,
-        "min": 1,
-        "mean": 1.0,
-        "p50": 1,
-        "p90": 1,
-        "p99": 1,
-        "max": 1
-      },
-      "tokens": {
-        "count": 1,
-        "min": 4,
-        "mean": 4.0,
-        "p50": 4,
-        "p90": 4,
-        "p99": 4,
-        "max": 4
-      }
-    },
-    "decode_buckets": [
+    "loop_buckets": [
       {
         "rows": 1,
         "rounds": 1,
@@ -219,8 +222,7 @@
           "max": 52000
         }
       }
-    ],
-    "committed_rows_per_s": 5000.0
+    ]
   },
   "cpu": {
     "phases": [
@@ -486,7 +488,7 @@
     "level": "op",
     "tables": [
       {
-        "kind": "decode",
+        "kind": "entry 0 loop",
         "steps": 3,
         "compute_ns": 136000,
         "stages": [
@@ -614,7 +616,7 @@
         }
       },
       {
-        "kind": "prefill",
+        "kind": "entry 0 scan",
         "steps": 1,
         "compute_ns": 70000,
         "stages": [

@@ -251,6 +251,7 @@ struct GpuClock {
 }
 
 pub struct ExecutorDevice {
+    retained: Option<super::retained::Retained>,
     runners: Vec<Runner>,
     /// Index of the first sampling entry in `runners`.
     first_sampling: usize,
@@ -274,6 +275,9 @@ pub struct ExecutorDevice {
 
 /// An entry graph's executor, and what goes in and out by name.
 struct Runner {
+    arg: Option<(String, u64)>,
+    chunkable: bool,
+    reuse: bool,
     exec: Executor,
     input_names: Vec<String>,
     debug_outputs: Vec<(String, DType)>,
@@ -292,7 +296,7 @@ impl Runner {
             .filter(|(name, _)| !matches!(name.as_str(), NEXT_IDS | LOGPROBS | TOP_IDS | TOP_VALUES))
             .map(|(name, &id)| (name.clone(), graph.tensors()[id].dtype))
             .collect();
-        Self { exec, input_names, debug_outputs, samples, detail }
+        Self { exec, input_names, debug_outputs, samples, detail, arg: None, chunkable: true, reuse: false }
     }
 }
 
@@ -307,7 +311,7 @@ impl ExecutorDevice {
             return Err(EngineError::Config("an engine needs at least one entry".into()));
         }
         let gpu_timing = gpu_timing.max(GpuDetail::Step);
-        let mut runners = Vec::with_capacity(executors.len());
+        let mut runners: Vec<Runner> = Vec::with_capacity(executors.len());
         let mut capabilities: Option<DeviceCapabilities> = None;
         let mut first_sampling: Option<usize> = None;
         let mut model_inputs: Vec<ModelInput> = Vec::new();
@@ -365,6 +369,7 @@ impl ExecutorDevice {
         let gpu_track = tracer.tag("gpu stream 0");
         Ok(Self {
             runners,
+            retained: None,
             first_sampling,
             others: None,
             capabilities,
@@ -377,6 +382,35 @@ impl ExecutorDevice {
             gpu_timing,
             graph_sites: Vec::new(),
         })
+    }
+
+    pub(super) fn configure_entries(
+        &mut self,
+        entries: &[crate::config::EntrySource],
+        retained: Option<super::retained::Retained>,
+    ) -> Result<(), EngineError> {
+        self.retained = retained;
+        for (runner, spec) in self.runners.iter_mut().zip(entries) {
+            runner.chunkable = spec.chunkable;
+            runner.reuse = spec.positions == crate::config::Positions::Reuse;
+            if !runner.samples {
+                runner.debug_outputs.clear();
+            }
+            if let Some(name) = spec.args.first() {
+                if spec.args.len() != 1 {
+                    return Err(EngineError::Config("an entry takes at most one intermediate tensor".into()));
+                }
+                let graph = runner.exec.graph();
+                let (_, id) = graph.inputs().find(|(n, _)| n == name).expect("validated argument");
+                runner.arg = Some((name.clone(), super::retained::row_bytes(graph, id)?));
+            }
+        }
+        self.model_inputs.retain(|input| {
+            self.runners
+                .iter()
+                .any(|r| r.input_names.contains(&input.name) && r.arg.as_ref().is_none_or(|(n, _)| n != &input.name))
+        });
+        Ok(())
     }
 
     /// The first sampling entry's executor.
@@ -545,10 +579,7 @@ fn check_non_sampling(graph: &Graph) -> Result<(), EngineError> {
         )));
     }
     if tensor.dtype.element_bytes().is_none() {
-        return Err(EngineError::Config(format!(
-            "output {OUTPUT:?}: {} is not a whole number of bytes",
-            tensor.dtype
-        )));
+        return Err(EngineError::Config(format!("output {OUTPUT:?}: {} is not a whole number of bytes", tensor.dtype)));
     }
     if let TensorKind::View { strides, .. } = &tensor.kind {
         let contiguous = |t, b| {
@@ -642,15 +673,52 @@ impl Device for ExecutorDevice {
         self.runners.iter().find_map(|r| graph_block_table_width(r.exec.graph(), group))
     }
 
-    fn decode_bucket(&self, rows: u32) -> Option<Bindings> {
-        self.entry_bucket(self.first_sampling, rows)
+    fn local_state(&self, name: &str) -> bool {
+        let out = cache_input(name, "out_slots");
+        self.runners.iter().any(|r| r.reuse && r.input_names.contains(&out))
     }
 
-    fn entry_bucket(&self, entry: usize, rows: u32) -> Option<Bindings> {
+    fn writes_state(&self, entry: usize, name: &str) -> bool {
+        self.runners[entry].input_names.contains(&cache_input(name, "out_slots"))
+    }
+
+    fn validate_operation(
+        &self,
+        op: &super::plan::Operation,
+        source: Option<usize>,
+        sample: bool,
+    ) -> Result<(), EngineError> {
+        use super::plan::Op;
+        let bad = |s: &str| EngineError::Request(format!("entry {}: {s}", op.entry));
+        let r = self.runners.get(op.entry).ok_or_else(|| bad("unknown entry"))?;
+        if r.samples != sample {
+            return Err(bad("wrong result type for operation"));
+        }
+        if op.op == Op::Scan && !r.chunkable {
+            return Err(bad("scan requires a chunkable entry"));
+        }
+        let reuse = op.op == Op::Call && source.is_some();
+        if reuse != r.reuse || reuse != r.arg.is_some() {
+            return Err(bad("wrong position rule or missing argument"));
+        }
+        if let (Some((name, _)), Some(index)) = (&r.arg, source) {
+            let src = self.runners[index].exec.graph();
+            let id = src.outputs().get("output").ok_or_else(|| bad("producer has no output"))?;
+            let from = &src.tensors()[*id];
+            let dst = r.exec.graph();
+            let (_, input) = dst.inputs().find(|(n, _)| n == name).expect("entry argument");
+            let to = &dst.tensors()[input];
+            if from.dtype != to.dtype || from.shape != to.shape {
+                return Err(bad("incompatible intermediate tensor"));
+            }
+        }
+        Ok(())
+    }
+
+    fn entry_bucket(&self, entry: usize, tokens: u32, rows: u32) -> Option<Bindings> {
         let runner = self.runners.get(entry)?;
-        let rows = rows as i64;
-        let buckets = runner.exec.buckets();
-        buckets.filter(|b| b.t == b.b && b.b.is_some_and(|n| n >= rows)).min_by_key(|b| b.b).copied()
+        // Every padded row contributes exactly one token.
+        runner.exec.buckets().filter(|b|matches!((b.t,b.b),(Some(t),Some(n)) if n>=i64::from(rows) && t-i64::from(tokens)==n-i64::from(rows))).min_by_key(|b|b.b).copied()
     }
 
     fn gpu_timing(&self) -> GpuDetail {
@@ -701,7 +769,7 @@ impl Device for ExecutorDevice {
         // stamp only with a calibration made for the window that is on; the layout chosen here is
         // also the one reported
         let clock = self.clock.filter(|c| self.tracer.enabled(&trace::GPU) && c.window == self.tracer.window());
-        let Runner { exec, input_names, debug_outputs, samples, detail } = &mut self.runners[step.entry];
+        let Runner { exec, input_names, debug_outputs, samples, detail, arg, .. } = &mut self.runners[step.entry];
         let samples = *samples;
         let detail = detail.as_ref();
         let layout = clock.map(|_| match detail {
@@ -711,9 +779,20 @@ impl Device for ExecutorDevice {
         let stage = trace_span!(self.tracer, trace::EXEC, "exec.stage");
         let mut inputs = exec.begin(step.bindings).map_err(err)?;
         for name in &*input_names {
-            let (_, values) = step.inputs.iter().find(|(n, _)| n == name).ok_or_else(|| {
-                EngineError::Device(format!("graph input {name:?} is not produced by the engine"))
-            })?;
+            if let Some((_, width)) = arg.as_ref().filter(|(n, _)| n == name) {
+                let content = self
+                    .retained
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Device("missing retained area".into()))?
+                    .input(step, *width)?;
+                // SAFETY: slots are allocated for the entire request and this rank owns the region.
+                unsafe { inputs.set_content(name, &content) }.map_err(err)?;
+                continue;
+            }
+            let (_, values) =
+                step.inputs.iter().find(|(n, _)| n == name).ok_or_else(|| {
+                    EngineError::Device(format!("graph input {name:?} is not produced by the engine"))
+                })?;
             match values {
                 HostInput::I32(values) => {
                     if name == TOP_LOGPROBS {
@@ -738,8 +817,17 @@ impl Device for ExecutorDevice {
             }
             .map_err(launch_err)?
         };
+        if let Some(storage) = &self.retained {
+            if let Err(error) = storage.save(step, exec, &ticket) {
+                let _ = stream.synchronize();
+                return Err(error);
+            }
+        }
         let wait = trace_span!(self.tracer, trace::EXEC, "exec.wait");
         let out = exec.finish(ticket).map_err(launch_err)?;
+        if step.transfers.iter().any(|t| t.save) {
+            stream.synchronize().map_err(|e| EngineError::Device(e.to_string()))?;
+        }
         drop(wait);
         let _s = trace_span!(self.tracer, trace::EXEC, "exec.read");
         if let (Some(clock), Some(stamps)) = (clock, out.stamps()) {

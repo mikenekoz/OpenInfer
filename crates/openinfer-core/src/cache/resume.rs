@@ -122,6 +122,15 @@ impl RestoreRules {
         Ok(Self { restore, base_block_size, step, checkpoint_stride, groups })
     }
 
+    /// Request-local state has no value at a shared prefix boundary.
+    pub(crate) fn exclude_local_state(&mut self, group: GroupId) {
+        assert_eq!(self.groups[group], GroupRule::Checkpoint);
+        self.groups[group] = GroupRule::Inactive;
+        if !self.groups.contains(&GroupRule::Checkpoint) {
+            self.checkpoint_stride = None;
+        }
+    }
+
     pub fn restore(&self) -> StateRestore {
         self.restore
     }

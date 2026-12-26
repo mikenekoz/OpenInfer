@@ -30,7 +30,7 @@ def test_single_rank_engine_refuses_communicating_graph(empty_checkpoint, tmp_pa
             return {"oi.next_ids": op(step.seq_lens, comm=tp)}
 
     engine = oi.Engine(oi.trace(M(), inputs=oi.StepInputs(max_blocks=0)), empty_checkpoint, memory=1 << 16,
-                       max_seq_len=32, max_tokens=32, max_rows=1, executor=oi.Serial(decode_buckets=[]))
+                       max_seq_len=32, max_tokens=32, max_rows=1, executor=oi.Serial(buckets=[]))
     with pytest.raises(ValueError, match="all_reduce.*communicates with other ranks.*single"):
         engine.start()
 
@@ -47,7 +47,7 @@ def test_checkpoint_hints_and_info(empty_checkpoint):
             return {"oi.next_ids": step.seq_lens, "slots": step.state(state).ckpt_slots}
 
     graph = oi.trace(Slots(), inputs=oi.StepInputs(max_blocks=0))
-    cfg = dict(memory=1 << 16, max_seq_len=32, max_tokens=32, max_rows=1, executor=oi.Serial(decode_buckets=[]))
+    cfg = dict(memory=1 << 16, max_seq_len=32, max_tokens=32, max_rows=1, executor=oi.Serial(buckets=[]))
 
     def start(**kv):
         return oi.Engine(graph, empty_checkpoint, **cfg, kv=oi.KVManager(state_units=8, **kv)).start()
@@ -95,7 +95,7 @@ def test_sampler_events(empty_checkpoint):
 
     graph = oi.trace(Echo(), inputs=oi.StepInputs(max_blocks=0))
     engine = oi.Engine(graph, empty_checkpoint, memory=1 << 16, max_seq_len=8, max_tokens=8, max_rows=2,
-                       executor=oi.Serial(decode_buckets=[])).start()
+                       executor=oi.Serial(buckets=[])).start()
 
     def submit():
         return engine.submit([2], 1, temperature=0.75, top_p=0.5, top_k=3, min_p=0.25,
@@ -122,7 +122,7 @@ def test_trace_capture(empty_checkpoint, tmp_path):
             return {"oi.next_ids": step.seq_lens}
 
     graph = oi.trace(Lengths(), inputs=oi.StepInputs(max_blocks=0))
-    cfg = dict(memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2, executor=oi.Serial(decode_buckets=[]))
+    cfg = dict(memory=1 << 16, max_seq_len=16, max_tokens=16, max_rows=2, executor=oi.Serial(buckets=[]))
     path = tmp_path / "trace.json"
     engine = oi.Engine(graph, empty_checkpoint, **cfg, trace=oi.Trace(path, steps=(1, 2))).start()
     assert engine.trace_status() == {"path": str(path), "state": "armed"}
@@ -137,8 +137,8 @@ def test_trace_capture(empty_checkpoint, tmp_path):
     trace = json.loads(path.read_text())["traceEvents"]
     # each round's span is named after what it ran
     steps = [e for e in trace if e.get("cat") == "engine" and e["ph"] == "X"
-             and (e["name"].startswith("decode B=") or e["name"] in ("prefill", "mixed", "idle"))]
-    assert [(e["name"], e["args"]["now"]) for e in steps] == [("decode B=1", 3), ("decode B=1", 4)]  # first skipped
+             and (e["name"].startswith("entry ") or e["name"] == "idle")]
+    assert [(e["name"], e["args"]["now"]) for e in steps] == [("entry 0 loop", 3), ("entry 0 loop", 4)]  # first skipped
     assert status["events"] == sum(e["ph"] != "M" for e in trace)
     engine.stop_trace()  # closed already: nothing to do
 
@@ -210,7 +210,7 @@ def test_qwen_generate():
 
     def run(index):
         desc = oi.Engine(graph, checkpoint, memory=3 << 30, max_seq_len=64, max_tokens=64, max_rows=2,
-                         kv=oi.KVManager(index=index), executor=oi.Serial(decode_buckets=[1, 2]))
+                         kv=oi.KVManager(index=index), executor=oi.Serial(buckets=[1, 2]))
         with desc.start() as engine:
             tokens = engine.generate(prompts, max_new_tokens=8)
             assert [len(seq) for seq in tokens] == [8, 8]
@@ -231,7 +231,7 @@ def own_inputs_engine(checkpoint, **kw):
 
     graph = oi.trace(M(), inputs=oi.StepInputs(max_blocks=0))
     return oi.Engine(graph, checkpoint, memory=1 << 16, max_seq_len=16, max_rows=2,
-                     executor=oi.Serial(decode_buckets=[1, 2]), **{"max_tokens": 4, **kw})
+                     executor=oi.Serial(buckets=[1, 2]), **{"max_tokens": 4, **kw})
 
 
 def test_own_inputs_reach_the_graph(empty_checkpoint, tmp_path):
@@ -313,7 +313,7 @@ def test_a_graph_for_prefill(empty_checkpoint):  # noqa: F811
             return {"oi.next_ids": step.seq_lens, "which": step.token_ids}
 
     engine = oi.Engine(Model(), empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
-                       executor=oi.Serial(decode_buckets=[1, 2]))
+                       executor=oi.Serial(buckets=[1, 2]))
     entries = engine.to_dict()["model"]["entries"]
     assert [(e["name"], e["chunkable"], set(e["graph"]["outputs"])) for e in entries] == [
         ("prefill", True, {"oi.next_ids", "which", "media"}),
@@ -382,7 +382,7 @@ def test_three_entries_with_hidden_edge_and_reload(empty_checkpoint, tmp_path):
             return {"oi.next_ids": step.seq_lens, "tok": step.token_ids, "pos": step.positions}
 
     desc = oi.Engine(ThreeEntries(), empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
-                     executor=oi.Serial(decode_buckets=[1, 2]))
+                     executor=oi.Serial(buckets=[1, 2]))
     saved = tmp_path / "three.json"
     desc.save(saved)
     loaded = oi.Engine.load(saved)
@@ -409,8 +409,8 @@ def test_three_entries_with_hidden_edge_and_reload(empty_checkpoint, tmp_path):
     req1, steps1 = run_once(desc)
     req2, steps2 = run_once(loaded)
     assert [(ev, out) for ev, out in steps1] == [
-        ([], {"output": [[0, 1], [2, 3], [4, 5], [6, 7]]}),
-        ([], {"output": [[8, 9], [10, 11]]}),
+        ([], {}),
+        ([], {}),
         ([(req1, 6, None)], {"hidden": [[6, 7], [8, 9], [10, 11]], "pos": [3, 4, 5]}),
         ([(req1, 7, None)], {"tok": [6], "pos": [6]}),
         ([(req1, 8, "length")], {"tok": [7], "pos": [7]}),

@@ -449,7 +449,7 @@ def decode_video(data: Medium | bytes, spec: VideoSpec) -> Video:
                     raise ValueError(f"video decoded more than the planned {spec.total} frames")
                 if frame.width * frame.height > spec.max_stored:
                     raise ValueError(f"a video of {frame.width} x {frame.height} pixels is too large")
-                if i == 0 and spec.coded != (0, 0) and (int(frame.height), int(frame.width)) != spec.coded:
+                if spec.coded != (0, 0) and (int(frame.height), int(frame.width)) != spec.coded:
                     raise ValueError(f"first frame size {(frame.height, frame.width)} does not match planned {spec.coded}")
                 turns = round(frame.rotation / 90) % 4
                 if turns != spec.turns:
@@ -471,6 +471,8 @@ def decode_video(data: Medium | bytes, spec: VideoSpec) -> Video:
 
     if count != spec.total or done != wanted:
         raise ValueError(f"cannot read the video: decoded {count} frames, planned {spec.total}")
+    # AVI packet timestamps can be in storage order even when the decoder
+    # emits reordered frames. Compare the complete set, including duplicates.
     if tuple(sorted(seen_pts)) != spec.pts:
         raise ValueError("decoded video timestamps do not match planned packet timestamps")
     frames[wanted:] = frames[wanted - 1]

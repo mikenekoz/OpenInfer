@@ -78,6 +78,7 @@ pub struct Submit {
     pub stop_tokens: Vec<u32>,
     pub sampling: WireSampling,
     pub checkpoint_hints: Vec<u32>,
+    pub operations: Option<Vec<openinfer_core::engine::plan::Operation>>,
     pub stop: Vec<String>,
     /// The ids of the thinking tags, if the reply is to be split.
     pub think: Option<(u32, u32)>,
@@ -153,7 +154,13 @@ pub enum ToPeer {
     /// Before the first rank of an engine on several builds it: where the others meet it.
     Meet { part: usize, address: String, token: String },
     /// From the first rank to the others: run this step. Blobs: the inputs, but those of one byte.
-    Step { part: usize, bindings: [Option<i64>; 3], inputs: Vec<(String, WireStepInput)> },
+    Step {
+        part: usize,
+        entry: usize,
+        transfers: Vec<openinfer_core::engine::plan::Transfer>,
+        bindings: [Option<i64>; 3],
+        inputs: Vec<(String, WireStepInput)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,12 +200,14 @@ impl ToPeer {
             kind
         };
         let inputs = step.inputs.iter().map(|(name, value)| (name.clone(), wire(value))).collect();
-        (Self::Step { part, bindings: [t, b, p], inputs }, blobs)
+        (Self::Step { part, entry: step.entry, transfers: step.transfers.clone(), bindings: [t, b, p], inputs }, blobs)
     }
 }
 
 /// The step of a [`ToPeer::Step`].
 pub fn read_step(
+    entry: usize,
+    transfers: Vec<openinfer_core::engine::plan::Transfer>,
     [t, b, p]: [Option<i64>; 3],
     inputs: Vec<(String, WireStepInput)>,
     blobs: Vec<Vec<u8>>,
@@ -222,7 +231,7 @@ pub fn read_step(
         Ok::<_, String>((name, value))
     };
     let inputs = inputs.into_iter().map(one).collect::<Result<_, _>>()?;
-    Ok(Lowered { bindings: Bindings { t, b, p }, inputs })
+    Ok(Lowered { entry, transfers, bindings: Bindings { t, b, p }, inputs })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +375,8 @@ mod tests {
     fn steps_arrive_as_they_were() {
         let own = |base| HostInput::Own(InputContent { base, copies: Vec::new() });
         let step = Lowered {
+            entry: 1,
+            transfers: vec![],
             bindings: Bindings { t: Some(3), b: Some(1), p: None },
             inputs: vec![
                 ("oi.token_ids".into(), HostInput::I32(vec![1, -2, i32::MAX])),
@@ -379,12 +390,13 @@ mod tests {
         let (message, blobs) = ToPeer::step(4, &step);
         let mut wire = Vec::new();
         write_frame(&mut wire, &message, &blobs).unwrap();
-        let Some((ToPeer::Step { part: 4, bindings, inputs }, blobs)) = read_frame(&mut wire.as_slice()).unwrap()
+        let Some((ToPeer::Step { part: 4, entry, transfers, bindings, inputs }, blobs)) =
+            read_frame(&mut wire.as_slice()).unwrap()
         else {
             panic!("another message")
         };
-        assert_eq!(read_step(bindings, inputs.clone(), blobs).unwrap(), step);
-        assert!(read_step(bindings, inputs, Vec::new()).is_err());
+        assert_eq!(read_step(entry, transfers.clone(), bindings, inputs.clone(), blobs).unwrap(), step);
+        assert!(read_step(entry, transfers, bindings, inputs, Vec::new()).is_err());
     }
 
     #[test]

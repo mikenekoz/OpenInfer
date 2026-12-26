@@ -33,7 +33,7 @@ class Reader(oi.Module):
 
 def reader(checkpoint, **kw):
     return oi.Engine(oi.trace(Reader(), inputs=oi.StepInputs(max_blocks=0)), checkpoint, memory=1 << 20,
-                     max_seq_len=16, max_rows=2, executor=oi.Serial(decode_buckets=[1, 2]), **{"max_tokens": 4, **kw})
+                     max_seq_len=16, max_rows=2, executor=oi.Serial(buckets=[1, 2]), **{"max_tokens": 4, **kw})
 
 
 def rows(first, n):

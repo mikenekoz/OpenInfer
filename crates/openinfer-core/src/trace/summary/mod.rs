@@ -16,7 +16,7 @@
 //! Events come in the order their spans ended (a child before its
 //! parent, threads interleaved): spans are sorted per thread, request events per request, after the
 //! pass. Names are recognized by structure where they vary: on the engine thread, a round span is
-//! named `decode B=<rows>`, `prefill`, `mixed`, or `idle`; on the GPU track (the pseudo-thread named
+//! named `entry <id> <operation>`, or `idle`; on the GPU track (the pseudo-thread named
 //! `gpu stream 0`, or failing that the one carrying `gpu.h2d` / `gpu.graph B=<b>` / `gpu.eager` /
 //! `gpu.d2h` / `gpu.clock`) a span with `group` and `stage` args is a stage (named by
 //! `args.stage`), one with `node` and `op` args an op (named by `args.op`, belonging to the
@@ -114,7 +114,7 @@ pub struct Quality {
     pub unknown_events: u64,
     /// Events of external components (a category with a dot), by category.
     pub external_events: BTreeMap<String, u64>,
-    /// Engine-thread spans with no enclosing round span (`decode B=<rows>`, `prefill`, `mixed`, or
+    /// Engine-thread spans with no enclosing round span (`entry <id> <operation>`, or
     /// `idle`: the round's own span was dropped or truncated, or the window opened or closed
     /// between them).
     pub orphan_spans: u64,
@@ -137,21 +137,17 @@ pub struct Clock {
     pub offset_drift_ns: i64,
 }
 
-/// Scheduling rounds (`decode B=<rows>`, `prefill`, `mixed`, and `idle` spans on the engine thread).
+/// Scheduling rounds (`entry <id> <operation>`, and `idle` spans on the engine thread).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rounds {
     pub all: RoundKind,
     /// `idle` rounds: nothing ran on the device.
     pub idle: RoundKind,
-    /// Device rounds with `t == b` (`decode B=<rows>`): one token per row.
-    pub decode: RoundKind,
-    /// Device rounds with `t != b` (`prefill` and `mixed`): prompt chunks, alone or mixed with
-    /// decode rows.
-    pub prefill: RoundKind,
-    /// Decode rounds by bucket `b`, ascending.
-    pub decode_buckets: Vec<Bucket>,
-    /// Real rows (`engine.commit` `rows`) of all rounds per second of the window: in a decode-only
-    /// capture the output tokens per second.
+    /// Executed operations keyed by entry and operation name.
+    pub operations: BTreeMap<String, RoundKind>,
+    /// Loop steps by padded batch size.
+    pub loop_buckets: Vec<Bucket>,
+    /// Committed rows per second, padding excluded.
     pub committed_rows_per_s: f64,
 }
 
@@ -167,7 +163,7 @@ pub struct RoundKind {
     pub tokens: Stats<u64>,
 }
 
-/// Decode rounds of one bucket.
+/// Loop rounds of one bucket.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Bucket {
     /// Rows of the bucket (the round's `b` arg).
@@ -243,14 +239,13 @@ pub struct Gpu {
 pub struct Detail {
     /// `"layer"` or `"op"` (op spans present).
     pub level: String,
-    /// One table per kind of step present, decode first: decode (`t == b` in the compute span's
-    /// args) and prefill (`t != b`).
+    /// One table per entry and operation.
     pub tables: Vec<DetailTable>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DetailTable {
-    /// `"decode"` or `"prefill"`.
+    /// Entry and operation, or unknown for unpaired GPU events.
     pub kind: String,
     /// Whole steps (both copies recorded) of this kind with stage spans.
     pub steps: u64,

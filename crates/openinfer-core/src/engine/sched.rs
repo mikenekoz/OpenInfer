@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 
 use openinfer_api::prefix::Pos;
 
-use super::ReqId;
+use super::{plan::Op, ReqId};
 pub use crate::cache::manager::CheckpointPolicy;
 use crate::cache::manager::{CheckpointTier, Tick};
 
@@ -59,6 +59,9 @@ pub enum ReqStatus {
 /// One request as the scheduler sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReqView {
+    pub entry: usize,
+    pub op: Op,
+    pub end: Pos,
     pub id: ReqId,
     pub status: ReqStatus,
     pub arrival: Tick,
@@ -115,8 +118,11 @@ pub trait View {
     /// By cache group.
     fn budgets(&self) -> &[GroupBudget];
     fn limits(&self) -> Limits;
+    fn retention_fits(&self, _admit: &[ReqId]) -> bool {
+        true
+    }
     /// Start of the next prefill row and the checkpoints selected for this admission.
-    fn prefill(&self, id: ReqId) -> (Pos, Vec<Checkpoint>);
+    fn resume(&self, id: ReqId) -> (Pos, Vec<Checkpoint>);
     /// Units per cache group that `plan` needs beyond what its requests already hold.
     fn demand(&self, plan: &StepPlan) -> Vec<u32>;
     /// Units per cache group that preempting running request `id` makes available (free, or
@@ -183,6 +189,7 @@ pub struct Row {
 /// The requests one step runs. Admitted requests must have a row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepPlan {
+    pub entry: usize,
     pub admit: Vec<ReqId>,
     pub rows: Vec<Row>,
 }
@@ -194,28 +201,11 @@ pub struct Decision {
     pub step: Option<StepPlan>,
 }
 
-/// M0 scheduler: prefill and decode in separate steps.
-///
-/// - Decode step: one row of one token for every idle running request with output remaining,
-///   in arrival order, at most `max_rows`. Taken when there is such a request, unless the last
-///   `decode_streak` steps were all decode steps and an admissible request waits.
-/// - Prefill step: admit waiting requests in order (preempted ones first, then by arrival)
-///   while they fit: rows `<= max_rows`, tokens `<= max_tokens`, and `demand <= available - reserve`
-///   in every group, where `reserve` is one unit per running request (including the ones admitted
-///   in this step) in every paged group and 0 in state groups. A request's row runs from its
-///   resume point towards `known_len`, but takes at most the tokens left in the step (so a prompt
-///   longer than a step advances in chunks instead of blocking the queue). Checkpoints inside the row do not split it. The first
-///   waiting request that does not fit stops admission (no skipping ahead).
-/// - Continuation rows: an idle running request with `committed_len + 1 < known_len` (an
-///   unfinished prompt) gets a row in the next prefill step, before any admission, cut the same
-///   way.
-/// - Preemption: when the decode step's demand exceeds `available` in some group, preempt
-///   running requests newest first (never the oldest running one) until it fits, counting what
-///   each victim gives back ([`View::freed_by`]); they go back to the front of the queue.
-/// - Nothing to do: `Decision::default()`.
+/// Batches one entry and operation at a time. Loop calls get bounded priority,
+/// while scans use the remaining token budget and calls are indivisible.
 #[derive(Debug)]
 pub struct SplitScheduler {
-    decode_streak: u32,
+    loop_streak: u32,
     streak: u32,
     /// Preempted requests waiting to be readmitted, in preemption order.
     preempted: VecDeque<ReqId>,
@@ -224,9 +214,9 @@ pub struct SplitScheduler {
 }
 
 impl SplitScheduler {
-    /// `decode_streak`: how many decode steps in a row before waiting requests get a chance.
-    pub fn new(decode_streak: u32) -> Self {
-        Self { decode_streak, streak: 0, preempted: VecDeque::new(), waiting: VecDeque::new() }
+    /// `loop_streak`: how many decode steps in a row before waiting requests get a chance.
+    pub fn new(loop_streak: u32) -> Self {
+        Self { loop_streak, streak: 0, preempted: VecDeque::new(), waiting: VecDeque::new() }
     }
 
     pub fn on_events(&mut self, now: Tick, events: &[TimedEvent], view: &dyn View) {
@@ -244,7 +234,15 @@ impl SplitScheduler {
         }
         for ev in events {
             match ev.kind {
-                Event::Arrived(id) => self.waiting.push_back(id),
+                Event::Arrived(id) => {
+                    let priority = view.request(id).map_or(0, |r| r.priority);
+                    let at = self
+                        .waiting
+                        .iter()
+                        .position(|&other| view.request(other).is_some_and(|r| r.priority < priority))
+                        .unwrap_or(self.waiting.len());
+                    self.waiting.insert(at, id);
+                }
                 Event::Cancelled(id) | Event::Finished(id) => {
                     self.preempted.retain(|&req| req != id);
                     self.waiting.retain(|&req| req != id);
@@ -258,11 +256,11 @@ impl SplitScheduler {
     /// The next step. Called when the engine can submit one.
     pub fn schedule(&mut self, now: Tick, view: &dyn View) -> Decision {
         let _ = now;
-        let decode_plan = build_decode(view);
-        let has_decode = !decode_plan.rows.is_empty();
+        let loop_plan = build_loop(view);
+        let has_loop = !loop_plan.rows.is_empty();
 
-        if !has_decode || self.streak >= self.decode_streak {
-            let (prefill, admitted_preempted, admitted_waiting) = self.build_prefill(view);
+        if !has_loop || self.streak >= self.loop_streak {
+            let (prefill, admitted_preempted, admitted_waiting) = self.build_inputs(view);
             if !prefill.rows.is_empty() {
                 self.preempted.drain(..admitted_preempted);
                 self.waiting.drain(..admitted_waiting);
@@ -271,14 +269,14 @@ impl SplitScheduler {
             }
         }
 
-        if has_decode {
-            return self.finalize_decode(decode_plan, view);
+        if has_loop {
+            return self.finalize_loop(loop_plan, view);
         }
 
         Decision::default()
     }
 
-    fn build_prefill(&self, view: &dyn View) -> (StepPlan, usize, usize) {
+    fn build_inputs(&self, view: &dyn View) -> (StepPlan, usize, usize) {
         let limits = view.limits();
         let max_rows = limits.max_rows as usize;
         let running = view.requests().iter().filter(|r| r.status == ReqStatus::Running).count() as u32;
@@ -290,10 +288,13 @@ impl SplitScheduler {
             if plan.rows.len() >= max_rows || tokens == limits.max_tokens {
                 break;
             }
-            if !req.idle() || req.committed_len + 1 >= req.known_len {
+            if !req.idle() || req.op == Op::Loop {
                 continue;
             }
-            let row = cut_row(req, view, limits.max_tokens - tokens);
+            let Some(row) = cut_row(req, view, limits.max_tokens - tokens, &plan) else {
+                continue;
+            };
+            plan.entry = req.entry;
             let count = row.num_tokens.get();
             plan.rows.push(row);
             if fits_budget(view, &plan, 0, &[]) {
@@ -317,7 +318,10 @@ impl SplitScheduler {
                 break;
             }
             let req = view.request(id).expect("queued request missing from view");
-            let row = cut_row(req, view, limits.max_tokens - tokens);
+            let Some(row) = cut_row(req, view, limits.max_tokens - tokens, &plan) else {
+                break;
+            };
+            plan.entry = req.entry;
             plan.admit.push(id);
             let count = row.num_tokens.get();
             plan.rows.push(row);
@@ -339,7 +343,7 @@ impl SplitScheduler {
         (plan, admitted_preempted, admitted_waiting)
     }
 
-    fn finalize_decode(&mut self, mut plan: StepPlan, view: &dyn View) -> Decision {
+    fn finalize_loop(&mut self, mut plan: StepPlan, view: &dyn View) -> Decision {
         let mut preempt = Vec::new();
         if !fits_budget(view, &plan, 0, &[]) {
             let running: Vec<ReqId> =
@@ -366,31 +370,45 @@ impl SplitScheduler {
     }
 }
 
-fn build_decode(view: &dyn View) -> StepPlan {
+fn build_loop(view: &dyn View) -> StepPlan {
     let limits = view.limits();
     let cap = limits.max_rows.min(limits.max_tokens) as usize;
     let one = NonZeroU32::new(1).unwrap();
+    let mut entry = None;
     let rows = view
         .requests()
         .iter()
-        .filter(|r| r.idle() && r.committed_len + 1 == r.known_len && r.output_remaining > 0)
+        .filter(|r| r.idle() && r.op == Op::Loop && r.output_remaining > 0)
+        .filter(|r| *entry.get_or_insert(r.entry) == r.entry)
         .take(cap)
         .map(|r| Row { req: r.id, num_tokens: one, checkpoints: Vec::new() })
         .collect();
-    StepPlan { admit: Vec::new(), rows }
+    StepPlan { entry: entry.unwrap_or(0), admit: Vec::new(), rows }
 }
 
 /// Only the remaining token budget cuts a prefill row.
-fn cut_row(req: &ReqView, view: &dyn View, max_tokens: u32) -> Row {
-    let (start, mut checkpoints) = view.prefill(req.id);
-    let count = (req.known_len - start).min(max_tokens);
+fn cut_row(req: &ReqView, view: &dyn View, max_tokens: u32, plan: &StepPlan) -> Option<Row> {
+    if let Some(first) = plan.rows.first() {
+        if req.entry != plan.entry || req.op != view.request(first.req)?.op {
+            return None;
+        }
+    }
+    let (start, mut checkpoints) = view.resume(req.id);
+    let remaining = req.end - start;
+    if req.op == Op::Call && remaining > max_tokens {
+        return None;
+    }
+    let count = remaining.min(max_tokens);
     checkpoints.retain(|c| start < c.pos && c.pos <= start + count);
-    Row { req: req.id, num_tokens: NonZeroU32::new(count).expect("row must have at least one token"), checkpoints }
+    Some(Row { req: req.id, num_tokens: NonZeroU32::new(count)?, checkpoints })
 }
 
 /// `plan` fits every group, keeping `reserve` units free in every paged group; `credit` (by
 /// group, possibly empty) is available on top of the budgets.
 fn fits_budget(view: &dyn View, plan: &StepPlan, reserve: u32, credit: &[u32]) -> bool {
+    if !plan.admit.is_empty() && !view.retention_fits(&plan.admit) {
+        return false;
+    }
     let demand = view.demand(plan);
     view.budgets().iter().zip(demand).enumerate().all(|(g, (b, d))| {
         let reserve = if b.paged { reserve } else { 0 };

@@ -220,17 +220,9 @@ struct ChildSpan {
     kind: ChildKind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RoundKindTag {
-    Idle,
-    Decode,
-    Prefill,
-    Mixed,
-}
-
 struct RoundSpan {
     span: Span,
-    kind: RoundKindTag,
+    kind: String,
     t: Option<u64>,
     b: Option<u64>,
 }
@@ -247,8 +239,6 @@ struct GpuStepAcc {
     graph: Option<Span>,
     eager: Option<Span>,
     d2h: Option<Span>,
-    t: Option<u64>,
-    b: Option<u64>,
     stages: BTreeMap<u64, (u32, u64)>,
     nodes: BTreeMap<u64, (u32, u32, u64)>,
 }
@@ -557,12 +547,8 @@ impl Accumulator {
                             st.h2d = Some(span);
                         } else if is_gpu_graph(name) {
                             st.graph = Some(span);
-                            st.t = arg_u64(args, "t");
-                            st.b = arg_u64(args, "b");
                         } else if name == "gpu.eager" {
                             st.eager = Some(span);
-                            st.t = arg_u64(args, "t");
-                            st.b = arg_u64(args, "b");
                         } else {
                             st.d2h = Some(span);
                         }
@@ -632,8 +618,8 @@ impl Accumulator {
 
         let mut all_acc = RoundKindAcc::default();
         let mut idle_acc = RoundKindAcc::default();
-        let mut decode_acc = RoundKindAcc::default();
-        let mut prefill_acc = RoundKindAcc::default();
+        let mut ops = BTreeMap::<String, RoundKindAcc>::new();
+        let mut step_ops = BTreeMap::new();
         let mut bucket_accs: BTreeMap<u64, BucketAcc> = BTreeMap::new();
         let mut total_committed_rows = 0u64;
 
@@ -700,15 +686,19 @@ impl Accumulator {
                     cpu_steps.entry(k).or_default().wait_end_ns = Some(we);
                 }
 
-                let tokens = if round.kind == RoundKindTag::Idle { 0 } else { round.t.unwrap_or(0) };
+                let tokens = if round.kind == "idle" { 0 } else { round.t.unwrap_or(0) };
                 all_acc.push(round_span.dur_ns, real_rows, tokens);
                 if let Some(rr) = real_rows {
                     total_committed_rows += rr;
                 }
-                match (round.kind, round.t, round.b) {
-                    (RoundKindTag::Idle, _, _) => idle_acc.push(round_span.dur_ns, real_rows, 0),
-                    (_, Some(t), Some(b)) if t == b => {
-                        decode_acc.push(round_span.dur_ns, real_rows, t);
+                if round.kind == "idle" {
+                    idle_acc.push(round_span.dur_ns, real_rows, 0);
+                } else {
+                    ops.entry(round.kind.clone()).or_default().push(round_span.dur_ns, real_rows, tokens);
+                    if let Some(step) = round_step {
+                        step_ops.insert(step, round.kind.clone());
+                    }
+                    if let Some(b) = round.b.filter(|_| round.kind.ends_with(" loop")) {
                         let bacc = bucket_accs.entry(b).or_default();
                         bacc.rounds += 1;
                         bacc.durs.push(round_span.dur_ns);
@@ -720,15 +710,6 @@ impl Accumulator {
                         {
                             bacc.gpu_compute.push(comp.dur_ns);
                         }
-                    }
-                    (_, Some(t), Some(b)) if t != b => {
-                        prefill_acc.push(round_span.dur_ns, real_rows, t);
-                    }
-                    (RoundKindTag::Prefill | RoundKindTag::Mixed, _, _) => {
-                        prefill_acc.push(round_span.dur_ns, real_rows, tokens);
-                    }
-                    (RoundKindTag::Decode, _, _) => {
-                        decode_acc.push(round_span.dur_ns, real_rows, tokens);
                     }
                 }
 
@@ -759,7 +740,7 @@ impl Accumulator {
 
         let all_rounds = all_acc.finish();
         let all_total_ns = all_rounds.total_ns;
-        let decode_buckets = bucket_accs
+        let loop_buckets = bucket_accs
             .into_iter()
             .map(|(rows, bacc)| {
                 let sum_real: u64 = bacc.real_rows.iter().sum();
@@ -778,9 +759,8 @@ impl Accumulator {
         let rounds = Rounds {
             all: all_rounds,
             idle: idle_acc.finish(),
-            decode: decode_acc.finish(),
-            prefill: prefill_acc.finish(),
-            decode_buckets,
+            operations: ops.into_iter().map(|(k, v)| (k, v.finish())).collect(),
+            loop_buckets,
             committed_rows_per_s: rate_per_s(total_committed_rows, window.duration_ns),
         };
 
@@ -891,27 +871,14 @@ impl Accumulator {
         };
 
         let detail = gpu_track.as_ref().and_then(|track| {
-            let mut decode_steps = Vec::new();
-            let mut prefill_steps = Vec::new();
-            for gs in track.steps.values() {
-                // a step cut short (by max_bytes or full buffers) would understate the stages and
-                // ops it lost against its whole compute span: its d2h is written last
-                if !gs.is_complete() || gs.stages.is_empty() {
-                    continue;
-                }
-                match (gs.t, gs.b) {
-                    (Some(t), Some(b)) if t == b => decode_steps.push(gs),
-                    (Some(t), Some(b)) if t != b => prefill_steps.push(gs),
-                    _ => {}
+            let mut grouped = BTreeMap::<&str, Vec<_>>::new();
+            for (step, gs) in &track.steps {
+                if gs.is_complete() && !gs.stages.is_empty() {
+                    grouped.entry(step_ops.get(step).map_or("unknown", String::as_str)).or_default().push(gs);
                 }
             }
-            let mut tables = Vec::new();
-            if !decode_steps.is_empty() {
-                tables.push(build_detail_table("decode", &decode_steps, &self.interner));
-            }
-            if !prefill_steps.is_empty() {
-                tables.push(build_detail_table("prefill", &prefill_steps, &self.interner));
-            }
+            let tables: Vec<_> =
+                grouped.into_iter().map(|(op, steps)| build_detail_table(op, &steps, &self.interner)).collect();
             if tables.is_empty() {
                 None
             } else {
@@ -1431,19 +1398,16 @@ fn is_gpu_graph(name: &str) -> bool {
     name == "gpu.graph" || name.starts_with("gpu.graph ")
 }
 
-fn parse_round(cat: Option<&str>, name: &str) -> Option<RoundKindTag> {
+fn parse_round(cat: Option<&str>, name: &str) -> Option<String> {
     if !matches!(cat, Some("engine") | None) {
         return None;
     }
-    match name {
-        "idle" => Some(RoundKindTag::Idle),
-        "prefill" => Some(RoundKindTag::Prefill),
-        "mixed" => Some(RoundKindTag::Mixed),
-        _ => name
-            .strip_prefix("decode B=")
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .map(|_| RoundKindTag::Decode),
+    if name == "idle" {
+        return Some(name.to_owned());
     }
+    let (id, op) = name.strip_prefix("entry ")?.split_once(' ')?;
+    id.parse::<usize>().ok()?;
+    matches!(op, "scan" | "call" | "loop").then(|| name.to_owned())
 }
 
 fn parse_req_id_value(v: &serde_json::Value) -> Option<u64> {

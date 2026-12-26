@@ -204,6 +204,7 @@ pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("PROGRAM_VERSION", openinfer_server::program::PROGRAM_VERSION)?;
     }
     m.add_function(wrap_pyfunction!(rank::resolve_stage, m)?)?;
+    m.add_function(wrap_pyfunction!(rank::stage_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(bf16_from_f32, m)?)?;
     m.add("STAGE_VERSION", openinfer_core::stage::STAGE_VERSION)?;
     m.add("ARCHIVE_VERSION", openinfer_core::config::ARCHIVE_VERSION)?;

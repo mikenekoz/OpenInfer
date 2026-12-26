@@ -256,6 +256,7 @@ impl Request {
         prompt: Vec<u32>,
         inputs: BTreeMap<String, Input>,
         keep: Py<PyAny>,
+        plan_json: &str,
     ) -> PyResult<()> {
         let inputs = inputs.into_iter().map(|(name, input)| {
             let rows = |(value, token, row, len)| GivenRows { value, token, row, len };
@@ -268,7 +269,15 @@ impl Request {
         if prompt.is_empty() {
             return Err(PyValueError::new_err("the prompt is empty"));
         }
-        self.answer(Ok(Generation { part, prompt, inputs, keep: Box::new(Keep(Some(keep))) }))
+        self.answer(Ok(Generation {
+            operations: Some(
+                serde_json::from_str(plan_json).map_err(|e| PyValueError::new_err(format!("invalid plan: {e}")))?,
+            ),
+            part,
+            prompt,
+            inputs,
+            keep: Box::new(Keep(Some(keep))),
+        }))
     }
 
     /// End the request with an error: the client's (`bad_request`), or the program's.

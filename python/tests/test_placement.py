@@ -268,7 +268,7 @@ def test_two_graphs(ops):
             with oi.scope(self.layers[0]):
                 x = self.layers[0].with_cache(x, step)
             with oi.scope(self.layers[1]):
-                return self.layers[1].with_cache(x, step)
+                return oi.broadcast(self.layers[1].with_cache(x, step))
 
         @oi.entry(positions="reuse")
         def refine(self, step, hidden: oi.Input([oi.T, 8], F32)):
@@ -370,7 +370,7 @@ def test_mistakes(ops, tmp_path):
         def first_entry(self, step):
             x = ops["embed"](step.token_ids, self.table)
             with oi.scope(self.a):
-                return ops["keep"](x, step.paged(kv).write_slots, out=[self.cache.k])
+                return oi.broadcast(ops["keep"](x, step.paged(kv).write_slots, out=[self.cache.k]))
 
         @oi.entry
         def second_entry(self, step):

@@ -237,6 +237,8 @@ class _ServedEngine(_Part):
         return generate(self._entry(0), tokens, **inputs)
 
     def __getattr__(self, name: str) -> EngineEntry:
+        if name.startswith("__") or "_spec" not in vars(self):
+            raise AttributeError(name)
         spec = self._spec.entries_by_name.get(name)
         if spec is not None:
             return EngineEntry(self._plan, self._call, self._spec, spec)

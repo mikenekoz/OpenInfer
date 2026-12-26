@@ -150,7 +150,7 @@ pub fn serve_worker(py: Python<'_>, archive_json: &str, parent_pid: Option<u32>,
                 report.weight_bytes as f64 / (1u64 << 30) as f64,
                 report.activation_bytes as f64 / (1u64 << 20) as f64,
                 report.cache_groups.iter().map(|(name, _, units)| (name.as_str(), *units)).collect::<Vec<_>>(),
-                report.decode_buckets,
+                report.buckets,
             );
             // armed after the build, before the server reports ready: building is not traced
             if let Some(spec) = &trace {

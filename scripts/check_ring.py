@@ -44,7 +44,7 @@ def usual(checkpoint: str, memory: int):
 def serve_usual(checkpoint, port, memory_gb):
     import openinfer as oi
 
-    return oi.serve(lambda p, req: p.lm.generate(req.tokens), lm=usual(checkpoint, int(memory_gb * (1 << 30))), port=port)
+    return oi.serve(lambda p, req: oi.generate(p.lm.forward, req.tokens), lm=usual(checkpoint, int(memory_gb * (1 << 30))), port=port)
 
 
 def prompts():
@@ -92,11 +92,12 @@ def ask(port, checkpoint, gpus, memory_gb):
 
 def compare(name, xs, ys):
     differ, equal, n = [], 0, 0
-    for x, y in zip(xs, ys):
-        for a, b, s, t in zip(x["top_logprobs"], y["top_logprobs"], x["tokens"], y["tokens"]):
+    for request, (x, y) in enumerate(zip(xs, ys)):
+        for offset, (a, b, s, t) in enumerate(zip(x["top_logprobs"], y["top_logprobs"], x["tokens"], y["tokens"])):
             differ += [abs(a[w] - b[w]) for w in a if w in b]
             n, equal = n + 1, equal + (s == t)
             if s != t:
+                print(f"  request {request}, token {offset}: {s!r} {a} / {t!r} {b}")
                 break  # what follows is about another text
     print(f"{name:44s} log-probabilities differ by {np.mean(differ):.4f} on average, {np.max(differ):.3f} at most;"
           f" next token equal {equal}/{n}", flush=True)

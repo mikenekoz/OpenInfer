@@ -69,11 +69,11 @@ class Component(_Params):
 
 
 class SplitScheduler(Component):
-    """Prefill and decode in separate steps. After `decode_streak` (8) decode steps in a row,
-    waiting requests get a prefill step."""
+    """Batch compatible calls. After `loop_streak` (8) consecutive loop steps,
+    waiting calls get a turn."""
 
-    def __init__(self, *, decode_streak: int = _UNSET):
-        super().__init__("split", decode_streak=decode_streak)
+    def __init__(self, *, loop_streak: int = _UNSET):
+        super().__init__("split", loop_streak=loop_streak)
 
 
 class KVManager(Component):
@@ -115,9 +115,9 @@ class NoIndex(Component):
 
 
 class Serial(Component):
-    """One step in flight. Decode steps replay CUDA Graphs captured at startup for the batch sizes
-    in `decode_buckets` (default `None`: powers of two through 64 that fit max_rows and max_tokens;
+    """One step in flight. Capture CUDA Graphs per entry for (tokens, rows) pairs or square sizes
+    in `buckets` (default `None`: powers of two through 64 that fit max_rows and max_tokens;
     `[]`: no graphs, eager execution)."""
 
-    def __init__(self, *, decode_buckets: list[int] | None = _UNSET):
-        super().__init__("serial", decode_buckets=decode_buckets)
+    def __init__(self, *, buckets: list[int | tuple[int, int]] | None = _UNSET):
+        super().__init__("serial", buckets=buckets)

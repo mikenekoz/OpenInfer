@@ -61,6 +61,8 @@ struct RefState {
 }
 
 struct RefDevice {
+    seen: Vec<(usize, Vec<i32>, Vec<i32>)>,
+    retained: HashMap<u32, i32>,
     caps: DeviceCapabilities,
     kv: Vec<u32>,
     states: Vec<RefState>,
@@ -93,7 +95,10 @@ impl Device for RefDevice {
         Some(self.layout.max_seq_len / self.layout.block_size)
     }
 
-    fn decode_bucket(&self, rows: u32) -> Option<Bindings> {
+    fn entry_bucket(&self, _entry: usize, tokens: u32, rows: u32) -> Option<Bindings> {
+        if tokens != rows {
+            return None;
+        }
         let n = [1, 2, 4, 8].into_iter().find(|&b| b >= rows as i64)?;
         Some(Bindings { t: Some(n), b: Some(n), p: None })
     }
@@ -135,6 +140,21 @@ impl Device for RefDevice {
         let table = i32s(&cache_input("kv", "block_table")).unwrap();
         let slots = i32s(&cache_input("kv", "write_slots")).unwrap();
         let positions = i32s(POSITIONS).unwrap();
+        if step.entry != 0 {
+            self.seen.push((step.entry, positions.to_vec(), sample.to_vec()));
+            for transfer in &step.transfers {
+                for i in 0..transfer.rows {
+                    let slot = transfer.offset + i;
+                    let t = (transfer.packed + i) as usize;
+                    if transfer.save {
+                        self.retained.insert(slot, tokens[t]);
+                    } else {
+                        assert_eq!(self.retained[&slot], tokens[t]);
+                        assert_eq!(slots[t], -1);
+                    }
+                }
+            }
+        }
         let block = self.layout.block_size as usize;
         let width = table.len() / lens.len();
         for (t, &slot) in slots.iter().enumerate() {
@@ -151,6 +171,9 @@ impl Device for RefDevice {
             for b in 0..rows {
                 let mut s = if state_in[b] < 0 { 0 } else { state.units[state_in[b] as usize] };
                 for t in cu[b] as usize..cu[b + 1] as usize {
+                    if step.entry == 2 {
+                        continue;
+                    }
                     s = fold(s, tokens[t] as u32);
                     let slot = checkpoints[t];
                     if slot >= 0 {
@@ -209,6 +232,10 @@ impl Device for RefDevice {
             }
             TopLogprobs { ids, values, width }
         });
+        if step.entry == 1 {
+            assert!(sample.iter().all(|&i| i < 0));
+            return Ok(StepResult::default());
+        }
         Ok(StepResult { next_ids: next, logprobs, top })
     }
 }
@@ -270,6 +297,8 @@ fn test_engine(
         namespace: NamespaceKey([1; 32]),
     };
     let device = RefDevice {
+        seen: vec![],
+        retained: HashMap::new(),
         caps,
         layout,
         kv: vec![0; units[0] as usize * block as usize],
@@ -406,6 +435,7 @@ fn a_step_that_only_preempts_is_progress() {
     // Start the long prefill and the short decode together. Each then competes for pages
     // under the normal scheduler, which must sometimes preempt without dispatching a row.
     let plan = StepPlan {
+        entry: 0,
         admit: ids.to_vec(),
         rows: ids
             .iter()
@@ -565,7 +595,7 @@ fn rolled_back_admission_does_not_count_the_acquired_prefix() {
     run(&mut e, &[prime]);
     let id = e.submit(request(&p, 1), 101).unwrap();
     let row = Row { req: id, num_tokens: (4 * BLOCK).try_into().unwrap(), checkpoints: vec![] };
-    let decision = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![id], rows: vec![row] }) };
+    let decision = Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![id], rows: vec![row] }) };
     assert!(e.apply(decision, 102, &mut |_, _| false).unwrap().is_empty());
     assert_eq!(e.requests[&id].status, ReqStatus::Waiting);
     assert_eq!(e.cancel(id, 103).unwrap().cached_tokens, Some(0));
@@ -582,7 +612,7 @@ fn preemption_during_prefill_preserves_first_admission_usage() {
 
     // Re-admit from the page just cached. The first output still reports a cold admission.
     let row = Row { req: id, num_tokens: 1.try_into().unwrap(), checkpoints: vec![] };
-    let resume = Decision { preempt: vec![], step: Some(StepPlan { admit: vec![id], rows: vec![row] }) };
+    let resume = Decision { preempt: vec![], step: Some(StepPlan { entry: 0, admit: vec![id], rows: vec![row] }) };
     let out = e.apply(resume, 3, &mut |_, _| false).unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].cached_tokens, Some(0));
@@ -763,8 +793,8 @@ fn admissions_sharing_a_prefix_count_it_once() {
         ids.iter().map(|&req| Row { req, num_tokens: 1.try_into().unwrap(), checkpoints: vec![] }).collect()
     };
     // each resumes at 12 and needs one new page; the 3 cached pages they pin count once
-    assert_eq!(view.demand(&StepPlan { admit: vec![a], rows: rows(&[a]) }), vec![4]);
-    assert_eq!(view.demand(&StepPlan { admit: vec![a, b], rows: rows(&[a, b]) }), vec![5]);
+    assert_eq!(view.demand(&StepPlan { entry: 0, admit: vec![a], rows: rows(&[a]) }), vec![4]);
+    assert_eq!(view.demand(&StepPlan { entry: 0, admit: vec![a, b], rows: rows(&[a, b]) }), vec![5]);
 }
 
 /// Run one unchunked prompt to completion and check both the restored state and the KV pages.
@@ -826,7 +856,7 @@ fn first_prefill_chunk_publishes_a_restorable_hint() {
     let short_prompt = [&p[..512], &prompt(2, 20)].concat();
     let short = e.submit(request(&short_prompt, 1), 2).unwrap();
     let view = EngineView::new(&e.cfg, &e.kv, &e.layout, &e.requests);
-    assert_eq!(view.prefill(short).0, 512);
+    assert_eq!(view.resume(short).0, 512);
 
     let out = run_steps(&mut e, |e, now| {
         let out = e.step(now)?;
@@ -923,7 +953,7 @@ fn readmission_replans_hints_ahead_of_the_surviving_checkpoint() {
     assert_eq!(e.kv.evict(0, pages).unwrap(), pages);
     e.event(3, Event::Requeued(id));
     let view = EngineView::new(&e.cfg, &e.kv, &e.layout, &e.requests);
-    assert_eq!(view.prefill(id).0, 512);
+    assert_eq!(view.resume(id).0, 512);
     assert!(e.step(4).unwrap().is_empty());
     assert_eq!(e.device().states[0].writes, [512, 1280, 1280]);
 
@@ -1031,7 +1061,7 @@ fn named<'a>(events: &'a [serde_json::Value], name: &str) -> Vec<&'a serde_json:
 
 /// The rounds' spans: `decode B=<b>`, `prefill`, `mixed` or `idle`.
 fn rounds(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
-    let round = |name: &str| matches!(name, "prefill" | "mixed" | "idle") || name.starts_with("decode B=");
+    let round = |name: &str| name == "idle" || name.starts_with("entry ");
     events
         .iter()
         .filter(|e| e["ph"] == "X" && e["cat"] == "engine" && round(e["name"].as_str().unwrap_or("")))
@@ -1068,7 +1098,7 @@ fn a_steps_capture_covers_exactly_its_device_steps() {
 
     let events = trace_events(&spec.path);
     // step 2 is skipped; steps 3 and 4 are recorded, with every phase of their rounds
-    for name in ["decode B=1", "sched.decide", "engine.admit", "engine.lower", "engine.commit"] {
+    for name in ["entry 0 loop", "sched.decide", "engine.admit", "engine.lower", "engine.commit"] {
         assert_eq!(named(&events, name).len(), 2, "{name}");
     }
     let recorded = rounds(&events);
@@ -1129,7 +1159,7 @@ fn request_lifetimes_and_milestones() {
     // the summary reads every event the engine writes, and counts what it ran
     assert_eq!(summary.quality.unknown_events, 0);
     assert_eq!(summary.quality.orphan_spans, 0);
-    let device_rounds = summary.rounds.decode.count + summary.rounds.prefill.count;
+    let device_rounds = summary.rounds.operations.values().map(|r| r.count).sum::<u64>();
     assert_eq!(device_rounds, rounds(&events).iter().filter(|e| e["name"] != "idle").count() as u64);
     assert_eq!(summary.rounds.all.count, rounds(&events).len() as u64);
     assert!(summary.gpu.is_none() && summary.detail.is_none() && summary.server.is_none());
@@ -1479,4 +1509,72 @@ fn placed_rows_survive_chunks_and_preemption_and_tell_prefixes_apart() {
         assert!(state || cached > 0, "nothing reused");
         assert_no_leaks(&mut e);
     }
+}
+
+fn three_entries(len: u32, tail: u32) -> Vec<Operation> {
+    vec![
+        Operation { entry: 1, op: Op::Scan, start: 0, end: len, source: None },
+        Operation { entry: 2, op: Op::Call, start: len.saturating_sub(tail), end: len, source: Some(0) },
+        Operation { entry: 3, op: Op::Loop, start: 0, end: 0, source: Some(1) },
+    ]
+}
+
+#[test]
+fn planned_steps_keep_the_tail_and_replay_silently() {
+    for interrupt in [0, 1, 3, 6] {
+        let mut e = engine_with(false, 64, 0, true, 4, DeviceCapabilities::default());
+        let p = prompt(7, 9);
+        let id = e.submit_plan(request(&p, 6), vec![], 0, Some(three_entries(9, 4))).unwrap();
+        let mut steps = 0;
+        let out = run_steps(&mut e, |e, now| {
+            let out = e.step(now)?;
+            steps += 1;
+            if steps == interrupt {
+                e.apply(Decision { preempt: vec![id], step: None }, now, &mut |_, _| false)?;
+                e.event(now, Event::Requeued(id));
+            }
+            Ok(out)
+        });
+        let tokens: Vec<_> = out[&id].iter().map(|o| o.token.unwrap()).collect();
+        assert_eq!(tokens, expected(&p, 6, false));
+        assert_eq!(e.retained_free.len(), 4);
+        if interrupt == 0 {
+            let calls = &e.device().seen;
+            assert_eq!(calls[2], (1, vec![8], vec![-1]));
+            assert_eq!(calls[3], (2, vec![5, 6, 7, 8], vec![3]));
+            assert_eq!(calls[4], (3, vec![9], vec![0]));
+        }
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
+fn equal_shape_entries_and_first_token_stop() {
+    let mut e = engine(false, 40, 0, true);
+    let p = prompt(5, 1);
+    let mut req = request(&p, 8);
+    req.stop_tokens = expected(&p, 1, false);
+    let id = e.submit_plan(req, vec![], 0, Some(three_entries(1, 128))).unwrap();
+    assert_eq!(run(&mut e, &[id]), vec![expected(&p, 1, false)]);
+    assert_eq!(e.device().seen, vec![(1, vec![0], vec![-1]), (2, vec![0], vec![0])]);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn tail_limits_actual_cache_admission_and_cancellation_releases_slots() {
+    let mut e = engine_with(false, 64, 0, true, 4, DeviceCapabilities::default());
+    let p = prompt(11, 12);
+    let ops = three_entries(12, 4);
+    let first = e.submit_plan(request(&p, 1), vec![], 0, Some(ops.clone())).unwrap();
+    run(&mut e, &[first]);
+    let second = e.submit_plan(request(&p, 1), vec![], 1, Some(ops.clone())).unwrap();
+    assert!(e.step(2).unwrap().is_empty());
+    assert_eq!(e.requests[&second].cached_tokens, Some(8));
+    assert!(e.retained_free.is_empty());
+    e.cancel(second, 3).unwrap();
+    assert_eq!(e.retained_free.len(), 4);
+    let mut bad = ops;
+    bad[1].start = 0;
+    assert!(e.submit_plan(request(&p, 1), vec![], 4, Some(bad)).is_err());
+    assert_no_leaks(&mut e);
 }

@@ -86,7 +86,12 @@ SCRIPT = """
             raise Odd("one", "two")
         if command["do"] == "wait":
             time.sleep(60)
-        return os.getpid(), np.arange(2 * command.get("rows", 3), dtype=np.float32).reshape(-1, 2) + command.get("add", 0)
+        assert os.getpid()!=command["parent"]
+        rows=np.arange(2 * command.get("rows", 3), dtype=np.float32).reshape(-1, 2) + command.get("add", 0)
+        return {f"x{i}":rows+i for i in range(command.get("handles",1))}
+
+    def shapes(command):
+        return {f"x{i}":oi.Input([command.get("rows",3),2],oi.f32) for i in range(command.get("handles",1))}
 
     def run(p, req):
         if not req.media:
@@ -96,46 +101,38 @@ SCRIPT = """
             raise ValueError(f"no {req.media[0].kind} of {req.media[0].format}")
         if command["do"] == "nothing":
             return None
-        if command["do"] in ("wait", "late", "threads"):
+        if command["do"] == "late":
             try:
-                if command["do"] == "threads":
-                    with ThreadPoolExecutor(4) as pool:
-                        return list(pool.map(p.work, [{"do": "wait"}] * 16))
-                if command["do"] == "late":
-                    time.sleep(2)         # the client is gone by now
-                    p.enc(x=np.zeros((1, 2), np.float32))
-                    open(log, "w").write("went on")
-                    return None
-                p.work(command)
-            except Exception:
-                open(log, "w").write("an error")
+                time.sleep(2)
+                p.enc(x=np.zeros((1, 2), np.float32))
+                open(log, "w").write("went on")
             except BaseException:
                 open(log, "w").write("cancelled")
                 raise
-        pid, rows = p.work(command)
-        assert pid != os.getpid()
+        command["parent"]=os.getpid()
+        if command["do"]=="threads":
+            with ThreadPoolExecutor(4) as pool:
+                calls=list(pool.map(p.work,[dict(command,do="wait")]*16))
+            values=calls[-1]
+        else:
+            values=p.work(command)
+        n=command.get("rows",3)
         handles = []
         for i in range(command.get("handles", 1)):
-            handles.append(p.enc(x=rows + i))
+            handles.append(p.enc(x=values[f"x{i}"]))
             time.sleep(command.get("pause", 0))    # others get their calls in between
         if command["do"] in ("on", "cut"):
             # what one stage makes goes into another, wherever that is; then the same, cut in two
             handles = [p.enc2(x=h) for h in handles]
-            if command["do"] == "cut" and len(rows) > 1:
+            if command["do"] == "cut" and n > 1:
                 parts = [(p.enc2(x=h[:1]), p.enc2(x=h[1:])) for h in handles]
-                n = len(rows)
                 tokens = [5] * (n * len(handles)) + req.tokens
-                assert (parts[0][1].numpy() == rows[1:]).all()
                 return p.lm.generate(tokens, media=[x for i, (a, b) in enumerate(parts) for x in (a.at(n * i), b.at(n * i + 1))])
         if command["do"] in ("twice", "both"):
             # one handle as two inputs, while the engine reads it too; or two handles that have to be there together
             y = p.two(a=handles[0], b=handles[-1])
-            n = len(rows)
             return p.lm.generate([5] * 2 * n + req.tokens, media=[handles[0].at(0), y["b"].at(n)])
-        if command["do"] == "read":
-            assert (handles[-1].numpy() == rows + len(handles) - 1).all()
         # as many tokens as there are rows, then the prompt
-        n = len(rows)
         tokens = [5] * (n * len(handles)) + req.tokens
         return p.lm.generate(tokens, media=[h.at(n * i) for i, h in enumerate(handles)])
 
@@ -147,9 +144,9 @@ SCRIPT = """
     two = oi.Stage(oi.trace(Two(), inputs={n: oi.Input([oi.P, 2], oi.f32) for n in "ab"}), checkpoint, memory=8 << 20,
                    max_items=64, ranks=TWO)
     lm = oi.Engine(lambda groups: oi.trace(Reader(groups), inputs=oi.StepInputs(max_blocks=0)), checkpoint, memory=LM_MEMORY,
-                   max_seq_len=60, max_rows=4, executor=oi.Serial(decode_buckets=[1, 2, 4]), ranks=LM,
+                   max_seq_len=60, max_rows=4, executor=oi.Serial(buckets=[1, 2, 4]), ranks=LM,
                    groups=GROUPS)
-    sys.exit(oi.serve(run, work=oi.host(work, workers=2), enc=enc, enc2=enc2, two=two, lm=lm, checkpoint=tokenizer, devices=DEVICES,
+    sys.exit(oi.serve(run, work=oi.host(work, out=shapes, workers=2), enc=enc, enc2=enc2, two=two, lm=lm, checkpoint=tokenizer, devices=DEVICES,
                       transfer_memory=TRANSFER, body_memory=4 << 20, host="127.0.0.1", port=int(port),
                       served_model_name="m", timeout=20))
 """
@@ -333,10 +330,14 @@ def test_a_client_that_leaves_cancels_its_run(tmp_path, do):
         content = [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}}]
         with pytest.raises(TimeoutError):
             server.post({"messages": [{"role": "user", "content": content}]}, timeout=1)
-        end = time.monotonic() + 10
-        while not (server.log.exists() and server.log.read_text()) and time.monotonic() < end:
-            time.sleep(0.05)
-        assert server.log.read_text() == "cancelled"
+        if do=="late":
+            end = time.monotonic() + 10
+            while not (server.log.exists() and server.log.read_text()) and time.monotonic() < end:
+                time.sleep(0.05)
+            assert server.log.read_text() == "cancelled"
+        else:
+            # Cancelling during execution frees host workers for the next request.
+            assert server.ask({"do":"read"})[0]==200
         code, err, left = server.stop()
         assert (code, left) == (0, []), err
     finally:

@@ -33,8 +33,9 @@ fn checkpoint(name: &str) -> PathBuf {
 /// The next token is the row's length.
 fn archive(name: &str, memory: u64) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "model": {
+            "entries": [{"name":"forward","args":[],"chunkable":true,"positions":"append",
             "graph": {"version": 2, "ops": [], "nodes": [],
                 "outputs": {"oi.next_ids": 0, "media": 1, "table": 2, "tokens": 3}, "tensors": [
                 {"kind": "input", "id": 0, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
@@ -42,6 +43,7 @@ fn archive(name: &str, memory: u64) -> Value {
                 {"kind": "input", "id": 2, "name": "oi.cache.kv.block_table", "shape": ["B", 8], "dtype": "i32"},
                 {"kind": "input", "id": 3, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
             ]},
+            }],
             "cache": {"version": 1, "base_block_size": 4, "groups": [
                 {"name": "kv", "kind": "paged", "block_size": 4,
                  "entries": [{"name": "k", "parts": [{"name": "k", "shape": [4, 64], "dtype": "i32"}]}]},
@@ -50,7 +52,7 @@ fn archive(name: &str, memory: u64) -> Value {
             "checkpoint": checkpoint(name),
         },
         "engine": {"memory": memory, "max_seq_len": 32, "max_tokens": 6, "max_rows": 4,
-                   "executor": {"component": "serial", "decode_buckets": [1, 2, 4]}},
+                   "executor": {"component": "serial", "buckets": [1, 2, 4]}},
     })
 }
 
@@ -175,8 +177,8 @@ fn ranks_that_do_not_fit_together_are_refused() {
         a["model"]["cache"]["groups"][0]["entries"][0]["parts"][0]["shape"] = json!([8, 64]);
     });
     assert!(e.unwrap_err().contains("cache group"));
-    let e = with(&|a| a["model"]["graph"]["tensors"][1]["shape"] = json!(["T", 3]));
+    let e = with(&|a| a["model"]["entries"][0]["graph"]["tensors"][1]["shape"] = json!(["T", 3]));
     assert!(e.unwrap_err().contains("\"media\""));
-    let e = with(&|a| a["model"]["graph"]["tensors"][3]["name"] = json!("oi.positions"));
+    let e = with(&|a| a["model"]["entries"][0]["graph"]["tensors"][3]["name"] = json!("oi.positions"));
     assert!(e.unwrap_err().contains("\"oi.positions\""));
 }

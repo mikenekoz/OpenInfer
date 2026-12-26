@@ -8,7 +8,7 @@ use openinfer_core::api::comm::GroupTable;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROGRAM_VERSION: u32 = 2;
+pub const PROGRAM_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,7 +60,7 @@ impl ProgramSpec {
     pub fn parse(text: &str) -> Result<Self, String> {
         let spec: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if spec.version != PROGRAM_VERSION {
-            return Err(format!("program version {} is not supported (expected {PROGRAM_VERSION})", spec.version));
+            return Err(format!("program version {} is not supported (expected {PROGRAM_VERSION}), re-export the program from its Python definition", spec.version));
         }
         let mut names = HashSet::new();
         let mut used = vec![false; spec.devices.len()];

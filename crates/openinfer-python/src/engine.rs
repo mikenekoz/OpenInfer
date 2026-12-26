@@ -151,7 +151,7 @@ impl LocalEngine {
 
     #[pyo3(signature = (prompt, max_new_tokens, stop=Vec::new(), priority=0, *,
         temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=0, top_logprobs=None, checkpoint_hints=Vec::new(),
-        inputs=BTreeMap::new()))]
+        inputs=BTreeMap::new(), plan_json=None))]
     #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
@@ -167,6 +167,7 @@ impl LocalEngine {
         top_logprobs: Option<u32>,
         checkpoint_hints: Vec<u32>,
         inputs: BTreeMap<String, Input>,
+        plan_json: Option<&str>,
     ) -> PyResult<ReqId> {
         let engine = self.engine.as_mut().ok_or_else(closed)?;
         let inputs = inputs
@@ -183,7 +184,14 @@ impl LocalEngine {
         let sampling = Sampling { temperature, top_p, top_k, min_p, seed, top_logprobs };
         let stop_tokens = stop;
         let req = NewRequest { prompt, max_new_tokens, stop_tokens, priority, sampling, inputs, trace_id: None };
-        engine.submit_with_checkpoint_hints(req, checkpoint_hints, self.now).map_err(engine_err)
+        engine
+            .submit_plan(
+                req,
+                checkpoint_hints,
+                self.now,
+                plan_json.map(serde_json::from_str).transpose().map_err(value_err)?,
+            )
+            .map_err(engine_err)
     }
 
     fn step(&mut self) -> PyResult<Vec<StepOutput>> {
@@ -259,7 +267,7 @@ impl LocalEngine {
             groups.set_item(name, entry)?;
         }
         info.set_item("cache_groups", groups)?;
-        info.set_item("decode_buckets", &self.report.decode_buckets)?;
+        info.set_item("buckets", &self.report.buckets)?;
         let report = PyDict::new(py);
         report.set_item("bytes", self.report.load.bytes)?;
         report.set_item("unused", &self.report.load.unused)?;

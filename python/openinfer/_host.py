@@ -33,6 +33,39 @@ class _RemoteTraceback(Exception):
         return f'\n"""\n{self.text}"""'
 
 
+class _HostFuture(Future):
+    """Interrupt just this call if it still owns a worker. The pool replaces
+    a stopped worker before taking another request from the queue."""
+
+    def __init__(self):
+        super().__init__()
+        self._owner = threading.Lock()
+        self._pidfd = None
+        self.interrupted = False
+
+    def cancel(self):
+        with self._owner:
+            if self._pidfd is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
+                self.interrupted = True
+        return super().cancel()
+
+    def start(self, pid):
+        with self._owner:
+            if not self.set_running_or_notify_cancel():
+                return False
+            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                self._pidfd = os.pidfd_open(pid)
+            return True
+
+    def detach(self):
+        with self._owner:
+            if self._pidfd is not None:
+                os.close(self._pidfd)
+                self._pidfd = None
+
+
 class HostPools:
     """`functions`: name -> (function, workers). Make it before any thread is started."""
 
@@ -59,7 +92,7 @@ class HostPools:
 
     def submit(self, name: str, args: tuple, kwargs: dict) -> Future:
         call = pickle.dumps((args, kwargs), protocol=5)
-        future = Future()
+        future = _HostFuture()
         with self._lock:
             if self._stopped:
                 raise HostProcessDied("the program is ending")
@@ -74,24 +107,32 @@ class HostPools:
 
     def _run(self, name: str) -> None:
         """One thread per worker: hands it calls, and gets another when it dies."""
-        worker = self._worker(name)
+        worker = None
         while (todo := self._calls[name].get()) is not None:
             future, call = todo
-            if not future.set_running_or_notify_cancel():
+            if future.cancelled():
                 continue
             try:
-                worker.send_bytes(call)
-                ok, value, trace = pickle.loads(worker.recv_bytes())
-            except (EOFError, OSError):
-                worker.close()
-                future.set_exception(HostProcessDied(f"the process running {name!r} died"))
-                try:
+                if worker is None:
                     worker = self._worker(name)
-                except OSError:
-                    # the forker is gone too: `stop` ended them
-                    if self._stopped:
-                        return
-                    raise
+                    pid = worker.recv()
+                if not future.start(pid):
+                    continue
+                try:
+                    worker.send_bytes(call)
+                    ok, value, trace = pickle.loads(worker.recv_bytes())
+                finally:
+                    future.detach()
+                if future.interrupted:
+                    raise EOFError
+            except (EOFError, OSError):
+                if worker is not None:
+                    worker.close()
+                    worker = None
+                if not future.cancelled():
+                    future.set_exception(HostProcessDied(f"the process running {name!r} died"))
+                if self._stopped:
+                    return
                 continue
             if ok:
                 future.set_result(value)
@@ -149,6 +190,7 @@ def _fork_workers(front: socket.socket, functions: list[Callable], parent: int) 
 
 
 def _work(function: Callable, front: Connection) -> None:
+    front.send(os.getpid())
     while True:
         try:
             call = front.recv_bytes()

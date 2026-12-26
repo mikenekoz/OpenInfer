@@ -7,10 +7,10 @@
 //!                         "positions": "append", "args": []}],
 //!            "cache": {...}, "manifest": {...}, "checkpoint": "/abs/path"},
 //!  "engine": {"memory": 13958643712, "max_seq_len": 4096, "max_tokens": 2048, "max_rows": 16,
-//!             "scheduler": {"component": "split", "decode_streak": 8},
+//!             "scheduler": {"component": "split", "loop_streak": 8},
 //!             "kv": {"component": "kv_manager", "state_units": 48, "index": {"component": "hash"},
 //!                    "checkpoints": {"per_request": 2, "spacing": 256}},
-//!             "executor": {"component": "serial", "decode_buckets": null}},
+//!             "executor": {"component": "serial", "buckets": null}},
 //!  "trace": null, "serve": null}
 //! ```
 //!
@@ -27,11 +27,11 @@ use std::path::PathBuf;
 
 use openinfer_api::cache::CacheSpec;
 use openinfer_api::comm::{check_order, GroupTable};
-use openinfer_api::graph::{Graph, Sym, TensorKind, GRAPH_VERSION};
+use openinfer_api::graph::{Graph, Sym, TensorKind};
 use openinfer_api::registry::{self, ConfigError, Env, Registry, Slot};
 use openinfer_api::weights::WeightManifest;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::engine::components::{
     default_executor, default_kv, default_scheduler, message, ExecutorSlot, KvSlot, SchedulerSlot,
@@ -317,13 +317,16 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
             return Err(at(&format!("engine.{name}"), "must be positive"));
         }
     }
-    let needs_union = entries.len() > 1
-        && entries[1..].iter().any(|entry| {
-            entry.graph.inputs().any(|(name, _)| !entries[0].graph.inputs().any(|(first, _)| first == name))
-        });
-    let combined = needs_union.then(|| union_inputs_graph(&source.entries));
-    let env_graph = combined.as_ref().unwrap_or(&entries[0].graph);
-    let env = Env::new(env_graph, &cache, e.max_seq_len, e.max_tokens, e.max_rows, e.memory);
+    let others: Vec<_> = entries[1..].iter().map(|e| &e.graph).collect();
+    let locals: Vec<_> = entries
+        .iter()
+        .filter(|e| e.positions == Positions::Reuse)
+        .flat_map(|e| e.graph.inputs())
+        .filter_map(|(name, _)| name.strip_prefix("oi.cache.")?.strip_suffix(".out_slots"))
+        .collect();
+    let mut env = Env::new(&entries[0].graph, &cache, e.max_seq_len, e.max_tokens, e.max_rows, e.memory);
+    env.additional_graphs = &others;
+    env.local_states = &locals;
     let roots: [(&str, &dyn registry::Node); 3] =
         [("engine.scheduler", &e.scheduler), ("engine.kv", &e.kv), ("engine.executor", &e.executor)];
     registry::check(&roots, &env, &provided())?;
@@ -333,40 +336,6 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
     Ok(Resolved { archive, model, trace })
 }
 
-/// An input-only graph holding the union of every entry's inputs, so component validation sees
-/// cache inputs declared only on later entries.
-fn union_inputs_graph(entries: &[EntrySource]) -> Graph {
-    let mut seen = HashSet::new();
-    let mut tensors = Vec::new();
-    for entry in entries {
-        if let Some(list) = entry.graph.get("tensors").and_then(Value::as_array) {
-            for t in list {
-                if t.get("kind").and_then(Value::as_str) != Some("input") {
-                    continue;
-                }
-                let Some(name) = t.get("name").and_then(Value::as_str) else { continue };
-                if !seen.insert(name) {
-                    continue;
-                }
-                let mut tensor = t.clone();
-                if let Some(obj) = tensor.as_object_mut() {
-                    obj.insert("id".into(), Value::from(tensors.len()));
-                }
-                tensors.push(tensor);
-            }
-        }
-    }
-    let value = json!({
-        "version": GRAPH_VERSION,
-        "ops": [],
-        "tensors": tensors,
-        "nodes": [],
-        "outputs": {},
-    });
-    Graph::from_json(&value.to_string()).expect("inputs already validated by Graph::from_json")
-}
-
-/// Capabilities of this build that components may need.
 fn provided() -> Vec<&'static str> {
     let mut caps = Vec::new();
     if cfg!(feature = "cuda") {

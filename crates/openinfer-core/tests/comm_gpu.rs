@@ -54,8 +54,9 @@ fn archive(dir: &Path, memory: u64) -> String {
                "inplace": inplace, "comm": true})
     };
     json!({
-        "version": 1,
+        "version": 2,
         "model": {
+            "entries": [{"name":"forward","args":[],"chunkable":true,"positions":"append",
             "graph": {
                 "version": 2,
                 "ops": [
@@ -89,6 +90,7 @@ fn archive(dir: &Path, memory: u64) -> String {
                 ],
                 "outputs": {"oi.next_ids": 10},
             },
+            }],
             "cache": {"version": 1, "base_block_size": 4, "groups": [
                 {"name": "kv", "kind": "paged", "block_size": 4,
                  "entries": [{"name": "k", "parts": [{"name": "k", "shape": [4], "dtype": "i32"}]}]},
@@ -99,7 +101,7 @@ fn archive(dir: &Path, memory: u64) -> String {
             "checkpoint": dir,
         },
         "engine": {"memory": memory, "max_seq_len": 32, "max_tokens": 32, "max_rows": 4,
-                   "executor": {"component": "serial", "decode_buckets": [1, 2, 4]}},
+                   "executor": {"component": "serial", "buckets": [1, 2, 4]}},
         // op detail: every bucket gets a second, stamped graph with the collectives in it
         "trace": {"path": dir.join("trace.json"), "steps": [2, 8], "gpu": "op"},
     })

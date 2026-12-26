@@ -653,7 +653,7 @@ fn engine_batches_and_caches_like_single_requests() {
             cfg,
             kv,
             SplitScheduler::new(3),
-            ExecutorDevice::new(exec, None, tracer.clone(), openinfer_core::trace::GpuDetail::Step).unwrap(),
+            ExecutorDevice::new(vec![exec], tracer.clone(), openinfer_core::trace::GpuDetail::Step).unwrap(),
             tracer,
         )
         .unwrap()

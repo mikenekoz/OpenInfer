@@ -121,6 +121,7 @@ pub struct Submission {
     /// prompt, the history before the last user message): the engine prefers to keep state
     /// checkpoints there.
     pub checkpoint_hints: Vec<u32>,
+    pub operations: Option<Vec<openinfer_core::engine::plan::Operation>>,
     pub output: OutputSpec,
     pub deadline: Instant,
     /// Set by the HTTP side when the client went away; checked before every step.
@@ -339,7 +340,7 @@ impl<D: Device> Requests<D> {
             inputs,
             trace_id: Some(s.trace_id),
         };
-        match self.engine.submit_with_checkpoint_hints(req, s.checkpoint_hints, self.now) {
+        match self.engine.submit_plan(req, s.checkpoint_hints, self.now, s.operations) {
             Ok(id) => {
                 let l = Live {
                     output,

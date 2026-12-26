@@ -45,7 +45,7 @@ impl Device for FakeDevice {
         Some(MAX_SEQ_LEN / BLOCK)
     }
 
-    fn decode_bucket(&self, _rows: u32) -> Option<Bindings> {
+    fn entry_bucket(&self, _entry: usize, _tokens: u32, _rows: u32) -> Option<Bindings> {
         None
     }
 

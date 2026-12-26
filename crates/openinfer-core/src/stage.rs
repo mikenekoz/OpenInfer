@@ -415,6 +415,8 @@ impl Call {
     }
 }
 
+pub type OutputShapes = Vec<(Vec<i64>, DType)>;
+
 impl StageSignature {
     /// Whether the graph takes a batch of `calls` calls with `items` items in all: a view may need
     /// more of them than there are.
@@ -426,40 +428,27 @@ impl StageSignature {
         self.layout.outputs.iter().map(|o| o.name.as_str())
     }
 
-    /// Check a call. The error says what is wrong with its inputs.
-    pub fn prepare(&self, mut given: BTreeMap<String, CallValue>) -> Result<PreparedCall, String> {
+    /// Validate shapes and infer outputs before a producer has run. No content
+    /// identity is assigned until the actual inputs are available.
+    pub fn shapes(&self, given: BTreeMap<String, Vec<i64>>) -> Result<(i64, OutputShapes), String> {
+        self.infer(given.into_iter().map(|(k, v)| (k, (v, None))).collect())
+    }
+
+    fn infer(&self, mut given: BTreeMap<String, (Vec<i64>, Option<DType>)>) -> Result<(i64, OutputShapes), String> {
         let mut items: Option<(i64, &str)> = None;
-        let mut inputs = Vec::with_capacity(self.layout.inputs.len());
-        let mut hash = Sha256::new_with_prefix(b"openinfer.call.v1\0").chain_update(self.identity);
         for input in &self.layout.inputs {
             let name = &input.name;
-            let value = given.remove(name).ok_or_else(|| format!("input {name:?} is missing"))?;
-            let (shape, dtype) = match &value {
-                CallValue::Host(t) => (&t.shape, t.dtype),
-                CallValue::Rows(r) if input.per_item => (&r.info.shape, r.info.dtype),
-                CallValue::Rows(_) => {
-                    return Err(format!("input {name:?} is one value per call: give it as an array, not a handle"));
-                }
-            };
+            let (shape, kind) = given.remove(name).ok_or_else(|| format!("input {name:?} is missing"))?;
+            let dtype = kind.unwrap_or(input.dtype);
             let rest = if input.per_item { shape.get(1..) } else { Some(shape.as_slice()) };
             if dtype != input.dtype || rest != Some(input.rest.as_slice()) {
                 let first = if input.per_item { "items, " } else { "" };
                 let want = input.rest.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-                return Err(format!("input {name:?} is {} [{first}{want}], got {dtype} {shape:?}", input.dtype));
+                return Err(format!("input {name:?} is {} [{first}{want}], got {} {shape:?}", input.dtype, dtype));
             }
-            let mut count = 1;
+
             if input.per_item {
-                count = match &value {
-                    CallValue::Host(t) => t.shape[0],
-                    CallValue::Rows(r) => {
-                        let have = r.info.shape[0];
-                        if i64::from(r.first) + i64::from(r.rows) > have {
-                            let last = i64::from(r.first) + i64::from(r.rows);
-                            return Err(format!("input {name:?}: rows {}..{last} of a value with {have}", r.first));
-                        }
-                        r.rows.into()
-                    }
-                };
+                let count = shape[0];
                 match items {
                     Some((n, other)) if n != count => {
                         return Err(format!("input {name:?} has {count} items, {other:?} has {n}"));
@@ -470,6 +459,56 @@ impl StageSignature {
                     return Err(format!("a call has 1..={} items (max_items), got {count}", self.max_items));
                 }
             }
+        }
+        if let Some(name) = given.keys().next() {
+            let known: Vec<&str> = self.layout.inputs.iter().map(|i| i.name.as_str()).collect();
+            return Err(format!("the stage has no input {name:?} (its inputs: {known:?})"));
+        }
+        let (items, _) = items.expect("some input is per item");
+        self.check_items(items, 1).map_err(|e| format!("a call with {items} items: {e}"))?;
+
+        let outputs = self
+            .layout
+            .outputs
+            .iter()
+            .map(|o| {
+                let rows = o.rows(items);
+                (std::iter::once(rows).chain(o.rest.iter().copied()).collect(), o.dtype)
+            })
+            .collect();
+        Ok((items, outputs))
+    }
+
+    /// Check a call. The error says what is wrong with its inputs.
+    pub fn prepare(&self, mut given: BTreeMap<String, CallValue>) -> Result<PreparedCall, String> {
+        let mut shapes = BTreeMap::new();
+        for (name, value) in &given {
+            let (shape, dtype) = match value {
+                CallValue::Host(t) => (t.shape.clone(), t.dtype),
+                CallValue::Rows(r) => {
+                    if self.layout.inputs.iter().any(|i| &i.name == name && !i.per_item) {
+                        return Err(format!("input {name:?} is one value per call: give it as an array, not a handle"));
+                    }
+                    let mut shape = r.info.shape.clone();
+                    if let Some(have) = shape.first_mut() {
+                        let last = i64::from(r.first) + i64::from(r.rows);
+                        if last > *have {
+                            return Err(format!("input {name:?}: rows {}..{last} of a value with {have}", r.first));
+                        }
+                        *have = i64::from(r.rows);
+                    }
+                    (shape, r.info.dtype)
+                }
+            };
+            shapes.insert(name.clone(), (shape, Some(dtype)));
+        }
+        let (items, outputs) = self.infer(shapes)?;
+        let mut inputs = Vec::with_capacity(self.layout.inputs.len());
+        let mut hash = Sha256::new_with_prefix(b"openinfer.call.v1\0").chain_update(self.identity);
+        for input in &self.layout.inputs {
+            let name = &input.name;
+            let value = given.remove(name).ok_or_else(|| format!("input {name:?} is missing"))?;
+            let count = if input.per_item { items } else { 1 };
             let bytes = count as usize * input.bytes;
             inputs.push(match value {
                 CallValue::Host(t) => {
@@ -492,21 +531,11 @@ impl StageSignature {
                 }
             });
         }
-        if let Some(name) = given.keys().next() {
-            let known: Vec<&str> = self.layout.inputs.iter().map(|i| i.name.as_str()).collect();
-            return Err(format!("the stage has no input {name:?} (its inputs: {known:?})"));
-        }
-        let (items, _) = items.expect("some input is per item");
-        self.check_items(items, 1).map_err(|e| format!("a call with {items} items: {e}"))?;
-
-        let outputs = self.layout.outputs.iter().map(|o| {
-            let rows = o.rows(items);
-            ValueInfo {
-                digest: hash.clone().chain_update(&o.name).finalize().into(),
-                shape: std::iter::once(rows).chain(o.rest.iter().copied()).collect(),
-                dtype: o.dtype,
-                bytes: rows as u64 * o.row_bytes,
-            }
+        let outputs = self.layout.outputs.iter().zip(outputs).map(|(o, (shape, dtype))| ValueInfo {
+            digest: hash.clone().chain_update(&o.name).finalize().into(),
+            bytes: shape[0] as u64 * o.row_bytes,
+            shape,
+            dtype,
         });
         let outputs = outputs.collect();
         Ok(PreparedCall { items, inputs, outputs })

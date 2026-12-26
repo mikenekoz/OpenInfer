@@ -81,6 +81,7 @@ pub struct ProgramRequest {
 
 /// What `run` answered: what to generate, by which engine.
 pub struct Generation {
+    pub operations: Option<Vec<openinfer_core::engine::plan::Operation>>,
     pub part: usize,
     pub prompt: Vec<u32>,
     pub inputs: Vec<(String, GivenInput)>,
@@ -495,7 +496,10 @@ async fn prepare(
 ) -> Result<(Generation, Vec<u32>), ApiError> {
     let Prompt { tokens, mut hints, media, room: _room } = prompt;
     if app.program.is_none() {
-        return Ok((Generation { part: 0, prompt: tokens, inputs: Vec::new(), keep: Box::new(()) }, hints));
+        return Ok((
+            Generation { operations: None, part: 0, prompt: tokens, inputs: Vec::new(), keep: Box::new(()) },
+            hints,
+        ));
     }
     let (tx, rx) = oneshot::channel();
     let before = tokens.clone();
@@ -537,7 +541,7 @@ async fn generate(
         return Err(ApiError::invalid(param, "the prompt is empty"));
     }
     let (generation, checkpoint_hints) = prepare(&app, prompt, deadline, param).await?;
-    let Generation { part, prompt, inputs, keep } = generation;
+    let Generation { operations, part, prompt, inputs, keep } = generation;
     let engine = app.engine.engine(part);
     let max_seq = engine.max_seq_len as usize;
     if prompt.is_empty() {
@@ -601,6 +605,7 @@ async fn generate(
         sampling,
         inputs,
         checkpoint_hints,
+        operations,
         output: OutputSpec { stop: params.stop.clone(), think: app.think.filter(|_| chat) },
         deadline,
         cancel: cancel.clone(),

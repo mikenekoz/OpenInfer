@@ -38,7 +38,7 @@ def test_nodes(tmp_path):
         "tiers": [{"component": "none"}, {"component": "disk", "depth": 4}], "keep": {"spacing": 8}}
     # only what is given: the defaults are Rust's
     assert oi.KVManager(index=oi.HashIndex()).to_dict() == {"component": "kv_manager", "index": {"component": "hash"}}
-    assert oi.Serial(decode_buckets=None).to_dict() == {"component": "serial", "decode_buckets": None}
+    assert oi.Serial(buckets=None).to_dict() == {"component": "serial", "buckets": None}
     assert repr(oi.KVManager(state_units=4, index=oi.Component("radix", fanout=2))) == (
         "KVManager(state_units=4, index=Component('radix', fanout=2))")
 
@@ -52,10 +52,10 @@ def test_defaults_are_filled_in(describe, checkpoint):
     archive = describe().to_dict()
     assert archive["engine"] == {
         "memory": 1 << 16, "max_seq_len": 16, "max_tokens": 2048, "max_rows": 2,
-        "scheduler": {"component": "split", "decode_streak": 8},
+        "scheduler": {"component": "split", "loop_streak": 8},
         "kv": {"component": "kv_manager", "state_units": None, "index": {"component": "hash"},
                "checkpoints": {"per_request": 2, "spacing": 256}},
-        "executor": {"component": "serial", "decode_buckets": None},
+        "executor": {"component": "serial", "buckets": None},
     }
     assert archive["model"]["checkpoint"] == str(checkpoint)
     assert "graph" not in archive["model"] and "prefill" not in archive["model"]
@@ -73,9 +73,9 @@ def test_defaults_are_filled_in(describe, checkpoint):
     (dict(kv=oi.KVManager(index=None)), 'engine.kv.index: expected a prefix_index node: an object with a "component" key'),
     (dict(kv=oi.KVManager(state_units="many")), 'engine.kv.state_units: invalid type: string "many", expected u32'),
     (dict(scheduler=oi.Component("split", streak=1)),
-     "engine.scheduler.streak: unknown field `streak`, expected `decode_streak`"),
-    (dict(executor=oi.Serial(decode_buckets=[4])),
-     "engine.executor: decode bucket 4 is outside 1..=2 (max_rows and max_tokens)"),
+     "engine.scheduler.streak: unknown field `streak`, expected `loop_streak`"),
+    (dict(executor=oi.Serial(buckets=[4])),
+     "engine.executor: bucket 4 is outside 1..=2 (max_rows and max_tokens)"),
     (dict(max_seq_len=1), "engine.max_seq_len: must be at least 2"),
 ])
 def test_mistakes_fail_at_once_with_their_path(describe, kw, message):
@@ -160,7 +160,7 @@ def test_a_description_does_not_run(describe):
 
 @pytest.mark.skipif(_core.CUDA, reason="uses the CPU backend")
 def test_closing_ends_a_local_engine(describe):
-    engine = describe(executor=oi.Serial(decode_buckets=[]))
+    engine = describe(executor=oi.Serial(buckets=[]))
     with pytest.raises(ValueError, match="device must be a GPU index"):
         engine.start(device=-1)
     for _ in range(2):  # a description starts as often as needed
@@ -181,7 +181,7 @@ def test_components_are_listed():
     assert {("executor", "serial"), ("kv_manager", "kv_manager"), ("prefix_index", "hash"), ("prefix_index", "none"),
             ("scheduler", "split")} <= set(listed)
     assert listed["prefix_index", "hash"]["extensible"] and not listed["scheduler", "split"]["extensible"]
-    assert listed["scheduler", "split"]["defaults"] == {"decode_streak": 8}
+    assert listed["scheduler", "split"]["defaults"] == {"loop_streak": 8}
     assert json.loads(run_cli("components", "--json").stdout) == oi.components()
     text = run_cli("components").stdout
     assert "scheduler (built-in, not replaceable yet)\n  split: " in text and "prefix_index\n  hash: " in text

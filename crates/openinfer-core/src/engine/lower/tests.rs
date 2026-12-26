@@ -28,7 +28,7 @@ fn packs_prefill_and_decode_across_paged_and_state_groups() {
             inputs: &NO_INPUTS,
             pages: vec![&[UnitId(7), UnitId(2)], &[UnitId(4), UnitId(1), UnitId(8)]],
             state: vec![(None, Some(UnitId(5)))],
-            checkpoints: vec![(2, &[UnitId(1)]), (6, &[UnitId(2)])],
+            checkpoints: vec![(2, &[Some(UnitId(1))]), (6, &[Some(UnitId(2))])],
         },
         LowerRow {
             tokens: &[19],
@@ -92,7 +92,7 @@ fn pads_each_added_row_with_one_token_and_unused_cache_slots() {
         start: 0,
         pages: vec![&[UnitId(2)]],
         state: vec![(None, Some(UnitId(6)))],
-        checkpoints: vec![(2, &[UnitId(5)])],
+        checkpoints: vec![(2, &[Some(UnitId(5))])],
         ..row()
     };
     let pad = Bindings { t: Some(4), b: Some(3), p: Some(7) };

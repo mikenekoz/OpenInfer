@@ -10,7 +10,7 @@
 //! | `engine.executor` | `executor` | `serial` | [`ExecPlan`]: planned, bound later by the root |
 //!
 //! Only `prefix_index` is extensible in M0: the other slots build concrete types until a second
-//! implementation appears (the `Scheduler` trait comes with the chunked-prefill scheduler in M1).
+//! implementation appears (the `Scheduler` trait comes with the chunked scheduler in M1).
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -87,30 +87,30 @@ impl SlotKind for SchedulerSlot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SplitConfig {
-    /// Decode steps in a row before waiting requests get a prefill step.
-    #[serde(default = "default_decode_streak")]
-    pub decode_streak: u32,
+    /// Loop steps in a row before other ready operations get a turn.
+    #[serde(default = "default_loop_streak")]
+    pub loop_streak: u32,
 }
 
-fn default_decode_streak() -> u32 {
+fn default_loop_streak() -> u32 {
     8
 }
 
 impl Component for SplitScheduler {
     const NAME: &'static str = "split";
-    const DOC: &'static str = "prefill and decode in separate steps; a prefill step after decode_streak decode steps";
+    const DOC: &'static str = "batch compatible calls, allowing up to loop_streak consecutive loop steps";
     type Slot = SchedulerSlot;
     type Config = SplitConfig;
 
     fn build(cfg: SplitConfig, _: &mut BuildEnv<'_>) -> Result<SplitScheduler, BuildError> {
-        Ok(SplitScheduler::new(cfg.decode_streak))
+        Ok(SplitScheduler::new(cfg.loop_streak))
     }
 }
 
 register_component!(SplitScheduler);
 
 pub(crate) fn default_scheduler() -> Slot<SchedulerSlot> {
-    Slot::of::<SplitScheduler>(SplitConfig { decode_streak: default_decode_streak() })
+    Slot::of::<SplitScheduler>(SplitConfig { loop_streak: default_loop_streak() })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -172,10 +172,16 @@ impl Component for KvManager {
             return Err("state_units must be positive".into());
         }
         let rules = RestoreRules::new(env.cache, restore(env.cache)?).map_err(|e| e.to_string())?;
-        let has_input = |name: &str| env.graph.inputs().any(|(n, _)| n == name);
-        cache_layout(env.cache, &rules, env.max_seq_len, has_input, |g| graph_block_table_width(env.graph, g))
-            .map(|_| ())
-            .map_err(message)
+        let graphs = || std::iter::once(env.graph).chain(env.additional_graphs.iter().copied());
+        let has_input = |name: &str| {
+            graphs().any(|g| g.inputs().any(|(n, _)| n == name))
+                || env.local_states.iter().any(|group| name == super::lower::cache_input(group, "ckpt_slots"))
+        };
+        cache_layout(env.cache, &rules, env.max_seq_len, has_input, |g| {
+            graphs().find_map(|graph| graph_block_table_width(graph, g))
+        })
+        .map(|_| ())
+        .map_err(message)
     }
 
     fn children(cfg: &KvManagerConfig, visit: &mut dyn FnMut(&str, &dyn Node)) {
@@ -361,42 +367,71 @@ pub struct ExecCtx<'a> {
     pub gpu_timing: GpuDetail,
 }
 
-/// The `serial` executor: one step in flight; decode steps whose batch matches a captured bucket
+/// The `serial` executor: one step in flight; steps whose batch matches a captured bucket
 /// replay a CUDA Graph, every other step is launched node by node.
 pub struct Serial;
+
+/// A single number captures one token per row. Pairs specify the complete shape.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Bucket {
+    Rows(i64),
+    Shape([i64; 2]),
+}
+
+impl Bucket {
+    fn bindings(self) -> Bindings {
+        let [t, b] = match self {
+            Self::Rows(n) => [n, n],
+            Self::Shape(pair) => pair,
+        };
+        Bindings { t: Some(t), b: Some(b), p: None }
+    }
+}
 
 /// Parameters of `serial`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerialConfig {
-    /// Decode batch sizes captured as CUDA Graphs (`T = B = n`). `None` (null): the powers of two
+    /// Step shapes captured as CUDA Graphs (`T = B = n`). `None` (null): the powers of two
     /// up to 64 that fit `max_rows` and `max_tokens`; empty: eager execution only.
     #[serde(default)]
-    pub decode_buckets: Option<Vec<i64>>,
+    pub buckets: Option<Vec<Bucket>>,
 }
 
 impl Component for Serial {
     const NAME: &'static str = "serial";
-    const DOC: &'static str = "one step in flight; decode steps replay CUDA Graphs captured per bucket";
+    const DOC: &'static str = "one step in flight; steps replay CUDA Graphs captured per bucket";
     type Slot = ExecutorSlot;
     type Config = SerialConfig;
 
     fn validate(cfg: &SerialConfig, env: &Env<'_>) -> Result<(), String> {
         let max = i64::from(env.max_rows.min(env.max_tokens));
-        match cfg.decode_buckets.iter().flatten().find(|&&n| !(1..=max).contains(&n)) {
-            Some(n) => Err(format!("decode bucket {n} is outside 1..={max} (max_rows and max_tokens)")),
-            None => Ok(()),
+        for &shape in cfg.buckets.iter().flatten() {
+            match shape {
+                Bucket::Rows(n) if !(1..=max).contains(&n) => {
+                    return Err(format!("bucket {n} is outside 1..={max} (max_rows and max_tokens)"))
+                }
+                Bucket::Shape([t, b])
+                    if b < 1 || b > i64::from(env.max_rows) || t < b || t > i64::from(env.max_tokens) =>
+                {
+                    return Err(format!("invalid bucket (T={t}, B={b}) for max_tokens and max_rows"))
+                }
+                _ => {}
+            }
         }
+        Ok(())
     }
 
     fn build(cfg: SerialConfig, ctx: &mut ExecCtx<'_>) -> Result<ExecPlan, BuildError> {
         let fit = i64::from(ctx.max_rows.min(ctx.max_tokens));
-        let buckets =
-            cfg.decode_buckets.unwrap_or_else(|| [1, 2, 4, 8, 16, 32, 64].into_iter().filter(|&n| n <= fit).collect());
+        let buckets = cfg
+            .buckets
+            .unwrap_or_else(|| [1, 2, 4, 8, 16, 32, 64].into_iter().filter(|&n| n <= fit).map(Bucket::Rows).collect());
         let config = ExecConfig {
             max: Bindings { t: Some(ctx.max_tokens.into()), b: Some(ctx.max_rows.into()), p: None },
             input_slots: 1,
-            graph_buckets: buckets.into_iter().map(|n| Bindings { t: Some(n), b: Some(n), p: None }).collect(),
+            graph_buckets: buckets.into_iter().map(Bucket::bindings).collect(),
             detail_groups: detail_groups(ctx.graph, ctx.gpu_timing),
         };
         ExecPlan::new(ctx.graph.clone(), ctx.ops.to_vec(), ctx.device, config, Some(ctx.spec), ctx.comms)
@@ -406,17 +441,6 @@ impl Component for Serial {
 
 register_component!(Serial);
 
-/// The plan of a graph whose steps come in all sizes: launched node by node.
-pub(crate) fn eager_plan(ctx: &ExecCtx<'_>) -> Result<ExecPlan, BuildError> {
-    let config = ExecConfig {
-        max: Bindings { t: Some(ctx.max_tokens.into()), b: Some(ctx.max_rows.into()), p: None },
-        input_slots: 1,
-        graph_buckets: Vec::new(),
-        detail_groups: None,
-    };
-    ExecPlan::new(ctx.graph.clone(), ctx.ops.to_vec(), ctx.device, config, Some(ctx.spec), ctx.comms).map_err(exec_err)
-}
-
 pub(crate) fn default_executor() -> Slot<ExecutorSlot> {
-    Slot::of::<Serial>(SerialConfig { decode_buckets: None })
+    Slot::of::<Serial>(SerialConfig { buckets: None })
 }

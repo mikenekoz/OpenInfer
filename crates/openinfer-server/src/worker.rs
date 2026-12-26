@@ -529,11 +529,11 @@ impl Worker {
                     self.arriving.remove(&value).ok_or_else(|| format!("rank {peer} sent value {value} unasked"))?;
                 self.rank.import(id, blobs.pop().unwrap_or_default());
             }
-            ToPeer::Step { part, bindings, inputs } => {
+            ToPeer::Step { part, entry, transfers, bindings, inputs } => {
                 let Some(Part::Follower(follower)) = self.parts.get_mut(part) else {
                     return Err(format!("rank {peer} leads part {part}, which this rank does not follow"));
                 };
-                follower.run(&read_step(bindings, inputs, blobs)?).map_err(|e| e.to_string())?;
+                follower.run(&read_step(entry, transfers, bindings, inputs, blobs)?).map_err(|e| e.to_string())?;
             }
             ToPeer::Meet { .. } => return Err(format!("rank {peer} wants to meet again")),
         }
@@ -574,6 +574,7 @@ impl Worker {
             sampling: s.sampling.into(),
             inputs: Vec::new(),
             checkpoint_hints: s.checkpoint_hints,
+            operations: s.operations,
             output: OutputSpec { stop: s.stop, think: s.think },
             deadline: Instant::now() + Duration::from_millis(s.timeout_ms),
             cancel,

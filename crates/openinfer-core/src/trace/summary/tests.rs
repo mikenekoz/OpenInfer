@@ -139,7 +139,7 @@ fn round_with_device_step_and_gpu_spans() {
         {"ph":"X","cat":"exec","name":"exec.wait","pid":1,"tid":1,"ts":410.000,"dur":550.000},
         {"ph":"X","cat":"exec","name":"exec.read","pid":1,"tid":1,"ts":970.000,"dur":30.000},
         {"ph":"X","cat":"engine","name":"engine.commit","pid":1,"tid":1,"ts":1020.000,"dur":60.000,"args":{"rows":3}},
-        {"ph":"X","cat":"engine","name":"decode B=4","pid":1,"tid":1,"ts":100.000,"dur":1000.000,"args":{"now":1,"t":4,"b":4}},
+        {"ph":"X","cat":"engine","name":"entry 0 loop","pid":1,"tid":1,"ts":100.000,"dur":1000.000,"args":{"now":1,"t":4,"b":4}},
         {"ph":"M","pid":4,"tid":0,"name":"process_name","args":{"name":"openinfer · counters"}},
         {"ph":"M","pid":4,"tid":0,"name":"process_sort_index","args":{"sort_index":4}},
         {"ph":"C","name":"kv.units attn","pid":4,"ts":1100.000,"args":{"free":100,"evictable":20}},
@@ -154,11 +154,11 @@ fn round_with_device_step_and_gpu_spans() {
     assert_eq!(s.quality.unmatched_gpu_steps, 0);
 
     assert_eq!(s.rounds.all.count, 1);
-    assert_eq!(s.rounds.decode.count, 1);
-    assert_eq!(s.rounds.decode_buckets.len(), 1);
-    assert_eq!(s.rounds.decode_buckets[0].rows, 4);
-    assert!((s.rounds.decode_buckets[0].fill_pct - 75.0).abs() < 1e-9);
-    assert_eq!(s.rounds.decode_buckets[0].gpu_compute_ns.p50, 500_000);
+    assert_eq!(s.rounds.operations["entry 0 loop"].count, 1);
+    assert_eq!(s.rounds.loop_buckets.len(), 1);
+    assert_eq!(s.rounds.loop_buckets[0].rows, 4);
+    assert!((s.rounds.loop_buckets[0].fill_pct - 75.0).abs() < 1e-9);
+    assert_eq!(s.rounds.loop_buckets[0].gpu_compute_ns.p50, 500_000);
 
     // Leaf CPU sum (excluding kv.evict) = 50+80+40+30+50+550+30+60 = 890 us -> other = 110 us.
     assert_eq!(s.cpu.other.total_ns, 110_000);
@@ -186,7 +186,7 @@ fn round_with_device_step_and_gpu_spans() {
     let detail = s.detail.as_ref().unwrap();
     assert_eq!(detail.level, "op");
     assert_eq!(detail.tables.len(), 1);
-    assert_eq!(detail.tables[0].kind, "decode");
+    assert_eq!(detail.tables[0].kind, "entry 0 loop");
     assert_eq!(detail.tables[0].tiling_ns.p50, 0);
     assert_eq!(detail.tables[0].stages.len(), 2);
     assert_eq!(detail.tables[0].stages[0].name, "embed");
@@ -376,6 +376,10 @@ fn op_spans_inherit_step_from_enclosing_stage() {
     let json = r#"{"traceEvents":[
         {"ph":"M","pid":1,"tid":0,"name":"process_name","args":{"name":"openinfer"}},
         {"ph":"M","pid":1,"tid":2,"name":"thread_name","args":{"name":"gpu stream 0"}},
+        {"ph":"X","cat":"engine","name":"entry 0 loop","pid":1,"tid":1,"ts":90,"dur":250},
+        {"ph":"X","cat":"exec","name":"exec.submit","pid":1,"tid":1,"ts":95,"dur":1,"args":{"step":0}},
+        {"ph":"X","cat":"engine","name":"entry 0 scan","pid":1,"tid":1,"ts":380,"dur":580},
+        {"ph":"X","cat":"exec","name":"exec.submit","pid":1,"tid":1,"ts":385,"dur":1,"args":{"step":1}},
         {"ph":"X","cat":"gpu","name":"gpu.h2d","pid":1,"tid":2,"ts":100.000,"dur":10.000,"args":{"step":0}},
         {"ph":"X","cat":"gpu","name":"gpu.graph B=2","pid":1,"tid":2,"ts":110.000,"dur":200.000,"args":{"step":0,"t":2,"b":2}},
         {"ph":"X","cat":"gpu","name":"L0 gated_delta_rule","pid":1,"tid":2,"ts":110.000,"dur":120.000,"args":{"step":0,"group":0,"stage":"layers.0"}},
@@ -389,11 +393,11 @@ fn op_spans_inherit_step_from_enclosing_stage() {
         {"ph":"X","cat":"gpu","name":"L0 gated_delta_rule","pid":1,"tid":2,"ts":410.000,"dur":500.000,"args":{"step":1,"group":0,"stage":"layers.0"}},
         {"ph":"X","cat":"gpu","name":"qkv · linear","pid":1,"tid":2,"ts":410.000,"dur":500.000,"args":{"node":1,"op":"linear_bf16","scope":"layers.0.qkv"}},
         {"ph":"X","cat":"gpu","name":"gpu.d2h","pid":1,"tid":2,"ts":910.000,"dur":10.000,"args":{"step":1}},
-        {"ph":"M","pid":1,"tid":0,"name":"trace.status","args":{"events":13,"dropped":0,"truncated":0,"window_start":0.000,"window_end":1000.000}}
+        {"ph":"M","pid":1,"tid":0,"name":"trace.status","args":{"events":17,"dropped":0,"truncated":0,"window_start":0.000,"window_end":1000.000}}
     ]}"#;
 
     let s = parse(json).unwrap();
-    assert_eq!(s.quality.events, 13);
+    assert_eq!(s.quality.events, 17);
     assert_eq!(s.quality.unknown_events, 0);
 
     let detail = s.detail.as_ref().unwrap();
@@ -401,7 +405,7 @@ fn op_spans_inherit_step_from_enclosing_stage() {
     assert_eq!(detail.tables.len(), 2);
 
     let decode = &detail.tables[0];
-    assert_eq!(decode.kind, "decode");
+    assert_eq!(decode.kind, "entry 0 loop");
     assert_eq!(decode.steps, 1);
     assert_eq!(decode.compute_ns, 200_000);
     assert_eq!(decode.tiling_ns.p50, 0);
@@ -419,7 +423,7 @@ fn op_spans_inherit_step_from_enclosing_stage() {
     assert_eq!(decode.ops[1].total_ns, 40_000);
 
     let prefill = &detail.tables[1];
-    assert_eq!(prefill.kind, "prefill");
+    assert_eq!(prefill.kind, "entry 0 scan");
     assert_eq!(prefill.steps, 1);
     assert_eq!(prefill.compute_ns, 500_000);
     assert_eq!(prefill.stages.len(), 1);
@@ -440,11 +444,11 @@ fn rounds_classified_by_name() {
         {"ph":"M","pid":1,"tid":1,"name":"thread_name","args":{"name":"oi-engine"}},
         {"ph":"X","cat":"engine","name":"idle","pid":1,"tid":1,"ts":100.000,"dur":20.000,"args":{"now":1}},
         {"ph":"X","cat":"engine","name":"engine.commit","pid":1,"tid":1,"ts":230.000,"dur":10.000,"args":{"rows":1}},
-        {"ph":"X","cat":"engine","name":"decode B=2","pid":1,"tid":1,"ts":200.000,"dur":50.000,"args":{"now":2,"t":2,"b":2}},
+        {"ph":"X","cat":"engine","name":"entry 0 loop","pid":1,"tid":1,"ts":200.000,"dur":50.000,"args":{"now":2,"t":2,"b":2}},
         {"ph":"X","cat":"engine","name":"engine.commit","pid":1,"tid":1,"ts":360.000,"dur":10.000,"args":{"rows":2}},
-        {"ph":"X","cat":"engine","name":"prefill","pid":1,"tid":1,"ts":300.000,"dur":80.000,"args":{"now":3,"t":16,"b":2}},
+        {"ph":"X","cat":"engine","name":"entry 0 scan","pid":1,"tid":1,"ts":300.000,"dur":80.000,"args":{"now":3,"t":16,"b":2}},
         {"ph":"X","cat":"engine","name":"engine.commit","pid":1,"tid":1,"ts":450.000,"dur":10.000,"args":{"rows":3}},
-        {"ph":"X","cat":"engine","name":"mixed","pid":1,"tid":1,"ts":400.000,"dur":70.000,"args":{"now":4,"t":10,"b":3}},
+        {"ph":"X","cat":"engine","name":"entry 0 scan","pid":1,"tid":1,"ts":400.000,"dur":70.000,"args":{"now":4,"t":10,"b":3}},
         {"ph":"M","pid":1,"tid":0,"name":"trace.status","args":{"events":7,"dropped":0,"truncated":0,"window_start":0.000,"window_end":1000.000}}
     ]}"#;
 
@@ -461,20 +465,20 @@ fn rounds_classified_by_name() {
     assert_eq!(s.rounds.idle.total_ns, 20_000);
     assert_eq!(s.rounds.idle.tokens.max, 0);
 
-    assert_eq!(s.rounds.decode.count, 1);
-    assert_eq!(s.rounds.decode.total_ns, 50_000);
-    assert_eq!(s.rounds.decode.tokens.p50, 2);
-    assert_eq!(s.rounds.decode_buckets.len(), 1);
-    assert_eq!(s.rounds.decode_buckets[0].rows, 2);
-    assert_eq!(s.rounds.decode_buckets[0].rounds, 1);
-    assert!((s.rounds.decode_buckets[0].fill_pct - 50.0).abs() < 1e-9);
+    assert_eq!(s.rounds.operations["entry 0 loop"].count, 1);
+    assert_eq!(s.rounds.operations["entry 0 loop"].total_ns, 50_000);
+    assert_eq!(s.rounds.operations["entry 0 loop"].tokens.p50, 2);
+    assert_eq!(s.rounds.loop_buckets.len(), 1);
+    assert_eq!(s.rounds.loop_buckets[0].rows, 2);
+    assert_eq!(s.rounds.loop_buckets[0].rounds, 1);
+    assert!((s.rounds.loop_buckets[0].fill_pct - 50.0).abs() < 1e-9);
 
-    assert_eq!(s.rounds.prefill.count, 2);
-    assert_eq!(s.rounds.prefill.total_ns, 150_000);
-    assert_eq!(s.rounds.prefill.tokens.count, 2);
-    assert_eq!(s.rounds.prefill.tokens.min, 10);
-    assert_eq!(s.rounds.prefill.tokens.max, 16);
-    assert!((s.rounds.prefill.tokens.mean - 13.0).abs() < 1e-9);
+    assert_eq!(s.rounds.operations["entry 0 scan"].count, 2);
+    assert_eq!(s.rounds.operations["entry 0 scan"].total_ns, 150_000);
+    assert_eq!(s.rounds.operations["entry 0 scan"].tokens.count, 2);
+    assert_eq!(s.rounds.operations["entry 0 scan"].tokens.min, 10);
+    assert_eq!(s.rounds.operations["entry 0 scan"].tokens.max, 16);
+    assert!((s.rounds.operations["entry 0 scan"].tokens.mean - 13.0).abs() < 1e-9);
     assert!((s.rounds.committed_rows_per_s - 6000.0).abs() < 1e-9);
 }
 

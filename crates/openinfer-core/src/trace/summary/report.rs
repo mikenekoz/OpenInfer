@@ -169,22 +169,20 @@ impl fmt::Display for Summary {
         writeln!(f, "\nRounds")?;
         writeln!(f, "  committed_rows/s: {:.1}", finite(self.rounds.committed_rows_per_s))?;
         write_stats_header(f, "kind", "      total")?;
-        for (label, rk) in [
-            ("all", &self.rounds.all),
-            ("idle", &self.rounds.idle),
-            ("decode", &self.rounds.decode),
-            ("prefill", &self.rounds.prefill),
-        ] {
+        for (label, rk) in [("all", &self.rounds.all), ("idle", &self.rounds.idle)]
+            .into_iter()
+            .chain(self.rounds.operations.iter().map(|(k, v)| (k.as_str(), v)))
+        {
             let total_col = format!(" {:>10}", fmt_ns(rk.total_ns as f64));
             write_dur_u64_row(f, label, &rk.duration_ns, &total_col)?;
         }
-        if !self.rounds.decode_buckets.is_empty() {
+        if !self.rounds.loop_buckets.is_empty() {
             writeln!(
                 f,
-                "  decode buckets:\n  {:>6} {:>7} {:>9} {:>7} {:>10} {:>10} {:>10}",
+                "  loop buckets:\n  {:>6} {:>7} {:>9} {:>7} {:>10} {:>10} {:>10}",
                 "rows", "rounds", "real_avg", "fill%", "dur_p50", "dur_p99", "gpu_p50"
             )?;
-            for b in &self.rounds.decode_buckets {
+            for b in &self.rounds.loop_buckets {
                 let gpu_p50 =
                     if b.gpu_compute_ns.count == 0 { "-".to_string() } else { fmt_ns(b.gpu_compute_ns.p50 as f64) };
                 writeln!(

@@ -7,13 +7,13 @@ from .comm import CommGroup
 from .config import Component, HashIndex, KVManager, NoIndex, Serial, SplitScheduler, StateCheckpoints
 from .dim import B, Dim, P, T
 from .weights import WeightExpr, WeightManifest, concat, src, weight_manifest
-from .graph import CallOffsets, Graph, Input, MemoryPlan, Module, ModuleList, Parameter, Step, StepInputs, Tensor, scope, trace
+from .graph import CallOffsets, Graph, Input, MemoryPlan, Module, ModuleList, Parameter, Step, StepInputs, Tensor, entry, scope, trace
 from .ops import Op, op
 from .collectives import all_gather, all_reduce, shift
 from .placement import broadcast, split_layers
 from .engine import Engine, LocalEngine
 from .stage import Handle, LocalStage, Program, Stage, start
-from .program import Medium, Request, host, serve
+from .program import Medium, Request, generate, host, serve
 from . import media
 from .timeline import Trace
 from .types import (
@@ -41,7 +41,7 @@ def components() -> list[dict]:
 
 __all__ = [
     "__version__", "Engine", "LocalEngine", "Stage", "LocalStage", "Handle", "Program", "start",
-    "serve", "host", "Request", "Medium", "media", "Tokenizer",
+    "serve", "host", "entry", "generate", "Request", "Medium", "media", "Tokenizer",
     "Component", "SplitScheduler", "KVManager", "HashIndex", "NoIndex", "Serial", "StateCheckpoints",
     "components",
     "Trace", "TraceSummary", "summarize_trace",

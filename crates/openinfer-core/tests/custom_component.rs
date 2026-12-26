@@ -75,8 +75,9 @@ impl PrefixIndex for HashMin {
 
 fn archive(checkpoint: &Path, index: Value) -> String {
     json!({
-        "version": 1,
+        "version": 2,
         "model": {
+            "entries": [{"name":"forward","args":[],"chunkable":true,"positions":"append",
             "graph": {
                 "version": 2, "ops": [], "nodes": [], "outputs": {"oi.next_ids": 0},
                 "tensors": [
@@ -84,6 +85,7 @@ fn archive(checkpoint: &Path, index: Value) -> String {
                     {"id": 1, "kind": "input", "name": "oi.cache.kv.block_table", "shape": ["B", 8], "dtype": "i32"},
                 ],
             },
+            }],
             "cache": {"version": 1, "base_block_size": 4, "groups": [
                 {"name": "kv", "kind": "paged", "block_size": 4,
                  "entries": [{"name": "k", "parts": [{"name": "k", "shape": [4], "dtype": "i32"}]}]},
@@ -93,7 +95,7 @@ fn archive(checkpoint: &Path, index: Value) -> String {
         },
         "engine": {"memory": 65536, "max_seq_len": 32, "max_tokens": 32, "max_rows": 1,
                    "kv": {"component": "kv_manager", "index": index},
-                   "executor": {"component": "serial", "decode_buckets": []}},
+                   "executor": {"component": "serial", "buckets": []}},
     })
     .to_string()
 }

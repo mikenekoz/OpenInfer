@@ -27,7 +27,10 @@ use super::sched::{
     place_checkpoints, Checkpoint, Decision, Event, GroupBudget, Limits, ReqStatus, ReqView, Row, SplitScheduler,
     StepPlan, TimedEvent, View,
 };
-use super::ReqId;
+use super::{
+    plan::{Op, Operation, Program},
+    ReqId,
+};
 use crate::cache::manager::{CacheError, CheckpointOutcome, KvManager, PublishOutcome, Published, Tick};
 use crate::cache::resume::{GroupResume, GroupRule, Recipe, ReplayBase, RestoreRules, StateRestore};
 use crate::cache::{Lease, UnitId, UnitState};
@@ -100,13 +103,25 @@ pub trait Device {
     /// Whether the graph has this input.
     fn has_input(&self, name: &str) -> bool;
     /// The inputs the model defines itself.
+    fn local_state(&self, _name: &str) -> bool {
+        false
+    }
+    fn writes_state(&self, _entry: usize, _name: &str) -> bool {
+        true
+    }
     fn model_inputs(&self) -> &[ModelInput] {
         &[]
     }
     /// The width of the block table input of paged group `group`, if the graph has it.
     fn block_table_width(&self, group: &str) -> Option<u32>;
-    /// The smallest captured decode bucket (`T == B`) with at least `rows` rows.
-    fn decode_bucket(&self, rows: u32) -> Option<Bindings>;
+    /// The captured shape to pad this entry to, if any.
+    fn entry_bucket(&self, _entry: usize, _tokens: u32, _rows: u32) -> Option<Bindings> {
+        None
+    }
+    fn validate_operation(&self, _op: &Operation, _source: Option<usize>, _sample: bool) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Return after the device has finished using the step's units, including on failure.
     fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError>;
     /// The GPU timing detail prepared at startup; captures cannot ask for more.
@@ -248,6 +263,7 @@ pub struct Output {
 
 #[derive(Debug)]
 struct Request {
+    program: Program,
     trace_id: u64,
     path: RequestPath,
     inputs: RequestInputs,
@@ -276,6 +292,7 @@ struct Request {
     sealed: Vec<usize>,
     /// Per `Layout::state` entry: the mutable unit the next step writes.
     live: Vec<Option<UnitId>>,
+    initialized: Vec<bool>,
     /// Per `Layout::state` entry: the held admission checkpoint until the first row reads it.
     restore: Vec<Option<UnitId>>,
 }
@@ -316,7 +333,7 @@ pub struct EngineStats {
 struct ReservedCheckpoint {
     target: Checkpoint,
     /// One exclusively owned unit per Layout.state entry until this step completes.
-    units: Vec<UnitId>,
+    units: Vec<Option<UnitId>>,
 }
 
 struct ResolvedRow {
@@ -336,6 +353,7 @@ pub struct Engine<D: Device> {
     requests: BTreeMap<ReqId, Request>,
     events: Vec<TimedEvent>,
     next_req: ReqId,
+    retained_free: Vec<u32>,
     next_event: u64,
     /// Steps in a row that neither ran the device nor preempted (see [`Engine::stalled_steps`]).
     stalled: u32,
@@ -354,30 +372,20 @@ pub struct Engine<D: Device> {
     engine_thread: Option<std::thread::ThreadId>,
     /// The step the current round ran, for the round's span.
     round_shape: Option<RoundShape>,
-    /// `decode B=<rows>` sites, by rows.
-    decode_sites: Vec<Option<&'static Site>>,
+    round_sites: BTreeMap<(usize, &'static str), &'static Site>,
     /// The rank's values, which requests can read ([`InputValue::Rows`]).
     values: SharedValues,
 }
 
-/// A round that ran a step with both one-token (decode) and longer (prefill) rows.
-static ROUND_MIXED: Site = Site::new(&trace::ENGINE, "mixed", &["now", "t", "b"], SiteKind::Span);
-/// A round whose rows all had more than one token.
-static ROUND_PREFILL: Site = Site::new(&trace::ENGINE, "prefill", &["now", "t", "b"], SiteKind::Span);
 /// A round that ran no step.
 static ROUND_IDLE: Site = Site::new(&trace::ENGINE, "idle", &["now"], SiteKind::Span);
 
-/// What a round's step ran: its bindings (padded to the bucket), its real rows, and whether rows
-/// of one token and of more were mixed.
 #[derive(Clone, Copy, Debug)]
 struct RoundShape {
     t: i64,
     b: i64,
-    rows: usize,
-    /// Some row had exactly one token.
-    decode_rows: bool,
-    /// Some row had more than one token.
-    prefill_rows: bool,
+    entry: usize,
+    op: Op,
 }
 
 fn finish_index(f: Finish) -> usize {
@@ -433,7 +441,7 @@ impl<D: Device> Engine<D> {
     /// `tracer` is shared with the engine's components (the device's, the server's).
     pub fn new(
         cfg: EngineConfig,
-        kv: KvManager,
+        mut kv: KvManager,
         sched: SplitScheduler,
         device: D,
         tracer: Tracer,
@@ -446,7 +454,13 @@ impl<D: Device> Engine<D> {
             spec,
             kv.rules(),
             cfg.max_seq_len,
-            |name| device.has_input(name),
+            |name| {
+                device.has_input(name)
+                    || spec
+                        .groups()
+                        .iter()
+                        .any(|g| device.local_state(&g.name) && name == cache_input(&g.name, "ckpt_slots"))
+            },
             |group| device.block_table_width(group),
         )?;
         let caps = device.capabilities();
@@ -454,8 +468,14 @@ impl<D: Device> Engine<D> {
         let layout =
             Layout { paged, state, sampling: caps.sampling, logprobs: caps.max_top_logprobs.is_some(), inputs };
         let group_tags = spec.groups().iter().map(|g| tracer.tag(&g.name)).collect();
+        for group in &layout.state {
+            if device.local_state(&group.name) {
+                kv.exclude_local_state(group.group);
+            }
+        }
         let finish_tags = ["stop", "length", "cancelled", "error"].map(|f| tracer.tag(f));
         Ok(Self {
+            retained_free: (0..cfg.limits.max_tokens).rev().collect(),
             cfg,
             kv,
             sched,
@@ -475,7 +495,7 @@ impl<D: Device> Engine<D> {
             captures: 0,
             engine_thread: None,
             round_shape: None,
-            decode_sites: Vec::new(),
+            round_sites: BTreeMap::new(),
             values: Values::shared(),
         })
     }
@@ -573,6 +593,16 @@ impl<D: Device> Engine<D> {
         checkpoint_hints: Vec<u32>,
         now: Tick,
     ) -> Result<ReqId, EngineError> {
+        self.submit_plan(req, checkpoint_hints, now, None)
+    }
+
+    pub fn submit_plan(
+        &mut self,
+        req: NewRequest,
+        checkpoint_hints: Vec<u32>,
+        now: Tick,
+        ops: Option<Vec<Operation>>,
+    ) -> Result<ReqId, EngineError> {
         let len = req.prompt.len() as u64;
         if req.prompt.is_empty() || len >= self.cfg.max_seq_len as u64 || req.max_new_tokens == 0 {
             return Err(EngineError::Request(format!(
@@ -580,13 +610,15 @@ impl<D: Device> Engine<D> {
                 self.cfg.max_seq_len, req.max_new_tokens
             )));
         }
+        let program = Program::new(&self.device, ops, len as u32, self.cfg.limits.max_tokens)?;
         req.sampling.validate(self.capabilities())?;
         let base = self.kv.rules().base_block_size();
         let hash = self.kv.needs_block_keys() || (!self.layout.state.is_empty() && self.kv.prefix_cache_enabled());
         let mut store = self.values.borrow_mut();
         let mut inputs = RequestInputs::new(&self.layout.inputs, req.inputs, req.prompt.len(), &store)
             .map_err(EngineError::Request)?;
-        let mut path = RequestPath::new(inputs.namespace(&self.layout.inputs, self.cfg.namespace), base, hash);
+        let mut path =
+            RequestPath::new(program.namespace(inputs.namespace(&self.layout.inputs, self.cfg.namespace)), base, hash);
         let spans = self.input_spans(&inputs, 0..req.prompt.len() as Pos);
         path.extend(&req.prompt, &spans).map_err(|e| EngineError::Request(e.to_string()))?;
         // a request holds all its values while it waits for them: too many would wait forever
@@ -605,6 +637,7 @@ impl<D: Device> Engine<D> {
         self.requests.insert(
             id,
             Request {
+                program,
                 trace_id,
                 path,
                 inputs,
@@ -624,6 +657,7 @@ impl<D: Device> Engine<D> {
                 pages: vec![Vec::new(); np],
                 sealed: vec![0; np],
                 live: vec![None; ns],
+                initialized: vec![false; ns],
                 restore: vec![None; ns],
             },
         );
@@ -733,19 +767,14 @@ impl<D: Device> Engine<D> {
             self.tracer.emit_at(&ROUND_IDLE, Track::Thread, start, dur, &[now.into_arg()]);
             return;
         };
-        let site = if shape.t == shape.b {
-            let rows = shape.rows;
-            if self.decode_sites.len() <= rows {
-                self.decode_sites.resize(rows + 1, None);
-            }
-            *self.decode_sites[rows].get_or_insert_with(|| {
-                intern_site(&trace::ENGINE, &format!("decode B={rows}"), &["now", "t", "b"], SiteKind::Span)
-            })
-        } else if shape.decode_rows && shape.prefill_rows {
-            &ROUND_MIXED
-        } else {
-            &ROUND_PREFILL
+        let op = match shape.op {
+            Op::Scan => "scan",
+            Op::Call => "call",
+            Op::Loop => "loop",
         };
+        let site = *self.round_sites.entry((shape.entry, op)).or_insert_with(|| {
+            intern_site(&trace::ENGINE, &format!("entry {} {op}", shape.entry), &["now", "t", "b"], SiteKind::Span)
+        });
         self.tracer.emit_at(site, Track::Thread, start, dur, &[now.into_arg(), shape.t.into_arg(), shape.b.into_arg()]);
     }
 
@@ -813,6 +842,7 @@ impl<D: Device> Engine<D> {
             let mut req = self.requests.remove(&id).expect("checked");
             self.release_all(&mut req)?;
             req.status = ReqStatus::Preempted;
+            req.program.reset();
             req.committed = 0;
             trace_instant!(self.tracer, trace::REQUEST, "request.preempted" on Track::Request(req.trace_id));
             self.requests.insert(id, req);
@@ -879,7 +909,9 @@ impl<D: Device> Engine<D> {
         for r in &rows {
             for reservation in &r.reserved {
                 for (s, &unit) in self.layout.state.iter().zip(&reservation.units) {
-                    self.kv.store_mut(s.group).release(unit)?;
+                    if let Some(unit) = unit {
+                        self.kv.store_mut(s.group).release(unit)?;
+                    }
                 }
             }
         }
@@ -902,16 +934,22 @@ impl<D: Device> Engine<D> {
         self.round_shape = Some(RoundShape {
             t: lowered.bindings.t.unwrap_or(0),
             b: lowered.bindings.b.unwrap_or(0),
-            rows: rows.len(),
-            decode_rows: rows.iter().any(|r| r.end - r.start == 1),
-            prefill_rows: rows.iter().any(|r| r.end - r.start > 1),
+            entry: lowered.entry,
+            op: self.requests[&rows[0].req].program.current().op,
         });
         let result = self.device.run(&lowered);
         for (g, lease) in leases {
             self.kv.store_mut(g).end_lease(lease)?;
         }
         let result = result?;
-        result.check_shape(lowered.bindings.b.expect("lowered batch") as usize)?;
+        if !result.next_ids.is_empty()
+            || rows.iter().any(|r| {
+                let req = &self.requests[&r.req];
+                req.program.samples(r.end, req.path.len())
+            })
+        {
+            result.check_shape(lowered.bindings.b.expect("lowered batch") as usize)?;
+        }
         let _s = trace_span!(self.tracer, trace::ENGINE, "engine.commit", rows = rows.len());
         self.commit(rows, &result, now, stop)
     }
@@ -929,6 +967,11 @@ impl<D: Device> Engine<D> {
         if plan.rows.len() > limits.max_rows as usize || tokens > limits.max_tokens as u64 {
             return bad(format!("{} rows, {tokens} tokens exceed the limits {limits:?}", plan.rows.len()));
         }
+        let required: u64 =
+            plan.admit.iter().filter_map(|id| self.requests.get(id)).map(|r| u64::from(r.program.retained)).sum();
+        if required > self.retained_free.len() as u64 {
+            return bad("retained row budget exceeded".into());
+        }
         let mut seen = HashSet::new();
         for &id in &plan.admit {
             let req = self.requests.get(&id).ok_or(EngineError::NoRequest(id))?;
@@ -942,6 +985,9 @@ impl<D: Device> Engine<D> {
         let mut rows = HashSet::new();
         for r in &plan.rows {
             let req = self.requests.get(&r.req).ok_or(EngineError::NoRequest(r.req))?;
+            if req.program.current().entry != plan.entry {
+                return bad(format!("wrong entry for request {}", r.req));
+            }
             if !rows.insert(r.req) {
                 return bad(format!("two rows for request {}", r.req));
             }
@@ -961,7 +1007,7 @@ impl<D: Device> Engine<D> {
         rows.into_iter()
             .map(|row| {
                 let req = &self.requests[&row.req];
-                let start = req.committed;
+                let start = req.program.start(req.committed);
                 let end =
                     start.checked_add(row.num_tokens.get()).filter(|&end| end <= req.path.len()).ok_or_else(|| {
                         EngineError::Decision(format!(
@@ -971,6 +1017,14 @@ impl<D: Device> Engine<D> {
                             req.path.len()
                         ))
                     })?;
+                let op = req.program.current();
+                if match op.op {
+                    Op::Call => end != op.end,
+                    Op::Scan => end > op.end,
+                    Op::Loop => end != start + 1,
+                } {
+                    return Err(EngineError::Decision(format!("request {}: row outside operation", row.req)));
+                }
                 let mut previous = start;
                 for c in &row.checkpoints {
                     if c.pos <= previous
@@ -992,7 +1046,7 @@ impl<D: Device> Engine<D> {
 
     fn admit(&mut self, id: ReqId, now: Tick) -> Result<u32, EngineError> {
         let req = self.requests.get(&id).expect("checked");
-        let cap = req.path.len() - 1;
+        let cap = req.program.resume_limit;
         let plan = self.kv.acquire(&req.path.path(), cap, ReplayBase::Initial, now)?;
         let req = self.requests.get_mut(&id).expect("checked");
         for g in &plan.recipe.groups {
@@ -1015,6 +1069,7 @@ impl<D: Device> Engine<D> {
                 GroupResume::Replay { .. } => unreachable!("Replay is rejected at construction"),
             }
         }
+        req.program.reserve(&mut self.retained_free);
         req.checkpoints = req.placement(&self.kv, &plan.recipe);
         req.committed = plan.recipe.len;
         req.status = ReqStatus::Running;
@@ -1091,7 +1146,7 @@ impl<D: Device> Engine<D> {
             // Leave capacity for one more live request in each State pool. Live units of
             // every row in this step have already been allocated.
             const LIVE_HEADROOM: u32 = 1;
-            let fits = self.layout.state.iter().all(|s| {
+            let fits = self.layout.state.iter().filter(|s| !self.device.local_state(&s.name)).all(|s| {
                 let free = self.kv.store(s.group).free_count();
                 (free > LIVE_HEADROOM || free + self.kv.evictable(s.group) > LIVE_HEADROOM)
                     && (free > 0 || self.kv.evictable_checkpoints(s.group, target.tier) > 0)
@@ -1103,12 +1158,18 @@ impl<D: Device> Engine<D> {
             // Single-threaded preflight above covers all groups before any eviction or write.
             let mut units = Vec::with_capacity(self.layout.state.len());
             for s in &self.layout.state {
+                if self.device.local_state(&s.name) {
+                    continue;
+                }
                 if self.kv.store(s.group).free_count() == 0 {
                     self.kv.evict_checkpoints(s.group, 1, target.tier)?;
                 }
             }
             for s in &self.layout.state {
-                units.push(self.kv.store_mut(s.group).alloc().expect("preflighted checkpoint capacity"));
+                units.push(
+                    (!self.device.local_state(&s.name))
+                        .then(|| self.kv.store_mut(s.group).alloc().expect("preflighted checkpoint capacity")),
+                );
             }
             rows[b].reserved.push(ReservedCheckpoint { target, units });
             self.stats.checkpoints_reserved += 1;
@@ -1126,7 +1187,7 @@ impl<D: Device> Engine<D> {
             }
             for (i, s) in self.layout.state.iter().enumerate() {
                 units.extend(req.live[i].iter().chain(&req.restore[i]).map(|&u| (s.group, u)));
-                units.extend(r.reserved.iter().map(|c| (s.group, c.units[i])));
+                units.extend(r.reserved.iter().filter_map(|c| c.units[i].map(|u| (s.group, u))));
             }
         }
         let mut leases = Vec::with_capacity(units.len());
@@ -1157,7 +1218,7 @@ impl<D: Device> Engine<D> {
                 LowerRow {
                     tokens: &req.path.tokens()[r.start as usize..r.end as usize],
                     start: r.start,
-                    sample: r.end == req.path.len(),
+                    sample: req.program.samples(r.end, req.path.len()),
                     sampling: &req.sampling,
                     inputs: &req.inputs,
                     pages: self
@@ -1170,16 +1231,36 @@ impl<D: Device> Engine<D> {
                     checkpoints: r.reserved.iter().map(|c| (c.target.pos, c.units.as_slice())).collect(),
                     state: (0..self.layout.state.len())
                         .map(|i| {
-                            let input = req.restore[i].or(if r.start > 0 { req.live[i] } else { None });
-                            (input, req.live[i])
+                            let input = req.restore[i].or(if req.initialized[i] { req.live[i] } else { None });
+                            let writes =
+                                self.device.writes_state(req.program.current().entry, &self.layout.state[i].name);
+                            (input, if writes { req.live[i] } else { None })
                         })
                         .collect(),
                 }
             })
             .collect();
-        let decode = lowered.iter().all(|r| r.tokens.len() == 1);
-        let pad = if decode { self.device.decode_bucket(lowered.len() as u32) } else { None };
-        Ok(lower(&self.layout, &lowered, pad)?)
+        let entry = self.requests[&rows[0].req].program.current().entry;
+        let tokens = rows.iter().map(|r| r.end - r.start).sum();
+        let pad = self.device.entry_bucket(entry, tokens, lowered.len() as u32);
+        let mut step = lower(&self.layout, &lowered, pad)?;
+        step.entry = entry;
+        if self.requests[&rows[0].req].program.reuses() {
+            // Re-evaluating old positions may read the block table, never overwrite shared pages.
+            for (name, input) in &mut step.inputs {
+                if name.starts_with("oi.cache.") && name.ends_with(".write_slots") {
+                    if let super::lower::HostInput::I32(slots) = input {
+                        slots.fill(-1);
+                    }
+                }
+            }
+        }
+        let mut packed = 0;
+        for r in rows {
+            self.requests[&r.req].program.transfers(r.req, r.start, r.end, packed, &mut step.transfers);
+            packed += r.end - r.start;
+        }
+        Ok(step)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1197,7 +1278,7 @@ impl<D: Device> Engine<D> {
         for (b, r) in rows.iter().enumerate() {
             let req = &self.requests[&r.req];
             let mut out = Output { req: r.req, token: None, logprobs: None, finish: None, cached_tokens: None };
-            if r.end == req.path.len() {
+            if req.program.samples(r.end, req.path.len()) {
                 out.cached_tokens = req.cached_tokens;
                 match u32::try_from(result.next_ids[b]) {
                     Ok(id) if id < self.cfg.vocab_size => {
@@ -1239,7 +1320,8 @@ impl<D: Device> Engine<D> {
             let req = self.requests.get_mut(&r.req).expect("row");
             let path = req.path.path();
             for c in &r.reserved {
-                let units: Vec<_> = self.layout.state.iter().zip(&c.units).map(|(s, &u)| (s.group, u)).collect();
+                let units: Vec<_> =
+                    self.layout.state.iter().zip(&c.units).filter_map(|(s, &u)| u.map(|u| (s.group, u))).collect();
                 for &(g, u) in &units {
                     self.kv.store_mut(g).seal(u)?;
                 }
@@ -1251,6 +1333,13 @@ impl<D: Device> Engine<D> {
         }
         for (r, out) in rows.iter().zip(&mut outputs) {
             let mut req = self.requests.remove(&r.req).expect("row");
+            for (i, state) in self.layout.state.iter().enumerate() {
+                req.initialized[i] |= self.device.writes_state(req.program.current().entry, &state.name);
+            }
+            req.program.advance(r.end);
+            if req.program.current().op == Op::Loop {
+                req.program.release(&mut self.retained_free);
+            }
             if let Some(token) = out.token {
                 let spans = self.input_spans(&req.inputs, req.path.len()..req.path.len() + 1);
                 req.path.extend(&[token], &spans).map_err(|e| EngineError::Request(e.to_string()))?;
@@ -1276,7 +1365,12 @@ impl<D: Device> Engine<D> {
 
     fn publish_pages(&mut self, row: &ResolvedRow, now: Tick) -> Result<(), EngineError> {
         let req = self.requests.get_mut(&row.req).expect("row");
-        req.committed = row.end;
+        if !req.program.reuses() {
+            req.committed = row.end;
+        }
+        if !req.program.publish() {
+            return Ok(());
+        }
         let mut publish = Vec::new();
         let mut slots = Vec::new();
         for (i, p) in self.layout.paged.iter().enumerate() {
@@ -1304,6 +1398,8 @@ impl<D: Device> Engine<D> {
 
     /// Give back every unit a request holds.
     fn release_all(&mut self, req: &mut Request) -> Result<(), EngineError> {
+        req.program.release(&mut self.retained_free);
+        req.initialized.fill(false);
         let mut held = Vec::new();
         for (i, p) in self.layout.paged.iter().enumerate() {
             held.extend(req.pages[i].drain(..).filter(|u| u.0 != 0).map(|u| (p.group, u)));
@@ -1340,7 +1436,11 @@ impl<'a> EngineView<'a> {
             .filter(|(_, r)| !r.blocked)
             .map(|(&id, r)| {
                 let running = r.status == ReqStatus::Running;
+                let op = r.program.current();
                 ReqView {
+                    entry: op.entry,
+                    op: op.op,
+                    end: op.end,
                     id,
                     status: r.status,
                     arrival: r.arrival,
@@ -1380,16 +1480,30 @@ impl View for EngineView<'_> {
         &self.budgets
     }
 
+    fn retention_fits(&self, admit: &[ReqId]) -> bool {
+        let used = self
+            .reqs
+            .values()
+            .filter(|r| r.status == ReqStatus::Running && r.program.current().op != Op::Loop)
+            .map(|r| u64::from(r.program.retained))
+            .sum::<u64>();
+        used + admit.iter().map(|id| u64::from(self.reqs[id].program.retained)).sum::<u64>()
+            <= u64::from(self.cfg.limits.max_tokens)
+    }
+
     fn limits(&self) -> Limits {
         self.cfg.limits
     }
 
-    fn prefill(&self, id: ReqId) -> (Pos, Vec<Checkpoint>) {
+    fn resume(&self, id: ReqId) -> (Pos, Vec<Checkpoint>) {
         let req = &self.reqs[&id];
         if req.status == ReqStatus::Running {
-            return (req.committed, req.checkpoints.clone());
+            return (
+                req.program.start(req.committed),
+                if req.program.reuses() { vec![] } else { req.checkpoints.clone() },
+            );
         }
-        let recipe = self.kv.probe(&req.path.path(), req.path.len() - 1, ReplayBase::Initial);
+        let recipe = self.kv.probe(&req.path.path(), req.program.resume_limit, ReplayBase::Initial);
         (recipe.len, req.placement(self.kv, &recipe))
     }
 
@@ -1402,7 +1516,7 @@ impl View for EngineView<'_> {
         let mut starts = BTreeMap::new();
         for &id in &plan.admit {
             let req = &self.reqs[&id];
-            let recipe = self.kv.probe(&req.path.path(), req.path.len() - 1, ReplayBase::Initial);
+            let recipe = self.kv.probe(&req.path.path(), req.program.resume_limit, ReplayBase::Initial);
             starts.insert(id, recipe.len);
             for g in &recipe.groups {
                 let units: Vec<(GroupId, UnitId)> = match g {
@@ -1421,7 +1535,7 @@ impl View for EngineView<'_> {
         for r in &plan.rows {
             let req = &self.reqs[&r.req];
             let admitted = starts.get(&r.req);
-            let start = admitted.copied().unwrap_or(req.committed);
+            let start = admitted.copied().unwrap_or(req.program.start(req.committed));
             let end = start + r.num_tokens.get();
             for (i, p) in self.layout.paged.iter().enumerate() {
                 let have = if admitted.is_some() { (start / p.block_size) as usize } else { req.pages[i].len() };

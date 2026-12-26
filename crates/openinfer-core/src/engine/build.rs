@@ -39,7 +39,7 @@ pub struct BuildReport {
     pub comm_bytes: u64,
     /// Name, bytes, and units per cache group in spec order.
     pub cache_groups: Vec<(String, u64, u64)>,
-    pub decode_buckets: Vec<i64>,
+    pub buckets: Vec<i64>,
     pub load: LoadReport,
 }
 
@@ -204,8 +204,18 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
             let value = exec_spec.as_ref().expect("multiple entries").clone();
             registry::parse_value(reg, value).map_err(config_err)?
         };
-        plans.push(slot.build(&mut ctx)?);
+        let plan = slot.build(&mut ctx)?;
+        plans.push(if entry.samples() { plan } else { plan.keep_outputs_on_device() });
     }
+    let stride = compiled
+        .iter()
+        .filter(|(e, _)| !e.samples())
+        .map(|(e, _)| super::retained::row_bytes(&e.graph, e.graph.outputs()["output"]))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(config_err)?
+        .into_iter()
+        .max()
+        .unwrap_or(0);
     drop((compiled, comms)); // the plans' op instances hold the communicators they use
     let arena = DeviceArena::with_capacity(device, arena_bytes).map_err(device_err)?;
     let graphs: Vec<&Graph> = plans.iter().map(ExecPlan::graph).collect();
@@ -222,7 +232,13 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
         input_bytes += bytes;
         entry_inputs.push(carve(bytes, MemTag::Inputs)?);
     }
-    let last_region = entry_inputs.iter().rev().find_map(Option::as_ref).or(activations.as_ref()).or(weights.region());
+    let retained = super::retained::Retained::carve(&arena, stride, max_tokens).map_err(config_err)?;
+    let last_region = retained
+        .as_ref()
+        .map(|r| r.region())
+        .or_else(|| entry_inputs.iter().rev().find_map(Option::as_ref))
+        .or(activations.as_ref())
+        .or(weights.region());
     let start = last_region.map_or(0, |r| r.ptr() + r.len());
     let mut ctx = KvCtx { env, arena: &arena, spec: &cache, start, max_rows, max_seq_len, job };
     let BuiltKv { kv, pools } = spec.kv.build(&mut ctx)?;
@@ -240,7 +256,8 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
     };
     let executors =
         plans.into_iter().zip(entry_inputs).map(|(plan, inputs)| bind(plan, inputs)).collect::<Result<Vec<_>, _>>()?;
-    let device = ExecutorDevice::new(executors, tracer.clone(), gpu_timing).map_err(config_err)?;
+    let mut device = ExecutorDevice::new(executors, tracer.clone(), gpu_timing).map_err(config_err)?;
+    device.configure_entries(&archive.model.entries, retained).map_err(config_err)?;
     let exec = device.executor();
     let cache_groups = pools
         .spec()
@@ -255,7 +272,7 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
         input_bytes,
         comm_bytes,
         cache_groups,
-        decode_buckets: exec.buckets().filter_map(|b| b.b).collect(),
+        buckets: exec.buckets().filter_map(|b| b.b).collect(),
         load,
     };
     let limits = Limits { max_tokens, max_rows };

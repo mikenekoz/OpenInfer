@@ -145,8 +145,11 @@ def _place(
                                      f"same cache {key[1]!r}: a rank only has its own")
         for t in node["inputs"]:
             need(t, runs[n], where(n), n)
+    # Sampled tokens leave the replica on rank 0. An intermediate tensor
+    # stays on each rank for use by that rank's next entry.
+    intermediate = "oi.next_ids" not in data["outputs"] and "output" in data["outputs"]
     for name, t in data["outputs"].items():
-        need(t, (0,), f"output {name!r}", None)
+        need(t, everyone if intermediate else (0,), f"output {name!r}", None)
 
     part = _Part()
     new: dict[int, int] = {}
@@ -191,7 +194,7 @@ def _place(
     # Only what rank 0 produces or samples counts. The others still name a placeholder tensor.
     outputs = (
         {k: local(t) for k, t in data["outputs"].items()}
-        if rank == 0
+        if rank == 0 or intermediate
         else {"oi.next_ids" if "oi.next_ids" in data["outputs"] else "oi.seq_lens": lengths}
     )
 

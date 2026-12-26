@@ -195,6 +195,10 @@ impl KvManager {
         &self.spec
     }
 
+    pub(crate) fn exclude_local_state(&mut self, group: GroupId) {
+        self.rules.exclude_local_state(group);
+    }
+
     pub fn rules(&self) -> &RestoreRules {
         &self.rules
     }
