@@ -152,8 +152,21 @@ def preparation(cfg: VisionConfig, tokenizer: oi.Tokenizer, **video_options):
             yield "<|vision_end|>"
 
     layout = oi.media.Prompt(tokenizer, image=("<|image_pad|>", image), video=("<|video_pad|>", video))
+    start, pad, end = (tokenizer.encode(mark)[0] for mark in ("<|vision_start|>", "<|video_pad|>", "<|vision_end|>"))
 
     def prepare(tokens, media):
+        # Each video group supplies its own wrapper. Images keep the chat template's wrapper.
+        if pad in tokens:
+            prompt = []
+            i = 0
+            while i < len(tokens):
+                if tokens[i] == start and tokens[i:i + 3] == [start, pad, end]:
+                    prompt.append(pad)
+                    i += 3
+                else:
+                    prompt.append(tokens[i])
+                    i += 1
+            tokens = prompt
         x = layout(tokens, media)
         return x, position_offset(x)
 

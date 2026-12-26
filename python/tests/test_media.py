@@ -286,3 +286,22 @@ def test_tokenizer():
     assert t.decode(tokens) == text
     with pytest.raises(ValueError):
         oi.Tokenizer("/nowhere")
+
+
+def test_qwen_video_replaces_template_wrapper(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "examples" / "qwen3_5"))
+    import vision
+
+    class Tokens:
+        def encode(self, text):
+            return {"<|vision_start|>": [1], "<|vision_end|>": [2], "<|image_pad|>": [3], "<|video_pad|>": [4],
+                    "<0.5 seconds><|vision_start|>": [5, 1], "<2.5 seconds><|vision_start|>": [6, 1]}[text]
+
+    clip = media.Video(np.zeros((4, 32, 32, 3), np.uint8), np.arange(4), group=2)
+    monkeypatch.setattr(media, "read_video", lambda *args, **kwargs: clip)
+    prepare = vision.preparation(vision.VisionConfig(min_pixels=1024), Tokens())
+    image = oi.Medium("image", "image/png", png(Image.new("RGB", (32, 32))))
+    video_file = oi.Medium("video", "video/mp4", b"")
+    x, _ = prepare([9, 1, 3, 2, 1, 4, 2, 8], [image, video_file])
+    assert x.tokens == [9, 1, 3, 2, 5, 1, 4, 2, 6, 1, 4, 2, 8]
+    assert [call.first for call in x.calls] == [2, 6, 10]
