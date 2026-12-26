@@ -163,10 +163,10 @@ def _place(
         return new[t]
 
     for t, info in enumerate(tensors):
-        # rank 0 makes the steps, so it has every input that one of the ranks reads; what says where the
-        # units of a cache are goes with the cache, which every rank has, as do declared entry args
+        # Rank 0 builds the whole step. Keep the same sampling controls across entries
+        # even when different ranks run their sampling heads.
         if info["kind"] == "input" and (
-            rank == 0 or info["name"].startswith("oi.cache.") or info["name"] in entry_args
+            rank == 0 or info["name"].startswith(("oi.cache.", "oi.sample.")) or info["name"] in entry_args
         ):
             local(t)
     lengths = next((t for t, info in enumerate(tensors) if info.get("name") == "oi.seq_lens"), None)
@@ -191,7 +191,7 @@ def _place(
             elif rank == target:
                 part.node(_exchange("recv", dtype), {**shown, "inputs": [], "outputs": [local(t)],
                                                      "attrs": {"peer": source}})
-    # Only what rank 0 produces or samples counts. The others still name a placeholder tensor.
+    # Only rank 0 exports sampling results. Intermediate rows stay on every rank.
     outputs = (
         {k: local(t) for k, t in data["outputs"].items()}
         if rank == 0 or intermediate

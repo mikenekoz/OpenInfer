@@ -60,6 +60,21 @@ fn archive(name: &str, memory: u64) -> Value {
 fn two_entries(name: &str, memory: u64) -> Value {
     let mut a = archive(name, memory);
     let entries = a["model"]["entries"].as_array_mut().unwrap();
+    // A placed sampler reads the requested count on the follower. Only the
+    // leader exports the logprob tensors to the engine.
+    let graph = &mut entries[0]["graph"];
+    let inputs = graph["tensors"].as_array_mut().unwrap();
+    inputs.push(json!({"kind":"input", "id":4, "name":"oi.sample.top_logprobs", "shape":["B"], "dtype":"i32"}));
+    if name == "leader" {
+        inputs.extend([
+            json!({"kind":"input","id":5,"name":"prob","shape":["B"],"dtype":"f32","default":0}),
+            json!({"kind":"input","id":6,"name":"ids","shape":["B",1],"dtype":"i32","default":0}),
+            json!({"kind":"input","id":7,"name":"scores","shape":["B",1],"dtype":"f32","default":0}),
+        ]);
+        graph["outputs"]["oi.logprobs"] = json!(5);
+        graph["outputs"]["oi.top_logprobs.ids"] = json!(6);
+        graph["outputs"]["oi.top_logprobs.values"] = json!(7);
+    }
     let mut next = entries[0].clone();
     next["name"] = json!("another");
     next["graph"]["outputs"]["which"] = json!(3);
@@ -144,7 +159,7 @@ fn the_others_run_what_the_first_decides() {
             max_new_tokens: 3 + i as u32,
             stop_tokens: Vec::new(),
             priority: 0,
-            sampling: Sampling::default(),
+            sampling: Sampling { top_logprobs: Some((i % 2) as u32), ..Sampling::default() },
             inputs: given.map(|v| ("media".to_owned(), v)).into_iter().collect(),
             trace_id: None,
         };

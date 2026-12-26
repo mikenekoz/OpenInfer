@@ -339,6 +339,24 @@ def test_where_the_model_samples(ops, tmp_path, on):
     # the tokens and their logprobs go to the rank that answers
     assert len(engine.moves) == (0 if on == 0 else 5)
 
+    class Alternating(Model):
+        @oi.entry(chunkable=True)
+        def first(self, step):
+            return self.forward(step)
+
+        @oi.entry
+        def next(self, step):
+            return self.other(ops["embed"](step.token_ids, self.table), step)
+
+    def two_heads(groups):
+        m = Alternating()
+        m.other = Head()
+        m.ranks, m.head.ranks, m.other.ranks = [0], [on], [1 - on]
+        return m
+
+    placed = oi.Engine(two_heads, tmp_path, memory=1 << 20, max_seq_len=8, ranks=[[0, 1]])
+    assert len(placed.moves) == 5
+
 
 def test_mistakes(ops, tmp_path):
     m = model(ops)

@@ -801,7 +801,9 @@ impl Device for ExecutorDevice {
                 })?;
             match values {
                 HostInput::I32(values) => {
-                    if name == TOP_LOGPROBS {
+                    // A placed head may need the requested count on a follower
+                    // even though only the leader exports the result tensors.
+                    if name == TOP_LOGPROBS && self.capabilities.max_top_logprobs.is_some() {
                         requested = values.iter().copied().max().unwrap_or(-1);
                     }
                     inputs.set(name, values)
