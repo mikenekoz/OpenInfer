@@ -39,12 +39,12 @@ class Stage:
     def __init__(self, graph: Graph, checkpoint, *, memory: int, max_items: int, max_calls: int = 8,
                  ranks=((0,),)):
         self.ranks = _check_ranks(ranks)
+        if not isinstance(graph, Graph):
+            raise TypeError(f"Stage takes an oi.Graph, got {graph!r}")
         if len(self.ranks[0]) > 1:
             raise NotImplementedError(f"a stage runs on one rank per replica so far, got {self.ranks}")
         if any(r is not None for r in graph.ranks):
             raise NotImplementedError("a stage runs on one rank per replica so far: its modules cannot have `ranks`")
-        if graph.prefill is not None:
-            raise ValueError("a stage has no prefill: its graph cannot ask for step.prefill")
         if graph.cache is not None:
             raise ValueError("a stage keeps nothing between calls: its graph cannot have caches")
         self._archive = json.loads(_core.resolve_stage(json.dumps({

@@ -132,11 +132,12 @@ def compile_manifest(params: dict) -> WeightManifest:
 
 
 def weight_manifest(*graphs) -> WeightManifest:
-    """One manifest for every weight the graphs use. A weight shared by several graphs must be
-    the same Parameter in each."""
+    """One manifest for every weight the graphs (or entries) use. A weight shared by several
+    graphs must be the same Parameter in each."""
     params: dict = {}
     for g in graphs:
-        for name, p in g.params.items():
+        source = g.graph if hasattr(g, "graph") else g
+        for name, p in source.params.items():
             if params.setdefault(name, p) is not p:
                 raise ValueError(f"weight {name!r} is a different Parameter in two graphs; share one object")
     return compile_manifest(params)

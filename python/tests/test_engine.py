@@ -298,37 +298,122 @@ def test_bf16_rounding():
 
 
 def test_a_graph_for_prefill(empty_checkpoint):  # noqa: F811
+    if _core.CUDA and not has_gpu():
+        pytest.skip("no NVIDIA GPU available")
     np = pytest.importorskip("numpy")
 
     class Model(oi.Module):
-        def forward(self, step):
-            if step.prefill:
-                return {"oi.next_ids": step.seq_lens, "which": step.positions, "media": step.input("media", [oi.T], oi.i32)}
+        @oi.entry(chunkable=True)
+        def prefill(self, step):
+            return {"oi.next_ids": step.seq_lens, "which": step.positions,
+                    "media": step.input("media", [oi.T], oi.i32)}
+
+        @oi.entry
+        def decode(self, step):
             return {"oi.next_ids": step.seq_lens, "which": step.token_ids}
 
-    graph = oi.trace(Model(), oi.StepInputs(max_blocks=0))
-    assert set(graph.prefill.data["outputs"]) == {"oi.next_ids", "which", "media"}
-    engine = oi.Engine(graph, empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
+    engine = oi.Engine(Model(), empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
                        executor=oi.Serial(decode_buckets=[1, 2]))
+    entries = engine.to_dict()["model"]["entries"]
+    assert [(e["name"], e["chunkable"], set(e["graph"]["outputs"])) for e in entries] == [
+        ("prefill", True, {"oi.next_ids", "which", "media"}),
+        ("decode", False, {"oi.next_ids", "which"}),
+    ]
     with engine.start() as e:
-        e.submit([5, 6, 7, 8, 9, 10], 3, inputs={"media": np.arange(6)})
+        plan = json.dumps([
+            {"entry": 0, "op": "scan", "start": 0, "end": 6, "source": None},
+            {"entry": 1, "op": "loop", "start": 0, "end": 0, "source": 0},
+        ])
+        e.submit([5, 6, 7, 8, 9, 10], 3, inputs={"media": np.arange(6)}, plan_json=plan)
         seen = []
         while e.pending():
             e.step()
             seen.append({k: v.tolist() for k, v in e.last_outputs().items()})
-        # two chunks of the prompt, then one token at a time
+        # two chunks of the prompt on entry 0, then one token at a time on entry 1
         assert seen == [{"which": [0, 1, 2, 3], "media": [0, 1, 2, 3]}, {"which": [4, 5], "media": [4, 5]},
                         {"which": [6]}, {"which": [7]}]
-        # a prompt of one token is a step like any decode step
-        e.submit([9], 1)
+        # identical (T=1, B=1) input shape runs whichever entry the plan selects
+        decode_one = json.dumps([
+            {"entry": 1, "op": "call", "start": 0, "end": 1, "source": None},
+            {"entry": 1, "op": "loop", "start": 0, "end": 0, "source": 0},
+        ])
+        e.submit([9], 1, plan_json=decode_one)
         e.step()
         assert e.last_outputs()["which"].tolist() == [9]
         assert e.info()["graph_steps"] == (3 if _core.CUDA else e.info()["graph_steps"]) and e.info()["eager_steps"] >= 2
 
-    class Fickle(Model):
-        def forward(self, step):
-            shape = [oi.T, 2] if step.prefill else [oi.T]
-            return {"oi.next_ids": step.seq_lens, "x": step.input("x", shape, oi.i32)}
+        prefill_one = json.dumps([
+            {"entry": 0, "op": "scan", "start": 0, "end": 1, "source": None},
+            {"entry": 1, "op": "loop", "start": 0, "end": 0, "source": 0},
+        ])
+        e.submit([9], 1, plan_json=prefill_one)
+        e.step()
+        assert e.last_outputs()["which"].tolist() == [0]
 
-    with pytest.raises(ValueError, match='model.prefill: input "x" is another one'):
-        oi.Engine(oi.trace(Fickle(), oi.StepInputs(max_blocks=0)), empty_checkpoint, memory=1 << 20, max_seq_len=16)
+    class Fickle(oi.Module):
+        @oi.entry(chunkable=True)
+        def prefill(self, step):
+            return {"oi.next_ids": step.seq_lens, "x": step.input("x", [oi.T, 2], oi.i32)}
+
+        @oi.entry
+        def decode(self, step):
+            return {"oi.next_ids": step.seq_lens, "x": step.input("x", [oi.T], oi.i32)}
+
+    with pytest.raises(ValueError, match='"x"'):
+        oi.Engine(Fickle(), empty_checkpoint, memory=1 << 20, max_seq_len=16)
+
+
+def test_three_entries_with_hidden_edge_and_reload(empty_checkpoint, tmp_path):
+    if _core.CUDA and not has_gpu():
+        pytest.skip("no NVIDIA GPU available")
+    np = pytest.importorskip("numpy")
+
+    class ThreeEntries(oi.Module):
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return step.input("x", [oi.T, 2], oi.i32)
+
+        @oi.entry(positions="reuse")
+        def refine(self, step, hidden: oi.Input([oi.T, 2], oi.i32)):
+            return {"oi.next_ids": step.seq_lens, "hidden": hidden, "pos": step.positions}
+
+        @oi.entry
+        def advance(self, step):
+            return {"oi.next_ids": step.seq_lens, "tok": step.token_ids, "pos": step.positions}
+
+    desc = oi.Engine(ThreeEntries(), empty_checkpoint, memory=1 << 20, max_seq_len=16, max_tokens=4, max_rows=2,
+                     executor=oi.Serial(decode_buckets=[1, 2]))
+    saved = tmp_path / "three.json"
+    desc.save(saved)
+    loaded = oi.Engine.load(saved)
+    assert loaded.to_dict() == desc.to_dict()
+
+    x = np.arange(12, dtype=np.int32).reshape(6, 2)
+    plan = json.dumps([
+        {"entry": 0, "op": "scan", "start": 0, "end": 6, "source": None},
+        {"entry": 1, "op": "call", "start": 3, "end": 6, "source": 0},
+        {"entry": 2, "op": "loop", "start": 0, "end": 0, "source": 1},
+    ])
+
+    def run_once(engine_desc):
+        with engine_desc.start() as e:
+            with pytest.raises(ValueError, match=r"no input 'hidden' \(its own inputs: \['x'\]\)"):
+                e.submit([10, 11, 12], 1, inputs={"hidden": [[1, 2]] * 3})
+            req = e.submit([10, 11, 12, 13, 14, 15], 3, inputs={"x": x}, plan_json=plan)
+            steps = []
+            while e.pending():
+                events = e.step()
+                steps.append((events, {k: v.tolist() for k, v in e.last_outputs().items()}))
+            return req, steps
+
+    req1, steps1 = run_once(desc)
+    req2, steps2 = run_once(loaded)
+    assert [(ev, out) for ev, out in steps1] == [
+        ([], {"output": [[0, 1], [2, 3], [4, 5], [6, 7]]}),
+        ([], {"output": [[8, 9], [10, 11]]}),
+        ([(req1, 6, None)], {"hidden": [[6, 7], [8, 9], [10, 11]], "pos": [3, 4, 5]}),
+        ([(req1, 7, None)], {"tok": [6], "pos": [6]}),
+        ([(req1, 8, "length")], {"tok": [7], "pos": [7]}),
+    ]
+    assert [out for _, out in steps2] == [out for _, out in steps1]
+    assert [ev for ev, _ in steps2] == [[], [], [(req2, 6, None)], [(req2, 7, None)], [(req2, 8, "length")]]

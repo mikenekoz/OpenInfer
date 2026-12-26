@@ -779,3 +779,202 @@ def test_groups_of_ranks():
                                 ({"x": [[0, 5]]}, 2, "got 5"), ({"x": [[0]]}, 2, "not in any list")]:
         with pytest.raises(ValueError, match=match):
             make_groups(groups, size)
+
+
+def test_entry_decorator_and_multi_entry_tracing():
+    from openinfer.graph import trace_entries
+
+    kv = oi.CacheGroup.paged("kv", block_size=16)
+    local_state = oi.CacheGroup.state("local", checkpoint_align=16)
+    copy_kv = declare("copy_kv", "bf16 x[N, H], i32 slots[N] -> bf16 y[N, H], cache bf16 k[S, H]")
+    step_state = declare("step_state", "bf16 x[N, H], i32 ins[B], i32 outs[B] -> bf16 y[N, H], cache f32 s[H]")
+
+    class Backbone(oi.Module):
+        def __init__(self, hidden=64):
+            self.norm = Norm(hidden)
+            self.cache = kv.entry(k=oi.CachePart([16, hidden], oi.bf16))
+
+        def forward(self, step, x):
+            h = self.norm(x)
+            return copy_kv(h, step.paged(kv).write_slots, out=[self.cache.k])
+
+    class Refiner(oi.Module):
+        def __init__(self, hidden=64):
+            self.norm = Norm(hidden)
+            self.state = local_state.entry(s=oi.CachePart([hidden], oi.f32))
+
+        def forward(self, step, hidden):
+            st = step.state(local_state)
+            return step_state(self.norm(hidden), st.in_slots, st.out_slots, out=[self.state.s])
+
+    class ThreeEntryModel(oi.Module):
+        def __init__(self, vocab=100, hidden=64):
+            self.embed = oi.Parameter([vocab, hidden], oi.bf16, name="model.embed_tokens.weight")
+            self.backbone = Backbone(hidden)
+            self.refiner = Refiner(hidden)
+            self.unused = oi.Parameter([4], oi.f32)
+
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return self.backbone(step, embedding(step.token_ids, self.embed))
+
+        @oi.entry(positions="reuse")
+        def refine(self, step, hidden: oi.Input([oi.T, 64], oi.bf16)):
+            return {"oi.next_ids": argmax(self.refiner(step, hidden))}
+
+        @oi.entry
+        def advance(self, step):
+            h = self.backbone(step, embedding(step.token_ids, self.embed))
+            return {"oi.next_ids": argmax(self.refiner(step, h))}
+
+    # Decoration does not build graphs; plain calls outside oi.trace run normal Python.
+    class Plain(oi.Module):
+        @oi.entry(chunkable=True)
+        def run(self, x):
+            return x + 1
+
+    assert Plain().run(4) == 5
+
+    m = ThreeEntryModel()
+    entries = trace_entries(m, oi.StepInputs(max_blocks=4))
+    assert [(e.name, e.chunkable, e.positions, e.args) for e in entries] == [
+        ("read", True, "append", ()),
+        ("refine", False, "reuse", ("hidden",)),
+        ("advance", False, "append", ()),
+    ]
+    for e in entries:
+        e.graph.validate()
+        assert set(e.to_dict()) == {"name", "graph", "chunkable", "positions", "args"}
+
+    # All entries share the whole model's cache spec and parameter identities.
+    spec = entries[0].graph.cache.data
+    assert [g["name"] for g in spec["groups"]] == ["kv", "local"]
+    assert entries[1].graph.cache.data == spec and entries[2].graph.cache.data == spec
+    assert entries[0].graph.params["backbone.norm.weight"] is entries[2].graph.params["backbone.norm.weight"]
+    assert entries[1].graph.params["refiner.norm.weight"] is entries[2].graph.params["refiner.norm.weight"]
+    assert all("unused" not in e.graph.params for e in entries)
+
+    # `read` exports its single returned tensor as "output"; `refine` lowers `hidden` via step.input.
+    assert list(entries[0].graph.data["outputs"]) == ["output"]
+    assert entries[0].graph.shapes(T=5)[entries[0].graph.data["outputs"]["output"]] == [5, 64]
+    hidden_input = next(t for t in entries[1].graph.data["tensors"] if t.get("name") == "hidden")
+    assert hidden_input == {
+        "kind": "input",
+        "id": hidden_input["id"],
+        "name": "hidden",
+        "default": 0.0,
+        "shape": ["T", 64],
+        "dtype": "bf16",
+    }
+    assert oi.trace(m.refine, oi.StepInputs(max_blocks=4)).data == entries[1].graph.data
+
+    # Inheritance preserves base-then-subclass definition order and overrides.
+    class Extended(ThreeEntryModel):
+        @oi.entry(chunkable=False)
+        def read(self, step):
+            return super().read(step)
+
+        @oi.entry
+        def tail(self, step):
+            return {"oi.next_ids": step.seq_lens}
+
+    ext = trace_entries(Extended(), oi.StepInputs(max_blocks=4))
+    assert [(e.name, e.chunkable) for e in ext] == [
+        ("read", False),
+        ("refine", False),
+        ("advance", False),
+        ("tail", False),
+    ]
+
+
+def test_entry_errors_and_no_prefill():
+    from openinfer.graph import trace_entries
+
+    with pytest.raises(TypeError, match="chunkable must be a bool"):
+        oi.entry(chunkable=1)
+    with pytest.raises(ValueError, match="positions must be 'append' or 'reuse'"):
+        oi.entry(positions="jump")
+    with pytest.raises(TypeError, match="entry expects a method"):
+        oi.entry(123)
+
+    class NoEntries(oi.Module):
+        def forward(self, step):
+            return {"oi.next_ids": step.seq_lens}
+
+    with pytest.raises(ValueError, match="no @oi.entry methods"):
+        trace_entries(NoEntries(), oi.StepInputs(max_blocks=0))
+
+    class UsesRemovedPrefill(oi.Module):
+        @oi.entry
+        def forward(self, step):
+            return step.prefill
+
+    with pytest.raises(AttributeError, match="prefill"):
+        trace_entries(UsesRemovedPrefill(), oi.StepInputs(max_blocks=0))
+
+    def check_bad(cls, error, match):
+        with pytest.raises(error, match=match):
+            trace_entries(cls(), oi.StepInputs(max_blocks=0))
+
+    class NoStep(oi.Module):
+        @oi.entry
+        def bad(self):
+            return None
+
+    class VarArgs(oi.Module):
+        @oi.entry
+        def bad(self, step, *more):
+            return step.seq_lens
+
+    class KwOnly(oi.Module):
+        @oi.entry
+        def bad(self, step, *, hidden: oi.Input([oi.T, 8], oi.f32)):
+            return hidden
+
+    class FirstIsInput(oi.Module):
+        @oi.entry
+        def bad(self, hidden: oi.Input([oi.T, 8], oi.f32)):
+            return hidden
+
+    class UnannotatedArg(oi.Module):
+        @oi.entry
+        def bad(self, step, hidden):
+            return hidden
+
+    class WrongAnnotation(oi.Module):
+        @oi.entry
+        def bad(self, step, hidden: int):
+            return step.seq_lens
+
+    check_bad(NoStep, TypeError, "must take")
+    check_bad(VarArgs, TypeError, "positional arguments only")
+    check_bad(KwOnly, TypeError, "positional arguments only")
+    check_bad(FirstIsInput, TypeError, "receives oi.Step")
+    check_bad(UnannotatedArg, TypeError, "must be annotated with oi.Input")
+    check_bad(WrongAnnotation, TypeError, "must be annotated with oi.Input")
+
+    for bad_shape in ([oi.B, 8], [8, oi.T], [8], [oi.T, 0], [oi.T, oi.B]):
+        class BadShape(oi.Module):
+            @oi.entry
+            def bad(self, step, hidden: oi.Input(bad_shape, oi.f32)):
+                return hidden
+
+        check_bad(BadShape, ValueError, r"must have shape \[oi\.T")
+
+    class DuplicateOwnAndArg(oi.Module):
+        @oi.entry
+        def bad(self, step, hidden: oi.Input([oi.T, 8], oi.f32)):
+            return step.input("hidden", [oi.T, 8], oi.f32)
+
+    check_bad(DuplicateOwnAndArg, ValueError, "already declared as an argument of entry 'bad'")
+
+    class CrossEntryClash(oi.Module):
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return step.input("hidden", [oi.T, 8], oi.f32)
+
+        @oi.entry(positions="reuse")
+        def refine(self, step, hidden: oi.Input([oi.T, 8], oi.f32)):
+            return {"oi.next_ids": step.seq_lens, "h": hidden}
+
+    check_bad(CrossEntryClash, ValueError, "cannot be both an entry argument .* and a request step.input")

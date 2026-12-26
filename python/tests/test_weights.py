@@ -133,6 +133,41 @@ def test_name_rules():
         oi.weight_manifest(g1, g2)
 
 
+def test_manifest_across_entries():
+    from openinfer.graph import trace_entries
+
+    class Multi(oi.Module):
+        def __init__(self):
+            self.embed = oi.Parameter([100, 8], BF16, name="model.embed_tokens.weight")
+            self.mlp = MLP("model.layers.0.mlp", 2, 6)
+            self.refine_norm = oi.Parameter([8], BF16)
+            self.unused = oi.Parameter([4], F32)
+
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return self.mlp(embedding(step.token_ids, self.embed))
+
+        @oi.entry(positions="reuse")
+        def refine(self, step, hidden: oi.Input([oi.T, 8], BF16)):
+            return add(hidden, self.refine_norm)
+
+        @oi.entry
+        def advance(self, step):
+            h = self.mlp(embedding(step.token_ids, self.embed))
+            return add(h, self.refine_norm)
+
+    entries = trace_entries(Multi(), oi.StepInputs(max_blocks=0))
+    manifest = oi.weight_manifest(*entries)
+    manifest.validate()
+    assert manifest.data == oi.weight_manifest(*(e.graph for e in entries)).data
+    targets = {t["name"]: t for t in manifest.data["targets"]}
+    assert sorted(targets) == ["mlp.gate", "mlp.gate_up", "model.embed_tokens.weight", "refine_norm"]
+
+    other_entries = trace_entries(Multi(), oi.StepInputs(max_blocks=0))
+    with pytest.raises(ValueError, match="different Parameter in two graphs"):
+        oi.weight_manifest(entries[0], other_entries[2])
+
+
 def test_expression_errors():
     with pytest.raises(TypeError, match="checkpoint tensor name"):
         oi.src("")

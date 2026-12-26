@@ -58,6 +58,11 @@ def test_defaults_are_filled_in(describe, checkpoint):
         "executor": {"component": "serial", "decode_buckets": None},
     }
     assert archive["model"]["checkpoint"] == str(checkpoint)
+    assert "graph" not in archive["model"] and "prefill" not in archive["model"]
+    assert [(e["name"], e["chunkable"], e["positions"], e["args"]) for e in archive["model"]["entries"]] == [
+        ("forward", True, "append", [])
+    ]
+    assert _core.ARCHIVE_VERSION == 2
     assert (archive["version"], archive["openinfer_version"]) == (_core.ARCHIVE_VERSION, oi.__version__)
     assert archive["trace"] is archive["serve"] is None
 
@@ -116,9 +121,34 @@ def test_save_and_load(describe, tmp_path):
     path.write_text(json.dumps({**archive, "openinfer_version": "0.0.1"}))
     with pytest.warns(UserWarning, match="saved by openinfer 0.0.1"):
         assert oi.Engine.load(path).to_dict() == archive
-    path.write_text(json.dumps({**archive, "version": 2}))
-    with pytest.raises(ValueError, match="archive version 2 is not supported"):
-        oi.Engine.load(path)
+    for bad_version in (1, 3):
+        path.write_text(json.dumps({**archive, "version": bad_version}))
+        with pytest.raises(ValueError, match=rf"archive version {bad_version}\b"):
+            oi.Engine.load(path)
+
+    # Multi-entry Module description round-trips through save() and load() with stable entry order.
+    class Multi(oi.Module):
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return step.token_ids
+
+        @oi.entry(positions="reuse")
+        def refine(self, step, hidden: oi.Input([oi.T], oi.i32)):
+            return {"oi.next_ids": step.seq_lens, "h": hidden}
+
+        @oi.entry
+        def advance(self, step):
+            return {"oi.next_ids": step.seq_lens}
+
+    multi = oi.Engine(Multi(), engine.to_dict()["model"]["checkpoint"], memory=1 << 16, max_seq_len=16, max_rows=2)
+    multi.save(path)
+    reloaded = oi.Engine.load(path)
+    assert reloaded.to_dict() == multi.to_dict()
+    assert [(e["name"], e["chunkable"], e["positions"], e["args"]) for e in reloaded.to_dict()["model"]["entries"]] == [
+        ("read", True, "append", []),
+        ("refine", False, "reuse", ["hidden"]),
+        ("advance", False, "append", []),
+    ]
 
 
 def test_a_description_does_not_run(describe):

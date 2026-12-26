@@ -7,10 +7,13 @@ tensors; every op call becomes a node, and the result is a `Graph` exported as J
 
 from __future__ import annotations
 
+import inspect
 import json
 import operator
 import os
 import threading
+import types
+from collections.abc import Callable, Sequence
 
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
@@ -133,6 +136,112 @@ class Parameter:
 
     def __repr__(self) -> str:
         return f"Parameter({self.name!r}, {_fmt(self.shape)}, {self.dtype.name})"
+
+
+# ---------------------------------------------------------------------------
+# entries
+
+
+class _EntrySpec:
+    __slots__ = ("chunkable", "positions")
+
+    def __init__(self, chunkable: bool, positions: str):
+        self.chunkable = chunkable
+        self.positions = positions
+
+
+def entry(fn=None, *, chunkable: bool = False, positions: str = "append"):
+    """Mark a `Module` method as an engine entry (`def name(self, step, ...)`).
+
+    Records call constraints without tracing at decoration time:
+    - `chunkable`: whether an input range may be split across steps (`scan`).
+    - `positions`: `"append"` for new sequence positions, `"reuse"` to run at existing ones.
+
+    Extra arguments after `step` take intermediate tensors from earlier entries and must be
+    annotated with `oi.Input([oi.T, ...], dtype)`.
+    """
+    if not isinstance(chunkable, bool):
+        raise TypeError(f"entry: chunkable must be a bool, got {chunkable!r}")
+    if positions not in ("append", "reuse"):
+        raise ValueError(f"entry: positions must be 'append' or 'reuse', got {positions!r}")
+    spec = _EntrySpec(chunkable, positions)
+
+    def mark(f):
+        if not callable(f):
+            raise TypeError(f"entry expects a method, got {f!r}")
+        f._oi_entry = spec
+        return f
+
+    return mark if fn is None else mark(fn)
+
+
+class Entry:
+    """A traced `@oi.entry` method of a `Module`."""
+
+    __slots__ = ("name", "graph", "chunkable", "positions", "args")
+
+    def __init__(
+        self,
+        name: str,
+        graph: "Graph",
+        *,
+        chunkable: bool = False,
+        positions: str = "append",
+        args: Sequence[str] = (),
+    ):
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"entry name must be a non-empty str, got {name!r}")
+        if not isinstance(graph, Graph):
+            raise TypeError(f"entry {name!r}: expected an oi.Graph, got {graph!r}")
+        if not isinstance(chunkable, bool):
+            raise TypeError(f"entry {name!r}: chunkable must be a bool, got {chunkable!r}")
+        if positions not in ("append", "reuse"):
+            raise ValueError(f"entry {name!r}: positions must be 'append' or 'reuse', got {positions!r}")
+        self.name = name
+        self.graph = graph
+        self.chunkable = chunkable
+        self.positions = positions
+        self.args = tuple(args)
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "graph": self.graph.data,
+            "chunkable": self.chunkable,
+            "positions": self.positions,
+            "args": list(self.args),
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"<Entry {self.name!r}: chunkable={self.chunkable}, positions={self.positions!r}, "
+            f"args={list(self.args)}, {self.graph!r}>"
+        )
+
+
+def _find_entries(module: "Module") -> list[tuple[str, Callable, _EntrySpec]]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for cls in reversed(type(module).__mro__):
+        if cls in (Module, object):
+            continue
+        for name in vars(cls):
+            if name not in seen:
+                seen.add(name)
+                names.append(name)
+    for name, val in vars(module).items():
+        if isinstance(val, (Module, Parameter, CacheEntry)):
+            continue
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    out: list[tuple[str, Callable, _EntrySpec]] = []
+    for name in names:
+        attr = getattr(module, name, None)
+        spec = getattr(attr, "_oi_entry", None)
+        if isinstance(spec, _EntrySpec):
+            out.append((name, attr, spec))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -367,8 +476,6 @@ class _Builder:
         self.module_ranks = module_ranks
         self.ranks: list[tuple[int, ...] | None] = []  # of each node
         self.anywhere: set[int] = set()  # tensors of which any rank's will do
-        self.prefill = False  # which steps the graph is for, if the model asks
-        self.asked = False
 
     def ranks_of(self, path: str) -> tuple[int, ...] | None:
         """Where what is in `path` runs: what the innermost module that says so says."""
@@ -499,22 +606,35 @@ class StepInputs:
     `step.input(name, shape, dtype, default=0, after=None)` declares an input of the model's own,
     whose values come with each request (see `Step.input`).
 
-    `step.prefill` is True or False: a model that asks is traced twice, once for the steps in which some
-    row has more than one token and once for the others, so it can compute the two in different
-    ways. Both graphs use the same weights and caches.
-
     `max_blocks` is the block table width, an int for every paged group or a dict by group
-    name. The graph's sampled tokens are its output `oi.next_ids` `[B]`.
+    name. A sampling entry outputs sampled tokens as `oi.next_ids` `[B]`.
     """
 
-    def __init__(self, max_blocks: int | dict[str, int]):
+    def __init__(self, max_blocks: int | dict[str, int], *, _max_seq_len: int | None = None):
         self.max_blocks = max_blocks
+        self._max_seq_len = _max_seq_len
 
-    def width(self, group: str) -> int:
+    @classmethod
+    def _for_module(cls, module: Module, max_seq_len: int) -> "StepInputs":
+        n = max_seq_len if isinstance(max_seq_len, int) and not isinstance(max_seq_len, bool) and max_seq_len > 0 else 1
+        blocks = {}
+        for _, cache_entry in module.named_cache_entries():
+            g = cache_entry.group
+            if g.fields["kind"] == "paged":
+                blocks[g.name] = max(1, -(-n // g.fields["block_size"]))
+        return cls(blocks, _max_seq_len=n)
+
+    def width(self, group: str, cache_group: CacheGroup | None = None) -> int:
         if isinstance(self.max_blocks, dict):
-            if group not in self.max_blocks:
-                raise KeyError(f"StepInputs: no max_blocks for cache group {group!r}")
-            return self.max_blocks[group]
+            if group in self.max_blocks:
+                return self.max_blocks[group]
+            if (
+                self._max_seq_len is not None
+                and isinstance(cache_group, CacheGroup)
+                and cache_group.fields["kind"] == "paged"
+            ):
+                return max(1, -(-self._max_seq_len // cache_group.fields["block_size"]))
+            raise KeyError(f"StepInputs: no max_blocks for cache group {group!r}")
         return self.max_blocks
 
 
@@ -549,11 +669,12 @@ class Step(_Inputs):
         super().__init__(builder, "oi.")
         self._spec = spec
         self.sample = SampleInputs(builder, "oi.sample.")
+        self._entry_name: str | None = None
+        self._entry_args: set[str] = set()
 
-    @property
-    def prefill(self) -> bool:
-        self._builder.asked = True
-        return self._builder.prefill
+    def _lock_entry_args(self, entry_name: str, names: Sequence[str]) -> None:
+        self._entry_name = entry_name
+        self._entry_args = set(names)
 
     token_ids = property(lambda self: self._input("token_ids", [_dim.T]))
     positions = property(lambda self: self._input("positions", [_dim.T]))
@@ -579,6 +700,8 @@ class Step(_Inputs):
             raise TypeError(f"{what}: the name must be a non-empty string")
         if name.startswith("oi."):
             raise ValueError(f"{what}: names starting with 'oi.' are the framework's")
+        if name in self._entry_args:
+            raise ValueError(f"{what}: already declared as an argument of entry {self._entry_name!r}")
         check_dtype(dtype, what)
         shape = _dim.check_shape(shape, what)
         per_token = [_dim.same(d, _dim.T) for d in shape]
@@ -597,7 +720,8 @@ class Step(_Inputs):
 
     def paged(self, group) -> "PagedInputs":
         name = _group_name(group)
-        return PagedInputs(self._builder, name, self._spec.width(name))
+        cg = group if isinstance(group, CacheGroup) else None
+        return PagedInputs(self._builder, name, self._spec.width(name, cg))
 
     def state(self, group) -> "StateInputs":
         return StateInputs(self._builder, _group_name(group))
@@ -638,54 +762,187 @@ def _group_name(group) -> str:
     raise TypeError(f"expected a CacheGroup or its name, got {group!r}")
 
 
+def _resolve_annotation(fn, ann):
+    if ann is inspect.Parameter.empty or not isinstance(ann, str):
+        return ann
+    f = getattr(fn, "__func__", fn)
+    ns = dict(getattr(f, "__globals__", {}))
+    code = getattr(f, "__code__", None)
+    for name, cell in zip(getattr(code, "co_freevars", ()), getattr(f, "__closure__", None) or ()):
+        try:
+            ns[name] = cell.cell_contents
+        except ValueError:
+            pass
+    try:
+        return eval(ann, ns)
+    except Exception:
+        return ann
+
+
+def _bind_step_args(fn, entry_name: str, step: Step, *, strict: bool) -> tuple[list[str], list[Tensor]]:
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    bad_kinds = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    if not strict and any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params):
+        if not any(isinstance(_resolve_annotation(fn, p.annotation), Input) for p in params):
+            return [], []
+    if not params or any(p.kind in bad_kinds for p in params):
+        raise TypeError(
+            f"entry {entry_name!r} must take (step, ...) with positional arguments only, got signature {sig}"
+        )
+    first, *extra = params
+    first_ann = _resolve_annotation(fn, first.annotation)
+    if isinstance(first_ann, Input):
+        raise TypeError(f"entry {entry_name!r}: the first argument {first.name!r} receives oi.Step, not oi.Input")
+    arg_names: list[str] = []
+    arg_tensors: list[Tensor] = []
+    for p in extra:
+        ann = _resolve_annotation(fn, p.annotation)
+        if not isinstance(ann, Input):
+            if not strict and p.annotation is inspect.Parameter.empty and p.default is not inspect.Parameter.empty:
+                continue
+            got = "no annotation" if p.annotation is inspect.Parameter.empty else repr(ann)
+            raise TypeError(
+                f"entry {entry_name!r}: argument {p.name!r} must be annotated with oi.Input([oi.T, ...], dtype), "
+                f"got {got}"
+            )
+        if (
+            not ann.shape
+            or not _dim.same(ann.shape[0], _dim.T)
+            or any(not isinstance(d, int) or d <= 0 for d in ann.shape[1:])
+        ):
+            raise ValueError(
+                f"entry {entry_name!r}: argument {p.name!r} must have shape [oi.T, ...] with positive constant "
+                f"dimensions after oi.T, got {_fmt(ann.shape)}"
+            )
+        arg_names.append(p.name)
+        arg_tensors.append(step.input(p.name, ann.shape, ann.dtype))
+    if arg_names:
+        step._lock_entry_args(entry_name, arg_names)
+    return arg_names, arg_tensors
+
+
 def trace(
-    module: Module,
+    module: Module | Callable,
     inputs: "dict[str, Input | CallOffsets] | StepInputs",
     base_block_size: int | None = None,
     root: Module | None = None,
 ) -> "Graph":
-    """Run `module(**inputs)` on symbolic tensors and record the graph.
+    """Run `module(**inputs)` (or a bound `Module` method) on symbolic tensors and record the graph.
 
-    `inputs`: named graph inputs (`forward(**inputs)`; `CallOffsets` only for a stage), or `StepInputs` (`forward(step)` with
-    the framework-defined inputs; see `StepInputs`).
+    `inputs`: named graph inputs (`forward(**inputs)`; `CallOffsets` only for a stage), or `StepInputs`
+    (`forward(step, ...)` with the framework-defined inputs; extra arguments annotated with
+    `oi.Input([oi.T, ...], dtype)` are lowered via `step.input`).
 
     `root`: the whole model, when `module` is a part of it traced on its own (an MTP head, a
     vision encoder): weights and cache entries are named by their paths from `root`, and the
     cache spec is `root`'s, so every graph agrees.
 
-    `forward` returns a tensor (exported as "output") or a dict of named tensors. The cache
-    entries of the module tree make up the model's cache spec (`Graph.cache`, None if there
-    are none); `base_block_size` is its prefix-matching quantum (default: the gcd of every
-    block size and checkpoint alignment).
+    Returns a `Graph` whose outputs come from the returned tensor (exported as `"output"`) or dict
+    of named tensors. The cache entries of the module tree make up the model's cache spec
+    (`Graph.cache`, None if there are none); `base_block_size` is its prefix-matching quantum
+    (default: the gcd of every block size and checkpoint alignment).
     """
     if _current() is not None:
         raise RuntimeError("oi.trace cannot be nested")
+    method: Callable | None = None
+    if isinstance(module, types.MethodType) and isinstance(module.__self__, Module):
+        method = module
+        traced = module.__self__
+    elif isinstance(module, Module):
+        traced = module
+    else:
+        raise TypeError(f"trace expects an oi.Module or a bound method of one, got {module!r}")
     # names, of weights and cache entries alike, are paths from the whole model; so is the cache
     # spec: every graph of a model shares it
-    whole = module if root is None else root
+    whole = traced if root is None else root
     entries = list(whole.named_cache_entries())
     cache = CacheSpec.build(entries, base_block_size) if entries else None
     names = _param_names(whole)
     module_paths, containers, module_lists = _module_tree(whole)
     ranks = _module_ranks(whole)
-
-    def run(prefill: bool) -> tuple[Graph, bool]:
-        b = _Builder(names, {id(e): n for n, e in entries}, module_paths, containers, module_lists, module, ranks)
-        b.prefill = prefill
-        return _record(b, module, inputs, cache), b.asked
-
-    graph, asked = run(False)
-    if asked:
-        graph.prefill, _ = run(True)
+    b = _Builder(names, {id(e): n for n, e in entries}, module_paths, containers, module_lists, traced, ranks)
+    graph, _ = _record(b, traced, method, inputs, cache)
     return graph
 
 
-def _record(b: _Builder, module: Module, inputs, cache: CacheSpec | None) -> "Graph":
-    """Run `module` with builder `b` in place."""
+def trace_entries(
+    module: Module,
+    inputs: StepInputs,
+    base_block_size: int | None = None,
+    root: Module | None = None,
+) -> list[Entry]:
+    """Trace every `@oi.entry` method on `module` in definition order, sharing one `root` for
+    parameter names, cache entries and module scopes."""
+    if _current() is not None:
+        raise RuntimeError("oi.trace cannot be nested")
+    if not isinstance(module, Module):
+        raise TypeError(f"expected an oi.Module, got {module!r}")
+    if not isinstance(inputs, StepInputs):
+        raise TypeError(f"entries take StepInputs, got {inputs!r}")
+    declared = _find_entries(module)
+    if not declared:
+        raise ValueError(f"{type(module).__name__} has no @oi.entry methods")
+    whole = module if root is None else root
+    entries = list(whole.named_cache_entries())
+    cache = CacheSpec.build(entries, base_block_size) if entries else None
+    names = _param_names(whole)
+    entry_names = {id(e): n for n, e in entries}
+    module_paths, containers, module_lists = _module_tree(whole)
+    ranks = _module_ranks(whole)
+
+    out: list[Entry] = []
+    for name, method, spec in declared:
+        b = _Builder(names, entry_names, module_paths, containers, module_lists, module, ranks)
+        graph, arg_names = _record(b, module, method, inputs, cache, entry_name=name, strict_args=True)
+        out.append(Entry(name, graph, chunkable=spec.chunkable, positions=spec.positions, args=arg_names))
+
+    all_args: dict[str, str] = {}
+    req_inputs: dict[str, str] = {}
+    for e in out:
+        for a in e.args:
+            all_args.setdefault(a, e.name)
+        for t in e.graph.data["tensors"]:
+            if t["kind"] == "input" and "default" in t and t["name"] not in e.args:
+                req_inputs.setdefault(t["name"], e.name)
+    if clash := sorted(set(all_args) & set(req_inputs)):
+        name = clash[0]
+        raise ValueError(
+            f"input {name!r} cannot be both an entry argument (in {all_args[name]!r}) "
+            f"and a request step.input (in {req_inputs[name]!r})"
+        )
+    return out
+
+
+def _record(
+    b: _Builder,
+    module: Module,
+    method: Callable | None,
+    inputs,
+    cache: CacheSpec | None,
+    *,
+    entry_name: str | None = None,
+    strict_args: bool = False,
+) -> tuple["Graph", list[str]]:
+    """Run `module` (or `method`) with builder `b` in place."""
+    arg_names: list[str] = []
     _state.builder = b
     try:
         if isinstance(inputs, StepInputs):
-            result = module(Step(b, inputs))
+            step = Step(b, inputs)
+            if method is not None:
+                name = entry_name or getattr(method, "__name__", "entry")
+                strict = strict_args or hasattr(method, "_oi_entry")
+                arg_names, arg_tensors = _bind_step_args(method, name, step, strict=strict)
+                result = method(step, *arg_tensors)
+            else:
+                fn = module.forward
+                strict = strict_args or hasattr(fn, "_oi_entry")
+                if type(module).forward is not Module.forward or "forward" in vars(module):
+                    arg_names, arg_tensors = _bind_step_args(fn, entry_name or "forward", step, strict=strict)
+                else:
+                    arg_tensors = []
+                result = module(step, *arg_tensors)
         else:
             args = {}
             for name, spec in inputs.items():
@@ -697,25 +954,35 @@ def _record(b: _Builder, module: Module, inputs, cache: CacheSpec | None) -> "Gr
                 if name.startswith("oi."):
                     raise ValueError(f"input {name!r}: names starting with 'oi.' are the framework's (StepInputs)")
                 args[name] = b.new_tensor("input", spec.shape, spec.dtype, name=name)
-            result = module(**args)
+            result = method(**args) if method is not None else module(**args)
     finally:
         _state.builder = None
     if isinstance(result, (Tensor, Parameter)):
         result = {"output": result}
     if not isinstance(result, dict) or not result:
-        raise TypeError(f"forward must return a tensor or a non-empty dict of tensors, got {result!r}")
+        where = entry_name or (getattr(method, "__name__", "forward") if method is not None else "forward")
+        raise TypeError(f"{where} must return a tensor or a non-empty dict of tensors, got {result!r}")
     outputs = {}
     for name, t in result.items():
         if isinstance(t, CachePart):
             raise TypeError(f"output {name!r}: a cache part cannot be a graph output")
         outputs[name] = b.tensor_of(t, f"output {name!r}").id
-    return Graph({
-        "version": GRAPH_VERSION,
-        "ops": b.ops,
-        "tensors": b.tensors,
-        "nodes": b.nodes,
-        "outputs": outputs,
-    }, cache, b.used, b.ranks, b.anywhere)
+    return (
+        Graph(
+            {
+                "version": GRAPH_VERSION,
+                "ops": b.ops,
+                "tensors": b.tensors,
+                "nodes": b.nodes,
+                "outputs": outputs,
+            },
+            cache,
+            b.used,
+            b.ranks,
+            b.anywhere,
+        ),
+        arg_names,
+    )
 
 
 class MemoryPlan:
@@ -753,16 +1020,13 @@ class Graph:
         # where each node runs (`Module.ranks`), for the engine to divide the graph by; not saved with it
         self.ranks = [None] * len(data["nodes"]) if ranks is None else ranks
         self.anywhere = anywhere or set()
-        # the model's graph for steps in which some row has more than one token, if it asked (`step.prefill`)
-        self.prefill: Graph | None = None
         # weight name -> Parameter, for the weight manifest (not saved with the graph)
         self.params = params or {}
 
     @property
     def weights(self) -> WeightManifest:
-        """The recipes of this graph's weights, and its prefill graph's (`oi.weight_manifest(g1, g2, ...)`
-        for several)."""
-        return weight_manifest(*filter(None, (self, self.prefill)))
+        """The recipes of this graph's weights (`oi.weight_manifest(g1, g2, ...)` for several)."""
+        return weight_manifest(self)
 
     def to_json(self, indent: int | None = None) -> str:
         return json.dumps(self.data, indent=indent)

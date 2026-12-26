@@ -10,7 +10,8 @@ import pytest
 import openinfer as oi
 from made_up import declare
 from openinfer import _core
-from openinfer.placement import place
+from openinfer.graph import trace_entries
+from openinfer.placement import place, place_entries
 
 F32, I32 = oi.f32, oi.i32
 
@@ -239,20 +240,73 @@ def test_sets_of_ranks(ops):
 
 
 def test_two_graphs(ops):
-    m = model(ops, layers=2)
+    kv = oi.CacheGroup.paged("kv", block_size=4)
+
+    class Layer(oi.Module):
+        def __init__(self, i):
+            self.w = oi.Parameter([8], F32)
+            self.cache = kv.entry(layers=[i], k=oi.CachePart([4, 8], F32))
+
+        def with_cache(self, x, step):
+            y = ops["keep"](ops["mul"](x, self.w), step.paged(kv).write_slots, out=[self.cache.k])
+            return ops["look"](y, self.cache.k, step.paged(kv).block_table)
+
+        def weights_only(self, x):
+            return ops["mul"](x, self.w)
+
+    class Multi(oi.Module):
+        def __init__(self):
+            self.table, self.out = oi.Parameter([64, 8], F32), oi.Parameter([8], F32)
+            self.layers = oi.ModuleList([Layer(0), Layer(1)])
+            self.refiner_cache = kv.entry(layers=[2], k=oi.CachePart([4, 8], F32))
+            self.refiner_w = oi.Parameter([8], F32)
+
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            # Uses layers.0.cache (rank 0) and layers.1.cache (rank 1); returns dense hidden tensor.
+            x = ops["embed"](step.token_ids, self.table)
+            with oi.scope(self.layers[0]):
+                x = self.layers[0].with_cache(x, step)
+            with oi.scope(self.layers[1]):
+                return self.layers[1].with_cache(x, step)
+
+        @oi.entry(positions="reuse")
+        def refine(self, step, hidden: oi.Input([oi.T, 8], F32)):
+            # Exclusive cache on rank 1 not touched by `read` or `advance`.
+            with oi.scope(self.layers[1]):
+                y = ops["keep"](ops["mul"](hidden, self.refiner_w), step.paged(kv).write_slots,
+                                out=[self.refiner_cache.k])
+            return {"oi.next_ids": ops["pick"](ops["mul"](y, self.out), step.sample_indices)}
+
+        @oi.entry
+        def advance(self, step):
+            # Uses layers.0.cache (rank 0), but only layers.1's weights on rank 1.
+            x = ops["embed"](step.token_ids, self.table)
+            with oi.scope(self.layers[0]):
+                x = self.layers[0].with_cache(x, step)
+            with oi.scope(self.layers[1]):
+                x = self.layers[1].weights_only(x)
+            return {"oi.next_ids": ops["pick"](ops["mul"](x, self.out), step.sample_indices)}
+
+    m = Multi()
     m.ranks, m.layers[1].ranks = [0], [1]
-    whole, forward = trace(m), m.layers[1].forward
-    # the second layer's cache is only used in prefill, the first one's always
-    m.layers[1].forward = lambda x, step: forward(x, step) if step.prefill else ops["mul"](x, m.layers[1].w)
-    graph = trace(m)
-    assert graph.prefill.data == whole.data and len(graph.data["nodes"]) < len(whole.data["nodes"])
-    parts = [place(graph, r, 2)[0] for r in range(2)]
-    for g, of in ((graph, lambda p: p), (graph.prefill, lambda p: p.prefill)):
-        [(want, _)], _ = play([g])
-        assert play([of(p) for p in parts])[0][0][0] == want
-    assert [e["name"] for e in json.loads(parts[1].cache.to_json())["groups"][0]["entries"]] == ["layers.1.cache"]
-    names = {t["name"] for t in json.loads(parts[1].weights.to_json())["targets"]}
-    assert names == {"layers.1.w", "layers.1.inner.w"}
+    entries = trace_entries(m, oi.StepInputs(max_blocks=4))
+    by_rank = [place_entries(entries, r, 2)[0] for r in range(2)]
+    for idx, entry in enumerate(entries):
+        [(want, wrote)], _ = play([entry.graph])
+        per_rank = [by_rank[r][idx].graph for r in range(2)]
+        for g in per_rank:
+            g.validate()
+        results, _ = play(per_rank)
+        assert results[0][0] == want
+        combined = {k: v for _, w in results for k, v in w.items()}
+        assert combined == wrote
+    # Neither `layers.1.cache` (only in `read`) nor `refiner_cache` (only in `refine`) is pruned on rank 1.
+    rank1_caches = [e["name"] for e in json.loads(by_rank[1][0].graph.cache.to_json())["groups"][0]["entries"]]
+    assert rank1_caches == ["layers.1.cache", "refiner_cache"]
+    assert by_rank[1][1].graph.cache.data == by_rank[1][0].graph.cache.data
+    names = {t["name"] for t in json.loads(oi.weight_manifest(*by_rank[1]).to_json())["targets"]}
+    assert names == {"layers.1.w", "refiner_w"}
 
 
 @pytest.mark.parametrize("on", [0, 1])
@@ -302,16 +356,35 @@ def test_mistakes(ops, tmp_path):
     m.layers[1].cache = m.layers[0].cache
     with pytest.raises(ValueError, match="use the same cache"):
         place(trace(m), 0, 2)
-    # also when one of them is only used in prefill
-    m = model(ops, layers=2)
-    m.ranks, m.layers[1].ranks, m.layers[1].cache = [0], [1], m.layers[0].cache
-    first, second = m.layers[0].forward, m.layers[1].forward
-    m.layers[0].forward = lambda x, step: first(x, step) if step.prefill else x
-    m.layers[1].forward = lambda x, step: x if step.prefill else second(x, step)
-    graph = trace(m)
+    # also when the two uses are in different @oi.entry methods
+    kv = oi.CacheGroup.paged("kv", block_size=4)
+
+    class SharedAcrossEntries(oi.Module):
+        def __init__(self):
+            self.table = oi.Parameter([64, 8], F32)
+            self.a = oi.Module()
+            self.b = oi.Module()
+            self.cache = kv.entry(layers=[0], k=oi.CachePart([4, 8], F32))
+
+        @oi.entry(chunkable=True)
+        def first_entry(self, step):
+            x = ops["embed"](step.token_ids, self.table)
+            with oi.scope(self.a):
+                return ops["keep"](x, step.paged(kv).write_slots, out=[self.cache.k])
+
+        @oi.entry
+        def second_entry(self, step):
+            x = ops["embed"](step.token_ids, self.table)
+            with oi.scope(self.b):
+                return {"oi.next_ids": ops["pick"](
+                    ops["look"](x, self.cache.k, step.paged(kv).block_table), step.sample_indices)}
+
+    shared = SharedAcrossEntries()
+    shared.ranks, shared.a.ranks, shared.b.ranks = [0], [0], [1]
+    traced = trace_entries(shared, oi.StepInputs(max_blocks=4))
     for rank in (0, 1):
-        with pytest.raises(ValueError, match="layers.0.*use the same cache"):
-            place(graph, rank, 2)
+        with pytest.raises(ValueError, match="use the same cache"):
+            place_entries(traced, rank, 2)
     with pytest.raises(ValueError, match="cannot be given"):
         oi.split_layers(m.layers, 3)
     # a stage is on one rank
@@ -344,7 +417,32 @@ def test_an_engine_of_placed_layers(ops, tmp_path):
     assert len(lm.moves) == 3 and lm._groups == {"world_size": 2, "groups": {"oi.ranks": [[0, 1]]}}
     broken = [json.dumps(a) for a in lm._archives]
     other = json.loads(broken[1])
-    sends = next(n for n in other["model"]["graph"]["nodes"] if "peer" in n.get("attrs", {}))
+    sends = next(n for n in other["model"]["entries"][0]["graph"]["nodes"] if "peer" in n.get("attrs", {}))
     sends["attrs"]["peer"] = 1
     with pytest.raises(ValueError, match="wait for each other for good"):
         _core.check_ranks([broken[0], json.dumps(other)], json.dumps(lm._groups))
+
+    # build(groups) returning a Module with multiple @oi.entry methods is called once per rank in a replica
+    calls = []
+
+    class TwoEntryPlaced(oi.Module):
+        def __init__(self):
+            self.base = model(ops, layers=2, debug=False)
+            self.base.ranks = [0]
+            oi.split_layers(self.base.layers, 2)
+
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return self.base(step)
+
+        @oi.entry
+        def step_one(self, step):
+            return self.base(step)
+
+    def build_module(groups):
+        calls.append(groups)
+        return TwoEntryPlaced()
+
+    lm2 = oi.Engine(build_module, tmp_path, memory=1 << 20, max_seq_len=16, ranks=[[0, 1], [2, 3]])
+    assert len(calls) == 2
+    assert [e["name"] for e in lm2._archives[0]["model"]["entries"]] == ["read", "step_one"]
