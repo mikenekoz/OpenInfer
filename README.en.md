@@ -194,7 +194,7 @@ python -m openinfer serve run.json --port 9000
 
 Coarse-grained ops work best here. In `examples/qwen3_5` a layer is two ops: attention (or Gated DeltaNet) in one `.cu` file and the MLP in another, each with the norm before it and the residual sum after it. Python only passes inputs, weights and caches, and how a layer computes can be read from top to bottom in one file. Share common CUDA code via `.cuh` headers rather than splitting a layer into many small ops.
 
-Because decode steps are captured into CUDA Graphs and replayed, ops must follow a few constraints:
+Each entry can capture and replay CUDA Graphs for selected shapes. Ops must follow these constraints.
 
 - `oi_run` may only enqueue async work on the given `stream`: no device synchronization, dynamic device allocations, or blocking copies. Request scratch space through `oi_workspace`.
 - Tensor shapes and `attrs` are baked into the captured graph; anything that varies per step (lengths, block tables, positions, etc.) must be read from device tensors.
@@ -217,46 +217,72 @@ Scheduling, KV cache management, and execution components can be swapped when cr
 ```python
 engine = oi.Engine(
     graph, checkpoint, memory=6 << 30, max_seq_len=4096, max_rows=16,
-    scheduler=oi.SplitScheduler(decode_streak=8),
+    scheduler=oi.SplitScheduler(loop_streak=8),
     kv=oi.KVManager(index=oi.HashIndex()),              # prefix caching; use oi.NoIndex() to disable
-    executor=oi.Serial(decode_buckets=[1, 2, 4, 8, 16]),  # batch sizes to capture as CUDA Graphs
+    executor=oi.Serial(buckets=[1, 2, 4, 8, 16]),  # batch sizes to capture as CUDA Graphs
 )
 ```
 
 Run `python -m openinfer components` to list all built-in components and their default parameters.
 
-## Several Computations: Image Input and More
+Each bucket is a pair `(T, B)` or an integer `B` for `(B, B)`. Re-export older files from Python for Engine archive version 2 and program version 3. Stage archives remain at version 1.
 
-A deployment can have several parts, such as a vision encoder, a text model and preprocessing on the CPU. An `oi.Stage` is a graph that runs once per call, an `oi.host` a Python function in processes of its own; `run` decides what each request goes through, and `ranks=` which GPUs each part is on:
+## Planning a Request
+
+For ordinary generation, return `oi.generate(p.lm.forward, req.tokens)` from `run(p, req)`. Several entries can share a model instance. This example omits layer initialization and uses `H` for the hidden dimension.
+
+```python
+class Model(oi.Module):
+    @oi.entry(chunkable=True)
+    def read(self, step):
+        return self.backbone(step)
+
+    @oi.entry(positions="reuse")
+    def refine(self, step, hidden: oi.Input([oi.T, H], oi.bf16)):
+        return self.head(step, self.refiner(step, hidden))
+
+    @oi.entry
+    def advance(self, step):
+        return self.refine(step, self.read(step))
+
+def run(p, req):
+    h = p.lm.read.scan(req.tokens)
+    first = p.lm.refine(h[-128:])
+    return p.lm.advance.loop(first)
+
+lm = oi.Engine(Model(), ckpt, memory=20 << 30, max_seq_len=8192)
+oi.serve(run, lm=lm)
+```
+
+You choose the names and call order. OpenInfer records and validates the entire request before execution. Here `scan` reads all tokens and retains at most the last 128 rows. The second call reuses their original positions and produces the first token. If that token ends generation, the loop body never runs. Each position-reusing entry takes one `[T, ...]` tensor. The total retained rows per request must fit in `max_tokens`. Overlapping slices of the same result count once.
+
+### Images and Video
+
+This excerpt follows the [Qwen example](examples/qwen3_5/Qwen3.5-4B.py) for one media item. It uses the example's [vision module](examples/qwen3_5/vision.py) and `layout = vision.prompt_layout(cfg, tokenizer)`. Install Pillow and PyAV for media support.
 
 ```python
 def run(p, req):
     if not req.media:
-        return p.lm.generate(req.tokens)
-    x = p.prepare(req.tokens, req.media)
-    media = [p.vision(**call.inputs).at(call.first) for call in x.calls]   # handles, at once
-    return p.lm.generate(x.tokens, media=media, is_media=x.is_media)
+        return oi.generate(p.lm.forward, req.tokens)
+    medium = req.media[0]
+    spec = vision.probe(cfg, medium)
+    cut = p.decode(medium, spec)
+    features = [
+        p.vision(patches=cut["patches"][s:e], hw=cut["hw"][s:e])
+        for s, e in vision.group_items(cfg, spec)
+    ]
+    x = layout(req.tokens, [spec], [features])
+    media = [call.inputs["out"].at(call.first) for call in x.calls]
+    return oi.generate(p.lm.forward, x.tokens, media=media, is_media=x.is_media,
+                       position_offset=vision.position_offset(x))
 
-oi.serve(run, prepare=oi.host(prepare, workers=2), vision=vision, lm=lm, port=8000)
+cut, describe = vision.cutter(cfg)
+oi.serve(run, decode=oi.host(cut, out=describe, workers=2), vision=stage, lm=lm)
 ```
 
-The preprocessing that is the same for every model comes with the framework (`oi.media`, needs `pillow` and `av`). The model says what its own rules are: how large, cut into what, and how it lies in the prompt.
+During planning, `out` describes the shapes and types using metadata. You can slice results, read shapes and bind positions. After validation, CPU workers decode the media and the framework submits stateless Stage calls as their inputs become available. Each frame group is one call. Batching preserves group boundaries.
 
-```python
-def image(data):
-    pixels = oi.media.read_image(data, multiple=32, max_pixels=2 << 20)      # whole multiples of 32, at most this many pixels
-    patches, hw = oi.media.patches(pixels[None], 16, merge=2)                # 16x16 patches, 2x2 of them become a token
-    yield oi.media.Call((pixels.shape[0] // 32, pixels.shape[1] // 32), {"patches": patches, "hw": hw})
-
-def video(data):
-    for frames, seconds in oi.media.read_video(data, fps=2, multiple=32, group=2).groups():
-        yield f"<{seconds:.1f} seconds>"                                     # text can go into the prompt too
-        ...
-
-prepare = oi.media.Prompt(tokenizer, image=("<|image_pad|>", image), video=("<|video_pad|>", video))
-```
-
-There are also ready parts: `decode=oi.media.VideoDecoder(fps=2)`, then `p.decode(req.media[0])` in `run`.
+### Multiple Ranks on One Host
 
 One model can also take several GPUs. Give `Engine` a function that builds the graph; it is called once for each GPU. Ranks talk through `oi.all_reduce` and `oi.all_gather`, or through your own communicating ops:
 
@@ -269,7 +295,7 @@ lm = oi.Engine(build, ckpt, ranks=[[0, 1]], groups={"tp": 2}, memory=20 << 30, m
 
 To only put some of the layers on another GPU, no communication has to be written: `model.ranks = [0]`, then `oi.split_layers(model.layers, 2)`, or `layer.ranks = [1]` one by one. Values are copied where they are needed.
 
-A long prompt can be spread over GPUs by its tokens (ring attention): see [examples/ring_attention/ring.py](examples/ring_attention/ring.py). To compute prefill and decode in different ways, write `if step.prefill:` in `forward`; each gets a graph of its own.
+[Ring Attention](examples/ring_attention/ring.py) uses two entries to partition and exchange tokens. Even a one-token final chunk runs the entry selected by the plan.
 
 See [Qwen3.5-4B.py](examples/qwen3_5/Qwen3.5-4B.py) for a complete example.
 

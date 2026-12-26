@@ -194,7 +194,7 @@ python -m openinfer serve run.json --port 9000
 
 建议把算子写粗一些：`examples/qwen3_5` 里一层就是两个算子，注意力（或 Gated DeltaNet）一个 `.cu`，MLP 一个 `.cu`，各自带上前面的 norm 和后面的残差加法。Python 侧只负责传输入、权重和缓存，一层怎么算从头到尾在一个文件里读完。公共代码抽到 `.cuh` 里 `#include`，不要为了复用把一层拆成很多小算子。
 
-decode 阶段会录制成 CUDA Graph 反复重放，算子实现需要满足以下约束：
+每个入口都可以按形状录制和重放 CUDA Graph。算子需要满足以下约束。
 
 - `oi_run` 只能往传入的 `stream` 上提交异步任务，不能同步、不能动态分配显存、不能做阻塞拷贝；中间缓冲通过 `oi_workspace` 申请。
 - 形状和 `attrs` 在录图时会固化，每步会变的参数（长度、块表、位置等）必须从显存张量读。
@@ -210,53 +210,79 @@ decode 阶段会录制成 CUDA Graph 反复重放，算子实现需要满足以�
 | `memory` | 必填 | 引擎可用的总显存字节数，扣除权重和激活后全部给 KV cache |
 | `max_seq_len` | 必填 | 单请求最大长度（含输出），要求 `max_blocks * block_size >= max_seq_len` |
 | `max_rows` | `64` | 单步最大并发请求数 |
-| `max_tokens` | `2048` | 单步最大 token 数，超长 prompt 自动分块 prefill |
+| `max_tokens` | `2048` | 单步最大 token 数，允许分块的入口通过 scan 自动分块 |
 
 调度、缓存、执行组件默认按内置配置走，需要调整时直接替换对应参数：
 
 ```python
 engine = oi.Engine(
     graph, checkpoint, memory=6 << 30, max_seq_len=4096, max_rows=16,
-    scheduler=oi.SplitScheduler(decode_streak=8),
+    scheduler=oi.SplitScheduler(loop_streak=8),
     kv=oi.KVManager(index=oi.HashIndex()),              # 前缀缓存，oi.NoIndex() 关闭
-    executor=oi.Serial(decode_buckets=[1, 2, 4, 8, 16]),  # 为这些 batch 大小录制 CUDA Graph
+    executor=oi.Serial(buckets=[1, 2, 4, 8, 16]),  # 为这些 batch 大小录制 CUDA Graph
 )
 ```
 
 运行 `python -m openinfer components` 可以列出当前构建里的全部组件和默认参数。
 
-## 多个计算：图片输入等
+执行桶可以写成整数 `B` 或 `(T, B)`，整数代表 `(B, B)`。Engine 归档版本为 2，服务程序版本为 3。旧文件请从 Python 定义重新导出。Stage 归档仍为版本 1。
 
-一个部署可以由几部分组成，比如视觉编码器、文本模型和 CPU 上的预处理。`oi.Stage` 是调用一次跑一次的图，`oi.host` 是在单独进程里跑的 Python 函数；`run` 决定每个请求怎么走，各部分放在哪些卡上由 `ranks=` 指定：
+## 按请求编排计算
+
+普通生成只需在 `run(p, req)` 里返回 `oi.generate(p.lm.forward, req.tokens)`。多个入口可以共享同一个模型对象。以下示例省略了层的初始化，`H` 是模型的隐藏维度。
+
+```python
+class Model(oi.Module):
+    @oi.entry(chunkable=True)
+    def read(self, step):
+        return self.backbone(step)
+
+    @oi.entry(positions="reuse")
+    def refine(self, step, hidden: oi.Input([oi.T, H], oi.bf16)):
+        return self.head(step, self.refiner(step, hidden))
+
+    @oi.entry
+    def advance(self, step):
+        return self.refine(step, self.read(step))
+
+def run(p, req):
+    h = p.lm.read.scan(req.tokens)
+    first = p.lm.refine(h[-128:])
+    return p.lm.advance.loop(first)
+
+lm = oi.Engine(Model(), ckpt, memory=20 << 30, max_seq_len=8192)
+oi.serve(run, lm=lm)
+```
+
+用户定义入口名和调用顺序。框架先记录并校验整个请求，再执行。这里 `scan` 读完整段输入，框架只保留末尾至多 128 行。第二次调用沿用这些行的原位置，产生首个 token。若已满足停止条件，`loop` 不会再执行。每个复用位置的入口接收一个 `[T, ...]` 张量，每个请求所需的保留行数之和不能超过 `max_tokens`，重叠区间只算一次。
+
+### 图像和视频
+
+以下片段展示 [Qwen 示例](examples/qwen3_5/Qwen3.5-4B.py) 处理一份媒体输入的路径。`vision` 是[示例模块](examples/qwen3_5/vision.py)，`layout` 由 `vision.prompt_layout(cfg, tokenizer)` 创建。媒体探测需要 Pillow 和 PyAV。
 
 ```python
 def run(p, req):
     if not req.media:
-        return p.lm.generate(req.tokens)
-    x = p.prepare(req.tokens, req.media)
-    media = [p.vision(**call.inputs).at(call.first) for call in x.calls]   # 立刻返回句柄
-    return p.lm.generate(x.tokens, media=media, is_media=x.is_media)
+        return oi.generate(p.lm.forward, req.tokens)
+    medium = req.media[0]
+    spec = vision.probe(cfg, medium)
+    cut = p.decode(medium, spec)
+    features = [
+        p.vision(patches=cut["patches"][s:e], hw=cut["hw"][s:e])
+        for s, e in vision.group_items(cfg, spec)
+    ]
+    x = layout(req.tokens, [spec], [features])
+    media = [call.inputs["out"].at(call.first) for call in x.calls]
+    return oi.generate(p.lm.forward, x.tokens, media=media, is_media=x.is_media,
+                       position_offset=vision.position_offset(x))
 
-oi.serve(run, prepare=oi.host(prepare, workers=2), vision=vision, lm=lm, port=8000)
+cut, describe = vision.cutter(cfg)
+oi.serve(run, decode=oi.host(cut, out=describe, workers=2), vision=stage, lm=lm)
 ```
 
-和模型无关的预处理由框架提供（`oi.media`，需要 `pillow` 和 `av`），模型只需要说明自己的规矩：缩放到多大、怎么切块、在 prompt 里怎么摆。
+`out` 在建计划时用元数据声明输出形状和类型。此时可以切片、读取形状、绑定位置。等计划通过校验，CPU 进程才解码，框架按依赖关系提交无状态的 Stage 调用。每个帧组对应一个调用，合批保留组边界。
 
-```python
-def image(data):
-    pixels = oi.media.read_image(data, multiple=32, max_pixels=2 << 20)      # 边长是 32 的倍数，总像素不超过上限
-    patches, hw = oi.media.patches(pixels[None], 16, merge=2)                # 切成 16x16 的块，2x2 块对应一个 token
-    yield oi.media.Call((pixels.shape[0] // 32, pixels.shape[1] // 32), {"patches": patches, "hw": hw})
-
-def video(data):
-    for frames, seconds in oi.media.read_video(data, fps=2, multiple=32, group=2).groups():
-        yield f"<{seconds:.1f} seconds>"                                     # 文字也可以插进 prompt
-        ...
-
-prepare = oi.media.Prompt(tokenizer, image=("<|image_pad|>", image), video=("<|video_pad|>", video))
-```
-
-也可以直接当部件用：`decode=oi.media.VideoDecoder(fps=2)`，在 `run` 里写 `p.decode(req.media[0])`。
+### 单机多 rank
 
 一个模型也可以占多张卡。给 `Engine` 一个建图函数，它会为每张卡各调用一次；通信用 `oi.all_reduce`、`oi.all_gather`，或者自己写通信算子：
 
@@ -269,7 +295,7 @@ lm = oi.Engine(build, ckpt, ranks=[[0, 1]], groups={"tp": 2}, memory=20 << 30, m
 
 只想把一部分层放到另一张卡时，不用写通信：`model.ranks = [0]`，再 `oi.split_layers(model.layers, 2)`，或者逐个写 `layer.ranks = [1]`。值跨卡时框架自动搬。
 
-长提示词可以按 token 切到多张卡上（ring attention），见 [examples/ring_attention/ring.py](examples/ring_attention/ring.py)。prefill 和 decode 想用不同算法时，在 `forward` 里写 `if step.prefill:`，框架会各录一张图。
+[Ring Attention](examples/ring_attention/ring.py) 使用两个用户入口分配和交换 token。即使最后一块只有一个 token，框架仍按计划执行指定的入口。
 
 完整的例子见 [Qwen3.5-4B.py](examples/qwen3_5/Qwen3.5-4B.py)。
 

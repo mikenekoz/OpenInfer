@@ -1,18 +1,18 @@
 # 当前的程序、Stage 与跨 rank 传值
 
-本文说明 `452c9ed` 中已经运行的路径。请求计划的目标语义见[产品形态](product.md)，新旧接口的迁移见[实施方案](plan.md)。旧设计和隔离实验可用 `git show 452c9ed:docs/stages.md` 查阅。
+本文说明服务程序版本 3 的执行路径。请求计划的语义见[产品形态](product.md)，新旧接口的迁移见[实施方案](plan.md)。旧设计和隔离实验可用 `git show 452c9ed:docs/stages.md` 查阅。
 
 ## 一次请求怎样执行
 
 [服务端 Python 入口](../python/openinfer/program.py) 为每个请求调用一次普通函数 `run(p, req)`。主控负责分词、编排与 HTTP。每个 rank 一个进程，执行用户已经追踪好的图。
 
-| 当前调用 | 在 `run` 中发生的事 |
-|---|---|
-| `oi.host` 注册的函数 | 交给 [CPU 进程池](../python/openinfer/_host.py) 执行，等待结果后继续 |
-| `oi.Stage` | 立即提交，返回已知形状和类型的 [Handle](../python/openinfer/stage.py) |
-| `p.lm.generate(...)` | 构造生成描述，交回运行时持续合批并输出结果 |
+| 调用 | 建计划时 | 校验通过后 |
+|---|---|---|
+| `oi.host(fn, out=describe)` | 根据输入元数据运行 `describe`，记录输出形状和类型 | [CPU 进程池](../python/openinfer/_host.py) 执行 `fn`，核对实际结果 |
+| `oi.Stage` | 由 [StageSignature](../crates/openinfer-core/src/stage.rs) 推导形状，返回逻辑引用 | 输入就绪后提交。下游可使用结果句柄，不必将设备结果读回 Python |
+| Engine 入口 | 记录调用、切片、输入位置和生成循环 | 将整段操作发给同一个副本，由引擎执行并输出 token |
 
-当前[视频示例](../examples/qwen3_5/Qwen3.5-4B.py) 在预处理结束后遍历帧组。切换到延迟执行时，分组和位置必须来自建计划时已知的元数据。不能在尚未求值的结果上直接运行 Python 循环。
+[视频示例](../examples/qwen3_5/Qwen3.5-4B.py) 根据媒体元数据确定帧组、时间戳、占位位置和视觉调用次数。计划校验完成前不解码像素。不能在 `run` 中读取未计算的结果。普通 Python 函数仍立即执行，应将实际 CPU 计算注册为 `oi.host`。
 
 ## 放置、合批与生命周期
 
