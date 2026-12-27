@@ -209,7 +209,15 @@ def _place(
         ((made[t], t, source, target, consumer) for (t, source, target), consumer in raw_moves.items()),
         key=lambda item: item[:4],
     )
-    if ordered and transfer is None:
+    # Only record the local end of a move, with its kernel source already resolved.
+    by_producer: dict[int, list[tuple[int, int, int, str, str]]] = {}
+    if transfer is not None:
+        for pair, (prod, t, source, target, _) in enumerate(ordered):
+            if rank == source:
+                by_producer.setdefault(prod, []).append((pair, t, target, "send", transfer.send))
+            elif rank == target:
+                by_producer.setdefault(prod, []).append((pair, t, source, "recv", transfer.recv))
+    elif ordered:
         prod, t, source, target, (_, what_cons) = ordered[0]
         shape = ", ".join(map(str, tensors[t]["shape"]))
         dtype = tensors[t]["dtype"]
@@ -257,10 +265,6 @@ def _place(
             if rank != 0:
                 outputs["oi.next_ids"] = lengths
 
-    by_producer: dict[int, list[tuple[int, int, int, int]]] = {}
-    for pair, (prod, t, source, target, _) in enumerate(ordered):
-        by_producer.setdefault(prod, []).append((pair, t, source, target))
-
     old_to_new: dict[int, int] = {}
     stream_of: list[str] = []
     # covered[s][src_s] = highest new node index on src_s already guaranteed before the next node
@@ -300,39 +304,30 @@ def _place(
             cov[prod_stream] = new_idx
             for src_s, pred_idx in by_stream.items():
                 cov[src_s] = max(cov.get(src_s, -1), pred_idx)
-        for pair, t, source, target in by_producer.get(n, []):
+        for pair, t, peer, direction, path in by_producer.get(n, []):
             shown = {"scope": node["scope"], "stage": node["stage"], "comm": ALL}
             if prod_stream != "main":
                 shown["stream"] = prod_stream
             dtype = tensors[t]["dtype"]
-            if rank == source:
-                # an op has an output: this one is never written
-                nothing = part.tensor({"kind": "activation", "shape": [1], "dtype": dtype})
-                part.node(
-                    _exchange("send", dtype, transfer),
-                    {
-                        **shown,
-                        "inputs": [local(t)],
-                        "outputs": [nothing],
-                        "attrs": {"peer": target},
-                        "transfer": {"pair": pair, "direction": "send"},
-                    },
-                )
-            elif rank == target:
-                part.node(
-                    _exchange("recv", dtype, transfer),
-                    {
-                        **shown,
-                        "inputs": [],
-                        "outputs": [local(t)],
-                        "attrs": {"peer": source},
-                        "transfer": {"pair": pair, "direction": "recv"},
-                    },
-                )
-
-            if rank in (source, target):
-                stream_of.append(prod_stream)
-                covered.setdefault(prod_stream, {})[prod_stream] = len(part.nodes) - 1
+            if direction == "send":
+                # An op has an output. This one is never written.
+                output = part.tensor({"kind": "activation", "shape": [1], "dtype": dtype})
+                inputs = [local(t)]
+            else:
+                output = local(t)
+                inputs = []
+            part.node(
+                _exchange(direction, dtype, path),
+                {
+                    **shown,
+                    "inputs": inputs,
+                    "outputs": [output],
+                    "attrs": {"peer": peer},
+                    "transfer": {"pair": pair, "direction": direction},
+                },
+            )
+            stream_of.append(prod_stream)
+            covered.setdefault(prod_stream, {})[prod_stream] = len(part.nodes) - 1
 
     def resides_here(t: int) -> bool:
         r_t = root(t)
@@ -378,9 +373,8 @@ class _Part:
         self.nodes.append({**node, "op": self._numbers[key]})
 
 
-def _exchange(which: str, dtype: str, transfer: Transfer) -> dict:
+def _exchange(which: str, dtype: str, source: str) -> dict:
     """The op declaration for sending or receiving a tensor of `dtype` using the user's `Transfer` sources."""
-    source = transfer.send if which == "send" else transfer.recv
     return {
         "name": f"oi.{which}.{dtype}",
         "source": source,

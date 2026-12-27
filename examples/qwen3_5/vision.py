@@ -8,7 +8,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Generic, TypeVar
 
 import numpy as np
 
@@ -207,10 +207,17 @@ def unwrap_video_tokens(tokens: list[int], start: int, pad: int, end: int) -> li
     return prompt
 
 
-class _PlannedMedium(NamedTuple):
-    kind: str
-    spec: oi.media.ImageSpec | oi.media.VideoSpec
+_Spec = TypeVar("_Spec", bound=oi.media.ImageSpec | oi.media.VideoSpec)
+
+
+@dataclass(frozen=True)
+class _PlannedMedium(Generic[_Spec]):
+    spec: _Spec
     outputs: list
+
+    @property
+    def kind(self) -> str:
+        return self.spec.kind
 
 
 def _output_grid(size: tuple[int, int], side: int, rows_out: int) -> tuple[int, int]:
@@ -249,13 +256,13 @@ class PromptLayout:
         self._end = tokens["<|vision_end|>"][0]
         self._video_pad = tokens["<|video_pad|>"][0]
 
-        def on_image(planned: _PlannedMedium):
+        def on_image(planned: _PlannedMedium[oi.media.ImageSpec]):
             if len(planned.outputs) != 1:
                 raise ValueError(f"an image takes 1 vision call, got {len(planned.outputs)}")
             inputs, rows = _unpack_output(planned.outputs[0])
             yield oi.media.Call(_output_grid(planned.spec.size, side, rows), inputs)
 
-        def on_video(planned: _PlannedMedium):
+        def on_video(planned: _PlannedMedium[oi.media.VideoSpec]):
             seconds = planned.spec.group_seconds()
             if len(planned.outputs) != len(seconds):
                 raise ValueError(f"video has {len(seconds)} groups, got {len(planned.outputs)} vision outputs")
@@ -279,7 +286,7 @@ class PromptLayout:
             features = [[e - s for s, e in group_items(self.cfg, spec)] for spec in specs]
         if len(specs) != len(features):
             raise ValueError(f"{len(specs)} media specs, got {len(features)} feature lists")
-        planned = [_PlannedMedium(spec.kind, spec, list(group)) for spec, group in zip(specs, features)]
+        planned = [_PlannedMedium(spec, list(group)) for spec, group in zip(specs, features)]
         return self._prompt(self.unwrap(tokens), planned)
 
 

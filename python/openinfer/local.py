@@ -57,10 +57,6 @@ class _Shard(RemoteHandle):
     def ready(self):
         return self._program.rpc(self._home, "Ready", value=self._value)[0]
 
-    def numpy(self, *, rank=0):
-        self.on(rank)
-        return super().numpy()
-
 
 class ShardedHandle(Handle):
     """A tuple of owned shards. Slices and on() keep their underlying shards alive."""

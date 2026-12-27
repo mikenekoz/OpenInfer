@@ -11,10 +11,12 @@ import inspect
 import json
 import operator
 import os
+import sys
 import threading
 import types
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass
+from typing import Any, TypeVar, overload
 
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
@@ -144,15 +146,45 @@ class Parameter:
 # entries
 
 
-@dataclass(kw_only=True, slots=True)
+_Reuse = Input | Callable[[Any], Input]
+_Method = TypeVar("_Method", bound=Callable)
+
+
+@dataclass(frozen=True, slots=True)
 class _EntrySpec:
-    chunkable: bool = False
-    positions: str = "append"
-    prefix_cache: bool | None = None
-    rewrite_kv: bool = False
+    chunkable: bool
+    prefix_cache: bool | None
+    rewrite_kv: bool
+    reuse: _Reuse | None
+    args: tuple[str, ...]
 
 
-def entry(fn=None, *, chunkable: bool = False, positions: str = "append",
+def _reuse_input(value, what: str) -> Input:
+    if not isinstance(value, Input):
+        raise TypeError(f"{what}: reuse must provide an oi.Input, got {value!r}")
+    if (
+        not value.shape
+        or not _dim.same(value.shape[0], _dim.T)
+        or any(not isinstance(d, int) or d <= 0 for d in value.shape[1:])
+    ):
+        raise ValueError(
+            f"{what}: reuse input must have shape [oi.T, ...] with positive constant "
+            f"dimensions after oi.T, got {_fmt(value.shape)}"
+        )
+    return value
+
+
+@overload
+def entry(fn: _Method, *, chunkable: bool = False, reuse: _Reuse | None = None,
+          prefix_cache: bool | None = None, rewrite_kv: bool = False) -> _Method: ...
+
+
+@overload
+def entry(fn: None = None, *, chunkable: bool = False, reuse: _Reuse | None = None,
+          prefix_cache: bool | None = None, rewrite_kv: bool = False) -> Callable[[_Method], _Method]: ...
+
+
+def entry(fn=None, *, chunkable: bool = False, reuse: _Reuse | None = None,
           prefix_cache: bool | None = None, rewrite_kv: bool = False):
     """Mark a `Module` method as an engine entry (`def name(self, step, ...)`).
 
@@ -161,32 +193,58 @@ def entry(fn=None, *, chunkable: bool = False, positions: str = "append",
     results to be independent of later tokens. False keeps this entry's pages private.
     By default a scan shares prefixes and a whole call keeps them private.
 
-    `positions="append"` continues the sequence. `positions="reuse"` consumes an earlier
-    result at its original positions, taking one `oi.Input([oi.T, ...], dtype)` after
-    `step`. Use `rewrite_kv=True` to get writable paged slots for these positions.
+    By default the method takes just `step` and appends positions. With
+    `reuse=oi.Input([oi.T, ...], dtype)` it takes one more argument, an earlier
+    result at its original positions. For instance-specific dimensions, pass
+    `reuse=lambda m: oi.Input([oi.T, m.cfg.hidden], oi.bf16)`. The function runs
+    once per trace. Use `rewrite_kv=True` to get writable slots at those positions.
     """
     if not isinstance(chunkable, bool):
         raise TypeError(f"entry: chunkable must be a bool, got {chunkable!r}")
-    if positions not in ("append", "reuse"):
-        raise ValueError(f"entry: positions must be 'append' or 'reuse', got {positions!r}")
-    spec = _EntrySpec(chunkable=chunkable, positions=positions, prefix_cache=prefix_cache, rewrite_kv=rewrite_kv)
+    if reuse is not None and not callable(reuse):
+        _reuse_input(reuse, "entry")
+    if rewrite_kv and reuse is None:
+        raise ValueError("entry: rewrite_kv requires reuse")
+    if prefix_cache is not None and reuse is not None:
+        raise ValueError("entry: prefix_cache applies only to entries without reuse")
 
     def mark(f):
         if not callable(f):
             raise TypeError(f"entry expects a method, got {f!r}")
-        f._oi_entry = spec
+        # Get the signature without evaluating deferred annotations.
+        if sys.version_info >= (3, 14):
+            from annotationlib import Format
+            sig = inspect.signature(f, annotation_format=Format.STRING)
+        else:
+            sig = inspect.signature(f)
+        params = list(sig.parameters.values())
+        if len(params) != (2 if reuse is None else 3) or any(
+            p.kind not in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) or p.default is not p.empty
+            for p in params
+        ):
+            expected = "(self, step)" if reuse is None else "(self, step, tensor)"
+            raise TypeError(f"entry {f.__name__!r} must take {expected} as required positional arguments")
+        args = tuple(p.name for p in params[2:])
+        f._oi_entry = _EntrySpec(chunkable, prefix_cache, rewrite_kv, reuse, args)
         return f
 
     return mark if fn is None else mark(fn)
 
 
 @dataclass(slots=True)
-class Entry(_EntrySpec):
+class Entry:
     """A traced `@oi.entry` method of a `Module`."""
 
     name: str
     graph: Graph
-    args: tuple[str, ...] = field(default=(), kw_only=True)
+    chunkable: bool
+    args: tuple[str, ...] = ()
+    prefix_cache: bool | None = None
+    rewrite_kv: bool = False
+
+    @property
+    def positions(self) -> str:
+        return "reuse" if self.args else "append"
 
     def to_dict(self) -> dict:
         data = {
@@ -201,6 +259,13 @@ class Entry(_EntrySpec):
         if self.rewrite_kv is not False:
             data["rewrite_kv"] = self.rewrite_kv
         return data
+
+
+def _entry_spec(module: Module, method) -> _EntrySpec | None:
+    spec = getattr(method, "_oi_entry", None)
+    if spec is not None and getattr(method, "__self__", None) is not module:
+        raise TypeError(f"entry {method.__name__!r} must be bound to the model instance")
+    return spec
 
 
 def _find_entries(module: "Module") -> list[tuple[str, Callable, _EntrySpec]]:
@@ -222,8 +287,10 @@ def _find_entries(module: "Module") -> list[tuple[str, Callable, _EntrySpec]]:
     out: list[tuple[str, Callable, _EntrySpec]] = []
     for name in names:
         attr = getattr(module, name, None)
-        spec = getattr(attr, "_oi_entry", None)
-        if isinstance(spec, _EntrySpec):
+        if not callable(attr):
+            continue
+        spec = _entry_spec(module, attr)
+        if spec is not None:
             out.append((name, attr, spec))
     return out
 
@@ -272,7 +339,7 @@ class Module:
 
 class ModuleList(Module):
     def __init__(self, modules=()):
-        self._items = list(modules)
+        self._items: list[Module] = list(modules)
         for m in self._items:
             if not isinstance(m, Module):
                 raise TypeError(f"ModuleList holds modules, got {m!r}")
@@ -727,11 +794,12 @@ class Step(_Inputs):
         self._spec = spec
         self.sample = SampleInputs(builder, "oi.sample.")
         self._entry_name: str | None = None
-        self._entry_args: set[str] = set()
+        self._entry_arg: str | None = None
 
-    def _lock_entry_args(self, entry_name: str, names: Sequence[str]) -> None:
+    def _reuse(self, entry_name: str, arg: str, source: Input) -> Tensor:
         self._entry_name = entry_name
-        self._entry_args = set(names)
+        self._entry_arg = arg
+        return self._model_input(arg, source.shape, source.dtype, 0, None)
 
     token_ids = property(lambda self: self._input("token_ids", [_dim.T]))
     positions = property(lambda self: self._input("positions", [_dim.T]))
@@ -757,7 +825,7 @@ class Step(_Inputs):
             raise TypeError(f"{what}: the name must be a non-empty string")
         if name.startswith("oi."):
             raise ValueError(f"{what}: names starting with 'oi.' are the framework's")
-        if name in self._entry_args:
+        if name == self._entry_arg:
             raise ValueError(f"{what}: already declared as an argument of entry {self._entry_name!r}")
         check_dtype(dtype, what)
         shape = _dim.check_shape(shape, what)
@@ -768,6 +836,9 @@ class Step(_Inputs):
         if after not in (None, "last") or (after and not any(per_token)):
             raise ValueError(f"{what}: after can only be 'last', for an input with a value for every token, "
                              f"got {after!r}")
+        return self._model_input(name, shape, dtype, default, after)
+
+    def _model_input(self, name, shape, dtype, default, after) -> Tensor:
         if dtype is bool_:
             default = bool(default)
         else:
@@ -819,66 +890,6 @@ def _group_name(group) -> str:
     raise TypeError(f"expected a CacheGroup or its name, got {group!r}")
 
 
-def _resolve_annotation(fn, ann):
-    if ann is inspect.Parameter.empty or not isinstance(ann, str):
-        return ann
-    f = getattr(fn, "__func__", fn)
-    ns = dict(getattr(f, "__globals__", {}))
-    code = getattr(f, "__code__", None)
-    for name, cell in zip(getattr(code, "co_freevars", ()), getattr(f, "__closure__", None) or ()):
-        try:
-            ns[name] = cell.cell_contents
-        except ValueError:
-            pass
-    try:
-        return eval(ann, ns)
-    except Exception:
-        return ann
-
-
-def _bind_step_args(fn, entry_name: str, step: Step, *, strict: bool) -> tuple[list[str], list[Tensor]]:
-    sig = inspect.signature(fn)
-    params = list(sig.parameters.values())
-    bad_kinds = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    if not strict and any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params):
-        if not any(isinstance(_resolve_annotation(fn, p.annotation), Input) for p in params):
-            return [], []
-    if not params or any(p.kind in bad_kinds for p in params):
-        raise TypeError(
-            f"entry {entry_name!r} must take (step, ...) with positional arguments only, got signature {sig}"
-        )
-    first, *extra = params
-    first_ann = _resolve_annotation(fn, first.annotation)
-    if isinstance(first_ann, Input):
-        raise TypeError(f"entry {entry_name!r}: the first argument {first.name!r} receives oi.Step, not oi.Input")
-    arg_names: list[str] = []
-    arg_tensors: list[Tensor] = []
-    for p in extra:
-        ann = _resolve_annotation(fn, p.annotation)
-        if not isinstance(ann, Input):
-            if not strict and p.annotation is inspect.Parameter.empty and p.default is not inspect.Parameter.empty:
-                continue
-            got = "no annotation" if p.annotation is inspect.Parameter.empty else repr(ann)
-            raise TypeError(
-                f"entry {entry_name!r}: argument {p.name!r} must be annotated with oi.Input([oi.T, ...], dtype), "
-                f"got {got}"
-            )
-        if (
-            not ann.shape
-            or not _dim.same(ann.shape[0], _dim.T)
-            or any(not isinstance(d, int) or d <= 0 for d in ann.shape[1:])
-        ):
-            raise ValueError(
-                f"entry {entry_name!r}: argument {p.name!r} must have shape [oi.T, ...] with positive constant "
-                f"dimensions after oi.T, got {_fmt(ann.shape)}"
-            )
-        arg_names.append(p.name)
-        arg_tensors.append(step.input(p.name, ann.shape, ann.dtype))
-    if arg_names:
-        step._lock_entry_args(entry_name, arg_names)
-    return arg_names, arg_tensors
-
-
 def trace(
     module: Module | Callable,
     inputs: "dict[str, Input | CallOffsets] | StepInputs",
@@ -888,8 +899,8 @@ def trace(
     """Run `module(**inputs)` (or a bound `Module` method) on symbolic tensors and record the graph.
 
     `inputs`: named graph inputs (`forward(**inputs)`; `CallOffsets` only for a stage), or `StepInputs`
-    (`forward(step, ...)` with the framework-defined inputs; extra arguments annotated with
-    `oi.Input([oi.T, ...], dtype)` are lowered via `step.input`).
+    (`forward(step)` with framework-defined inputs). A method decorated with
+    `@oi.entry(reuse=...)` also receives its declared intermediate tensor.
 
     `root`: the whole model, when `module` is a part of it traced on its own (an MTP head, a
     vision encoder): weights and cache entries are named by their paths from `root`, and the
@@ -902,7 +913,7 @@ def trace(
     """
     if _current() is not None:
         raise RuntimeError("oi.trace cannot be nested")
-    method: Callable | None = None
+    method: types.MethodType | None = None
     if isinstance(module, types.MethodType) and isinstance(module.__self__, Module):
         method = module
         traced = module.__self__
@@ -919,8 +930,11 @@ def trace(
     module_paths, containers, module_lists = _module_tree(whole)
     ranks = _module_ranks(whole)
     b = _Builder(names, {id(e): n for n, e in entries}, module_paths, containers, module_lists, traced, ranks)
-    graph, _ = _record(b, traced, method, inputs, cache)
-    return graph
+    name = "forward" if method is None else method.__name__
+    spec = None
+    if isinstance(inputs, StepInputs):
+        spec = _entry_spec(traced, traced.forward if method is None else method)
+    return _record(b, traced, method, inputs, cache, name, spec)
 
 
 def trace_entries(
@@ -951,8 +965,9 @@ def trace_entries(
     out: list[Entry] = []
     for name, method, spec in declared:
         b = _Builder(names, entry_names, module_paths, containers, module_lists, module, ranks)
-        graph, arg_names = _record(b, module, method, inputs, cache, entry_name=name, strict_args=True)
-        out.append(Entry(name, graph, args=tuple(arg_names), **asdict(spec)))
+        graph = _record(b, module, method, inputs, cache, name, spec)
+        out.append(Entry(name, graph, chunkable=spec.chunkable, args=spec.args,
+                         prefix_cache=spec.prefix_cache, rewrite_kv=spec.rewrite_kv))
 
     all_args: dict[str, str] = {}
     req_inputs: dict[str, str] = {}
@@ -977,29 +992,22 @@ def _record(
     method: Callable | None,
     inputs,
     cache: CacheSpec | None,
-    *,
-    entry_name: str | None = None,
-    strict_args: bool = False,
-) -> tuple["Graph", list[str]]:
+    entry_name: str,
+    entry_spec: _EntrySpec | None,
+) -> "Graph":
     """Run `module` (or `method`) with builder `b` in place."""
-    arg_names: list[str] = []
+    call = module if method is None else method
     _state.builder = b
     try:
         if isinstance(inputs, StepInputs):
             step = Step(b, inputs)
-            if method is not None:
-                name = entry_name or getattr(method, "__name__", "entry")
-                strict = strict_args or hasattr(method, "_oi_entry")
-                arg_names, arg_tensors = _bind_step_args(method, name, step, strict=strict)
-                result = method(step, *arg_tensors)
+            if entry_spec is None or entry_spec.reuse is None:
+                result = call(step)
             else:
-                fn = module.forward
-                strict = strict_args or hasattr(fn, "_oi_entry")
-                if type(module).forward is not Module.forward or "forward" in vars(module):
-                    arg_names, arg_tensors = _bind_step_args(fn, entry_name or "forward", step, strict=strict)
-                else:
-                    arg_tensors = []
-                result = module(step, *arg_tensors)
+                reuse = entry_spec.reuse
+                source = _reuse_input(reuse(module), f"entry {entry_name!r}") if callable(reuse) else reuse
+                arg, = entry_spec.args
+                result = call(step, step._reuse(entry_name, arg, source))
         else:
             args = {}
             for name, spec in inputs.items():
@@ -1011,34 +1019,30 @@ def _record(
                 if name.startswith("oi."):
                     raise ValueError(f"input {name!r}: names starting with 'oi.' are the framework's (StepInputs)")
                 args[name] = b.new_tensor("input", spec.shape, spec.dtype, name=name)
-            result = method(**args) if method is not None else module(**args)
+            result = call(**args)
     finally:
         _state.builder = None
     if isinstance(result, (Tensor, Parameter)):
         result = {"output": result}
     if not isinstance(result, dict) or not result:
-        where = entry_name or (getattr(method, "__name__", "forward") if method is not None else "forward")
-        raise TypeError(f"{where} must return a tensor or a non-empty dict of tensors, got {result!r}")
+        raise TypeError(f"{entry_name} must return a tensor or a non-empty dict of tensors, got {result!r}")
     outputs = {}
     for name, t in result.items():
         if isinstance(t, CachePart):
             raise TypeError(f"output {name!r}: a cache part cannot be a graph output")
         outputs[name] = b.tensor_of(t, f"output {name!r}").id
-    return (
-        Graph(
-            {
-                "version": GRAPH_VERSION,
-                "ops": b.ops,
-                "tensors": b.tensors,
-                "nodes": b.nodes,
-                "outputs": outputs,
-            },
-            cache,
-            b.used,
-            b.ranks,
-            b.anywhere,
-        ),
-        arg_names,
+    return Graph(
+        {
+            "version": GRAPH_VERSION,
+            "ops": b.ops,
+            "tensors": b.tensors,
+            "nodes": b.nodes,
+            "outputs": outputs,
+        },
+        cache,
+        b.used,
+        b.ranks,
+        b.anywhere,
     )
 
 

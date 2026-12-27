@@ -10,7 +10,7 @@ from . import _core
 from ._serve import run_worker
 from .cache import CacheSpec
 from .comm import CommGroup, make_groups
-from .config import _UNSET, Component, _to_json
+from .config import _UNSET, Component, _Unset, _to_json
 from .graph import Entry, Graph, Module, StepInputs, trace_entries
 from .ops import check_sources
 from .placement import ALL, Transfer, place_entries
@@ -54,10 +54,10 @@ class Engine:
     """
 
     def __init__(self, graph: "Module | Graph | Callable[[dict[str, CommGroup]], Module | Graph]", checkpoint, *,
-                 memory: int, max_seq_len: int, max_tokens: int = _UNSET, max_rows: int = _UNSET,
-                 scheduler: Component = _UNSET, kv: Component = _UNSET, executor: Component = _UNSET,
-                 trace: Trace | None = None, ranks=((0,),), groups: dict | None = None,
-                 transfer: Transfer | None = None):
+                 memory: int, max_seq_len: int, max_tokens: int | _Unset = _UNSET, max_rows: int | _Unset = _UNSET,
+                 scheduler: Component | _Unset = _UNSET, kv: Component | _Unset = _UNSET,
+                 executor: Component | _Unset = _UNSET, trace: Trace | None = None, ranks=((0,),),
+                 groups: dict | None = None, transfer: Transfer | None = None):
         self.transfer = transfer
         self.ranks = _check_ranks(ranks)
         size = len(self.ranks[0])
@@ -149,9 +149,9 @@ class Engine:
             return start(device=device, devices=devices, transfer_memory=transfer_memory, lm=self).lm
         return LocalEngine(json.dumps(self._one_rank("start")), device=_gpu_index(0 if device is None else device))
 
-    def serve(self, *, host: str = _UNSET, port: int = _UNSET, served_model_name: str | None = _UNSET,
-              sampling_defaults: dict = _UNSET, max_pending: int = _UNSET, timeout: float = _UNSET,
-              device: int = 0) -> int:
+    def serve(self, *, host: str | _Unset = _UNSET, port: int | _Unset = _UNSET,
+              served_model_name: str | None | _Unset = _UNSET, sampling_defaults: dict | _Unset = _UNSET,
+              max_pending: int | _Unset = _UNSET, timeout: float | _Unset = _UNSET, device: int = 0) -> int:
         """Serve an OpenAI-compatible HTTP API from a worker process on GPU `device` until Ctrl-C /
         SIGTERM; returns the worker's exit code. Settings not given come from the file this engine
         was loaded from, else from the defaults.
@@ -192,7 +192,7 @@ class Engine:
 
 def _entries_of(model: Module | Graph, max_seq_len: int) -> list[Entry]:
     if isinstance(model, Graph):
-        return [Entry("forward", model, chunkable=True, positions="append")]
+        return [Entry("forward", model, chunkable=True)]
     return trace_entries(model, StepInputs._for_module(model, max_seq_len))
 
 

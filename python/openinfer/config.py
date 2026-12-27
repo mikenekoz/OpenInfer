@@ -72,7 +72,7 @@ class SplitScheduler(Component):
     """Batch compatible calls. After `loop_streak` (8) consecutive loop steps,
     waiting calls get a turn."""
 
-    def __init__(self, *, loop_streak: int = _UNSET):
+    def __init__(self, *, loop_streak: int | _Unset = _UNSET):
         super().__init__("split", loop_streak=loop_streak)
 
 
@@ -85,8 +85,8 @@ class KVManager(Component):
     - `checkpoints`: `oi.StateCheckpoints(...)`, for models with recurrent state.
     """
 
-    def __init__(self, *, state_units: int | None = _UNSET, index: Component = _UNSET,
-                 checkpoints: "StateCheckpoints" = _UNSET):
+    def __init__(self, *, state_units: int | None | _Unset = _UNSET, index: Component | _Unset = _UNSET,
+                 checkpoints: "StateCheckpoints | _Unset" = _UNSET):
         super().__init__("kv_manager", state_units=state_units, index=index, checkpoints=checkpoints)
 
 
@@ -96,7 +96,7 @@ class StateCheckpoints(_Params):
     one it resumed from. One checkpoint is a whole state unit, so these trade State-pool space for
     how deep later requests resume."""
 
-    def __init__(self, *, per_request: int = _UNSET, spacing: int = _UNSET):
+    def __init__(self, *, per_request: int | _Unset = _UNSET, spacing: int | _Unset = _UNSET):
         super().__init__(per_request=per_request, spacing=spacing)
 
 
@@ -119,5 +119,5 @@ class Serial(Component):
     in `buckets` (default `None`: powers of two through 64 that fit max_rows and max_tokens;
     `[]`: no graphs, eager execution)."""
 
-    def __init__(self, *, buckets: list[int | tuple[int, int]] | None = _UNSET):
+    def __init__(self, *, buckets: list[int | tuple[int, int]] | None | _Unset = _UNSET):
         super().__init__("serial", buckets=buckets)

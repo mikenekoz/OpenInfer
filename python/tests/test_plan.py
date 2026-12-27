@@ -315,6 +315,23 @@ def _run_one(run: Callable, parts: dict, req: FakeRequest) -> _Call:
 # 1. Single-entry generate, shorthand, and multi-entry plans
 
 
+def test_remote_handle_reads_rank_zero_only():
+    class Front:
+        def read(self, value, done):
+            done(np.array([value], dtype=np.int32).tobytes(), None)
+
+        def release(self, value):
+            self.released = value
+
+    front = Front()
+    handle = RemoteHandle(front, _Call(), 7, [1], "i32")
+    assert handle.numpy(rank=0).tolist() == handle.numpy().tolist() == [7]
+    with pytest.raises(ValueError, match="one shard"):
+        handle.numpy(rank=1)
+    handle.release()
+    assert front.released == 7
+
+
 def test_single_entry_generate_and_shorthand():
     archive = _single_entry_archive(name="forward")
     front = FakeFront({})

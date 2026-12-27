@@ -33,7 +33,7 @@ from typing import Callable, NamedTuple
 from . import _core
 from ._host import HostPools
 from .comm import find_library
-from .config import _UNSET, _to_json
+from .config import _UNSET, _Unset, _to_json
 from .engine import Engine, _to_numpy
 from .plan import (
     EngineEntry,
@@ -173,8 +173,9 @@ class RemoteHandle(Handle):
     def __del__(self) -> None:
         self.release()
 
-    def numpy(self):
+    def numpy(self, *, rank=0):
         """The data in this process (bf16 as f32)."""
+        self.on(rank)
         self._call.check()
         done = Future()
 
@@ -270,8 +271,9 @@ class ServedProgram:
 
 
 def serve(run: Callable, *, checkpoint=None, devices: list[int] | None = None, transfer_memory: int = 256 << 20,
-          body_memory: int = 1 << 30, host: str = _UNSET, port: int = _UNSET, served_model_name: str | None = _UNSET,
-          sampling_defaults: dict = _UNSET, max_pending: int = _UNSET, timeout: float = _UNSET, **parts) -> int:
+          body_memory: int = 1 << 30, host: str | _Unset = _UNSET, port: int | _Unset = _UNSET,
+          served_model_name: str | None | _Unset = _UNSET, sampling_defaults: dict | _Unset = _UNSET,
+          max_pending: int | _Unset = _UNSET, timeout: float | _Unset = _UNSET, **parts) -> int:
     """Serve an OpenAI-compatible HTTP API with a program, until Ctrl-C / SIGTERM. Returns 0, or 1 if a
     part of the program failed.
 

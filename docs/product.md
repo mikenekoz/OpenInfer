@@ -56,7 +56,7 @@ oi.serve(run, lm=lm)
 
 ### 3.2 复杂模型可以有多个入口
 
-考虑一种非对称计算。第一部分读完整段输入，第二部分只看末尾一段，后续每一步都要运行两部分。下面省略用户自己的层实现和权重声明，`H` 是隐藏维度。
+考虑一种非对称计算。第一部分读完整段输入，第二部分只看末尾一段，后续每一步都要运行两部分。下面省略用户自己的层实现和权重声明，`cfg.hidden` 是隐藏维度。
 
 ```python
 import openinfer as oi
@@ -65,6 +65,7 @@ mix = oi.op("kernel/mix.cu")
 
 class Model(oi.Module):
     def __init__(self, cfg):
+        self.cfg = cfg
         self.backbone = Backbone(cfg, mix)
         self.refiner = Refiner(cfg)
         self.head = SamplingHead(cfg)
@@ -73,8 +74,8 @@ class Model(oi.Module):
     def read(self, step):
         return self.backbone(step)
 
-    @oi.entry(positions="reuse")
-    def refine(self, step, hidden: oi.Input([oi.T, H], oi.bf16)):
+    @oi.entry(reuse=lambda m: oi.Input([oi.T, m.cfg.hidden], oi.bf16))
+    def refine(self, step, hidden):
         x = self.refiner(step, hidden)
         return self.head(step, x)
 
@@ -201,7 +202,7 @@ oi.serve(run, lm=lm, devices=[0, 1, 2, 3])
 
 `@oi.entry` 的 `chunkable` 决定输入能否分块，`prefix_cache` 决定前缀能否跨请求复用。默认允许 `scan` 共享，整段调用默认私有。用户可用 `@oi.entry(prefix_cache=True)` 让整段调用只处理未命中的部分，也可以用 `@oi.entry(chunkable=True, prefix_cache=False)` 让分块计算保持私有。
 
-上例中的 `refine` 如需改写已有的分页缓存，可声明 `@oi.entry(positions="reuse", rewrite_kv=True)`。框架提前为可能改写的页分配私有空间，算子通过 `step.paged(group).write_slots` 写入原位置，序列长度保持不变。
+上例中的 `refine` 如需改写已有的分页缓存，可在 `@oi.entry` 中加上 `rewrite_kv=True`。框架提前为可能改写的页分配私有空间，算子通过 `step.paged(group).write_slots` 写入原位置，序列长度保持不变。
 
 同一请求在入口之间切换时，由运行时统一管理资源。取消后停止提交后续计算，已提交的工作安全结束后再回收。被抢占后若丢失了仍要读取的中间结果，恢复过程必须把它补齐。
 
@@ -210,7 +211,7 @@ oi.serve(run, lm=lm, devices=[0, 1, 2, 3])
 - 保留 `Stage` 作为无状态、单次执行的简便入口。`Engine` 支持共享参数和状态的多张命名图。两者共用计划和资源管理机制。
 - 先支持固定 rank 拓扑内的多入口执行、模块放置、跨 rank 值传递和副本调度。不同 rank 组之间迁移可写状态、改变并行切分时重排状态，单独设计。
 - 用普通单入口模型、需要尾段重放的多入口模型、只有循环状态的模型和按帧组编码的视频模型验证接口。框架核心不得出现特定模型名或针对入口名字的分支。
-- 每个复用位置的入口接收一个带原始位置的张量，声明为 `oi.Input([oi.T, ...], dtype)`。一个输出可以被多次切片、消费。每个请求保留的总行数上限为 `max_tokens`，同一输出的重叠范围只计一次。
+- 每个复用位置的入口接收一个带原始位置的张量。`reuse` 接受 `oi.Input([oi.T, ...], dtype)` 或接收模型实例并返回该规格的函数。入口方法无需参数注解。一个输出可以被多次切片、消费。每个请求保留的总行数上限为 `max_tokens`，同一输出的重叠范围只计一次。
 - 入口表、权重和每个 rank 的显存预算在初始化时确定。每次请求选择一个副本，执行一条有状态的生成路径。
 
 实现细节见[架构](design.md)、[程序与 Stage](stages.md)和[实施与验证](plan.md)。

@@ -368,7 +368,7 @@ class _Call:
         self.types = dict(op.types)
         self.lengths = {k: v for k, v in attrs.items() if isinstance(v, int) and not isinstance(v, bool)}
         self.said = {k: k for k in self.lengths}  # which argument a length is from
-        self.any = None  # what `...` stands for, and where
+        self.ellipsis: list  # bound by the first input with `...`
         self.later: list = []
 
     def fail(self, a: Arg, t, why: str):
@@ -385,10 +385,10 @@ class _Call:
             if some < 0:
                 self.fail(a, t, "it has too few dimensions")
             these = shape[at: at + some]
-            if self.any is None:
-                self.any = (these, a.text)
-            elif len(self.any[0]) != some or not all(map(_dim.same, self.any[0], these)):
-                self.fail(a, t, f"... is [{', '.join(map(str, self.any[0]))}] in `{self.any[1]}`")
+            if "..." not in self.said:
+                self.ellipsis, self.said["..."] = these, a.text
+            elif len(self.ellipsis) != some or not all(map(_dim.same, self.ellipsis, these)):
+                self.fail(a, t, f"... is [{', '.join(map(str, self.ellipsis))}] in `{self.said['...']}`")
             shape[at: at + some], dims[at: at + 1] = [], []
         if len(shape) != len(dims):
             self.fail(a, t, f"it must have {len(a.dims)} dimension{'s' * (len(a.dims) != 1)}")
@@ -424,7 +424,7 @@ class _Call:
         out = []
         for e in a.dims:
             if e == "...":
-                out += self.any[0]
+                out += self.ellipsis
                 continue
             try:
                 out.append(_value(e, self.lengths))

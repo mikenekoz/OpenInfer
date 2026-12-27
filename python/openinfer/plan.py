@@ -18,12 +18,12 @@ import operator
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
-from .shards import PerRank, position, stage_inputs
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from . import _core
 from .engine import _host_tensor, _numpy
 from .graph import Input
+from .shards import PerRank, position, stage_inputs
 from .stage import Handle, Placement
 
 _FLOAT_DTYPES = frozenset({"f32", "f16", "bf16"})
@@ -166,9 +166,12 @@ class EntrySpec:
     args: tuple[EntryArgSpec, ...]
     has_next_ids: bool
     next_ids_dtype: str | None
-    has_output: bool
     output_rest: tuple[int, ...] | None
     output_dtype: str | None
+
+    @property
+    def has_output(self) -> bool:
+        return self.output_rest is not None
 
 
 @dataclass(frozen=True)
@@ -240,14 +243,12 @@ class EngineSpec:
             has_next_ids = "oi.next_ids" in outputs
             next_ids_dtype = by_id[outputs["oi.next_ids"]]["dtype"] if has_next_ids else None
 
-            has_output = False
             output_rest: tuple[int, ...] | None = None
             output_dtype: str | None = None
             if "output" in outputs:
                 out_t = by_id[outputs["output"]]
                 out_shape = out_t["shape"]
                 if out_shape and out_shape[0] == "T" and all(isinstance(d, int) and d > 0 for d in out_shape[1:]):
-                    has_output = True
                     output_rest = tuple(out_shape[1:])
                     output_dtype = out_t["dtype"]
 
@@ -260,7 +261,6 @@ class EngineSpec:
                 args=tuple(arg_specs),
                 has_next_ids=has_next_ids,
                 next_ids_dtype=next_ids_dtype,
-                has_output=has_output,
                 output_rest=output_rest,
                 output_dtype=output_dtype,
             )
@@ -552,9 +552,8 @@ class EngineRef(PlanValue):
         self._pos_start = pos_start
         self._pos_end = pos_end
         self._is_slice = is_slice
-        self._has_output = entry.has_output
         self._has_next_ids = entry.has_next_ids and not is_slice
-        if entry.has_output:
+        if entry.output_rest is not None:
             self.shape: tuple[int, ...] = (pos_end - pos_start, *entry.output_rest)
             self.dtype: str | None = entry.output_dtype
         else:
@@ -568,16 +567,15 @@ class EngineRef(PlanValue):
         return (self._pos_start, self._pos_end)
 
     def __len__(self) -> int:
-        if not self._has_output:
+        if not self._entry.has_output:
             raise TypeError(f"result of {self._source} has no per-token tensor output")
         return self._pos_end - self._pos_start
 
     def __getitem__(self, rows: slice) -> "EngineRef":
-        if not self._has_output:
-            raise TypeError(f"result of {self._source} has no per-token tensor output to slice")
+        length = len(self)
         if not isinstance(rows, slice) or rows.step not in (None, 1):
             raise TypeError("an engine output can be cut into consecutive rows: h[start:stop]")
-        s, e, _ = rows.indices(len(self))
+        s, e, _ = rows.indices(length)
         e = max(e, s)
         return EngineRef(
             self._plan,
@@ -742,6 +740,9 @@ def generate(entry: EngineEntry, tokens, **inputs) -> Generation:
 # Internal recorded operations
 
 
+_ArraySpec = tuple[tuple[int, ...], str]  # shape, dtype
+
+
 @dataclass
 class _HostOp:
     id: int
@@ -749,13 +750,12 @@ class _HostOp:
     args: tuple
     kwargs: dict
     deps: tuple[int, ...]
-    out_mode: str  # "none" | "single" | "dict"
-    outputs: dict[str | None, tuple[tuple[int, ...], str]] | None
+    outputs: _ArraySpec | dict[str, _ArraySpec] | None
 
 
 @dataclass(frozen=True)
 class _StageArg:
-    kind: str  # "literal" | "host_ref" | "stage_ref"
+    kind: Literal["literal", "host_ref", "stage_ref"]
     dtype: str
     value: Any  # numpy array, HostRef, or StageRef
 
@@ -766,7 +766,7 @@ class _StageOp:
     spec: StageSpec
     args: dict[tuple[int, str], _StageArg]
     deps: tuple[int, ...]
-    outputs: dict[str, tuple[tuple[int, ...], str]]
+    outputs: dict[str, _ArraySpec]
 
 
 @dataclass
@@ -786,7 +786,7 @@ class _EngineOp:
 
 @dataclass(frozen=True)
 class _EngineInput:
-    kind: str  # "literal" | "host_ref" | "placements"
+    kind: Literal["literal", "host_ref", "placements"]
     dtype: str
     value: Any  # numpy array, HostRef, or tuple[PlanPlacement, ...]
 
@@ -825,16 +825,15 @@ class RequestPlan:
         if spec.out is None:
             with self._lock:
                 op_id = len(self._ops)
-                self._ops.append(_HostOp(op_id, spec, args, kwargs, tuple(deps), "none", None))
+                self._ops.append(_HostOp(op_id, spec, args, kwargs, tuple(deps), None))
             return OpaqueHostRef(self, op_id, spec.name)
 
         declared = spec.out(*args, **kwargs)
         if isinstance(declared, Input):
             shape, dtype = _check_concrete_input(spec.name, None, declared)
-            outputs: dict[str | None, tuple[tuple[int, ...], str]] = {None: (shape, dtype)}
             with self._lock:
                 op_id = len(self._ops)
-                self._ops.append(_HostOp(op_id, spec, args, kwargs, tuple(deps), "single", outputs))
+                self._ops.append(_HostOp(op_id, spec, args, kwargs, tuple(deps), (shape, dtype)))
             return HostRef(self, op_id, spec.name, None, shape, dtype)
 
         if isinstance(declared, dict):
@@ -849,11 +848,10 @@ class RequestPlan:
                 outputs[key] = _check_concrete_input(spec.name, key, item)
             with self._lock:
                 op_id = len(self._ops)
-                self._ops.append(_HostOp(op_id, spec, args, kwargs, tuple(deps), "dict", outputs))
+                self._ops.append(_HostOp(op_id, spec, args, kwargs, tuple(deps), outputs))
             return {
                 key: HostRef(self, op_id, spec.name, key, shape, dtype)
                 for key, (shape, dtype) in outputs.items()
-                if key is not None
             }
 
         raise TypeError(
@@ -1096,7 +1094,7 @@ class RequestPlan:
                 src_ref = op.source_ref
                 if src_ref is None or src_ref._plan is not self or src_ref._engine is not engine:
                     raise ValueError(f"{what}: invalid reuse source reference")
-                if not src_op.entry.has_output or not src_ref._has_output:
+                if not src_op.entry.has_output or not src_ref._entry.has_output:
                     raise ValueError(
                         f"{what}: source entry {src_op.entry.name!r} does not produce an intermediate tensor 'output'"
                     )
@@ -1190,7 +1188,7 @@ class RequestPlan:
         )
 
 
-def _check_concrete_input(host_name: str, key: str | None, spec: Input) -> tuple[tuple[int, ...], str]:
+def _check_concrete_input(host_name: str, key: str | None, spec: Input) -> _ArraySpec:
     where = f"host function {host_name!r}" if key is None else f"host function {host_name!r} output {key!r}"
     dims: list[int] = []
     for d in spec.shape:
@@ -1546,13 +1544,7 @@ class ValidatedPlan:
             keep: list[Any] = []
             seen_keep: set[int] = set()
             for (pos, name), inp in self.inputs.items():
-                dst, key = (given_inputs.setdefault(name, {}), pos) if len(self.engine.consumers) > 1 else (given_inputs, name)
-                if inp.kind == "literal":
-                    dst[key] = _host_tensor(name, inp.value, inp.dtype)
-                elif inp.kind == "host_ref":
-                    arr = _extract_host_ref(inp.value, host_results)
-                    dst[key] = _host_tensor(name, arr, inp.dtype)
-                elif inp.kind == "placements":
+                if inp.kind == "placements":
                     rows_wire: list[tuple[int, int, int, int]] = []
                     for p in inp.value:
                         handle = stage_handles[p.ref._op_id][p.ref._output_name].on(p.ref._selected)
@@ -1561,7 +1553,14 @@ class ValidatedPlan:
                             keep.append(handle)
                         for token, row, length in p.runs:
                             rows_wire.append((handle._value, token, row, length))
-                    dst[key] = rows_wire
+                    packed = rows_wire
+                else:
+                    arr = _extract_host_ref(inp.value, host_results) if inp.kind == "host_ref" else inp.value
+                    packed = _host_tensor(name, arr, inp.dtype)
+                if len(self.engine.consumers) > 1:
+                    given_inputs.setdefault(name, {})[pos] = packed
+                else:
+                    given_inputs[name] = packed
             host_results.clear()
             return self.engine.part, self.tokens, given_inputs, keep, self.plan_json
         except BaseException:
@@ -1623,15 +1622,15 @@ def _validate_host_array(host_name: str, key: str | None, value, expected_shape:
 
 
 def _validate_host_result(op: _HostOp, result):
-    if op.out_mode == "none":
+    if op.outputs is None:
         return result
-    if op.out_mode == "single":
-        shape, dtype = op.outputs[None]
+    if isinstance(op.outputs, tuple):
+        shape, dtype = op.outputs
         return _validate_host_array(op.spec.name, None, result, shape, dtype)
     if not isinstance(result, dict):
         raise ValueError(f"host function {op.spec.name!r}: expected dict of arrays, got {type(result).__name__}")
-    expected_keys = {k for k in op.outputs if k is not None}
-    actual_keys = set(result.keys())
+    expected_keys = op.outputs.keys()
+    actual_keys = result.keys()
     if missing := sorted(expected_keys - actual_keys):
         raise ValueError(f"host function {op.spec.name!r}: missing declared output(s) {missing}")
     if extra := sorted(actual_keys - expected_keys):
@@ -1639,11 +1638,12 @@ def _validate_host_result(op: _HostOp, result):
     return {
         key: _validate_host_array(op.spec.name, key, result[key], shape, dtype)
         for key, (shape, dtype) in op.outputs.items()
-        if key is not None
     }
 
 
-def _build_stage_arrays(op: _StageOp, host_results: dict[int, Any], stage_handles: dict[int, dict[str, Any]]) -> dict:
+def _build_stage_arrays(
+    op: _StageOp, host_results: dict[int, Any], stage_handles: dict[int, dict[str, Any]]
+) -> list[dict[str, tuple[str, list[int], bytes] | tuple[int, int, int]]]:
     shards = [{} for _ in range(len(op.spec.consumers) or 1)]
     for (pos, name), arg in op.args.items():
         arrays = shards[pos]

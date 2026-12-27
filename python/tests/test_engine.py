@@ -409,8 +409,8 @@ def test_prefix_writes_are_checked_per_entry_at_build_time(empty_checkpoint):
                 store(step.token_ids, table, out=[self.cache.k])
             return step.token_ids
 
-        @oi.entry(positions="reuse", rewrite_kv=True)
-        def refine(self, step, x: oi.Input([oi.T], oi.i32)):
+        @oi.entry(reuse=oi.Input([oi.T], oi.i32), rewrite_kv=True)
+        def refine(self, step, x):
             return {"oi.next_ids": step.seq_lens, "slots": step.paged(kv).write_slots, "x": x}
 
         @oi.entry
@@ -472,8 +472,8 @@ def test_three_entries_with_hidden_edge_and_reload(empty_checkpoint, tmp_path):
         def read(self, step):
             return step.input("x", [oi.T, 2], oi.i32)
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, hidden: oi.Input([oi.T, 2], oi.i32)):
+        @oi.entry(reuse=oi.Input([oi.T, 2], oi.i32))
+        def refine(self, step, hidden):
             return {"oi.next_ids": step.seq_lens, "hidden": hidden, "pos": step.positions}
 
         @oi.entry
@@ -532,8 +532,8 @@ def test_reuse_initializes_private_state_without_a_checkpoint(empty_checkpoint):
         def read(self, step):
             return step.token_ids
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, x: oi.Input([oi.T], oi.i32)):
+        @oi.entry(reuse=oi.Input([oi.T], oi.i32))
+        def refine(self, step, x):
             slots = step.state(state)
             return {"oi.next_ids": step.seq_lens, "x": x, "before": slots.in_slots, "after": slots.out_slots}
 

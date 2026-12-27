@@ -818,8 +818,8 @@ def test_entry_decorator_and_multi_entry_tracing():
         def read(self, step):
             return self.backbone(step, embedding(step.token_ids, self.embed))
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, hidden: oi.Input([oi.T, 64], oi.bf16)):
+        @oi.entry(reuse=oi.Input([oi.T, 64], oi.bf16))
+        def refine(self, step, hidden):
             return {"oi.next_ids": argmax(self.refiner(step, hidden))}
 
         @oi.entry
@@ -854,7 +854,7 @@ def test_entry_decorator_and_multi_entry_tracing():
     assert entries[1].graph.params["refiner.norm.weight"] is entries[2].graph.params["refiner.norm.weight"]
     assert all("unused" not in e.graph.params for e in entries)
 
-    # `read` exports its single returned tensor as "output"; `refine` lowers `hidden` via step.input.
+    # `read` exports its single returned tensor as "output". `refine` consumes it as "hidden".
     assert list(entries[0].graph.data["outputs"]) == ["output"]
     assert entries[0].graph.shapes(T=5)[entries[0].graph.data["outputs"]["output"]] == [5, 64]
     hidden_input = next(t for t in entries[1].graph.data["tensors"] if t.get("name") == "hidden")
@@ -887,15 +887,127 @@ def test_entry_decorator_and_multi_entry_tracing():
     ]
 
 
-def test_entry_errors_and_no_prefill():
+def test_reuse_is_resolved_per_trace_on_the_model_instance():
     from openinfer.graph import trace_entries
 
-    with pytest.raises(TypeError, match="chunkable must be a bool"):
-        oi.entry(chunkable=1)
-    with pytest.raises(ValueError, match="positions must be 'append' or 'reuse'"):
-        oi.entry(positions="jump")
-    with pytest.raises(TypeError, match="entry expects a method"):
-        oi.entry(123)
+    calls = []
+
+    def hidden_spec(model):
+        calls.append(model)
+        return oi.Input([oi.T, model.width], oi.bf16)
+
+    class Model(oi.Module):
+        def __init__(self, width):
+            self.width = width
+
+        @oi.entry(reuse=hidden_spec)
+        def forward(self, step: "oi.Step", features: "oi.Tensor"):
+            return features
+
+        @oi.entry
+        def advance(self, step):
+            return self.forward(step, step.input("x", [oi.T, self.width], oi.bf16))
+
+    inputs = oi.StepInputs(max_blocks=0)
+    for width in (8, 16):
+        m = Model(width)
+        calls.clear()
+        reuse, advance = trace_entries(m, inputs)
+        assert calls == [m]
+        assert reuse.args == ("features",)
+        assert reuse.graph.shapes(T=3)[reuse.graph.data["outputs"]["output"]] == [3, width]
+        assert advance.args == ()
+        assert advance.graph.shapes(T=3)[advance.graph.data["outputs"]["output"]] == [3, width]
+        assert oi.trace(m.forward, inputs).data == oi.trace(m, inputs).data == reuse.graph.data
+        assert calls == [m, m, m]
+
+
+def test_entry_never_evaluates_string_annotations():
+    def refine(self, step, hidden):
+        return hidden
+
+    refine.__annotations__["hidden"] = "pytest.fail('evaluated a parameter annotation')"
+
+    class Model(oi.Module):
+        run = oi.entry(reuse=oi.Input([oi.T], oi.i32))(refine)
+
+    graph = oi.trace(Model().run, oi.StepInputs(max_blocks=0))
+    assert graph.shapes(T=2)[graph.data["outputs"]["output"]] == [2]
+
+
+def test_step_trace_leaves_plain_forward_arguments_to_python():
+    class Plain(oi.Module):
+        def forward(self, step, scale=1, *args, **kwargs):
+            return step.token_ids
+
+    model = Plain()
+    inputs = oi.StepInputs(max_blocks=0)
+    assert oi.trace(model, inputs).data == oi.trace(model.forward, inputs).data
+
+
+@pytest.mark.parametrize("method, reuse", [
+    (lambda self: None, None),
+    (lambda self, step, *args: None, None),
+    (lambda self, step, hidden: None, None),
+    (lambda self, step: None, oi.Input([oi.T], oi.f32)),
+    (lambda self, step, *, hidden: None, oi.Input([oi.T], oi.f32)),
+    (lambda self, step, hidden=None: None, oi.Input([oi.T], oi.f32)),
+    (lambda self, step, a, b: None, oi.Input([oi.T], oi.f32)),
+])
+def test_entry_signature_checked_at_decoration(method, reuse):
+    with pytest.raises(TypeError, match="required positional arguments"):
+        oi.entry(reuse=reuse)(method)
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"chunkable": 1}, "chunkable must be a bool"),
+    ({"fn": 123}, "entry expects a method"),
+    ({"positions": "reuse"}, "unexpected keyword argument 'positions'"),
+    ({"reuse": True}, "reuse must provide an oi.Input"),
+])
+def test_invalid_entry_options(kwargs, message):
+    with pytest.raises(TypeError, match=message):
+        oi.entry(**kwargs)
+
+
+def test_reuse_errors():
+    from openinfer.graph import trace_entries
+
+    with pytest.raises(ValueError, match="rewrite_kv requires reuse"):
+        oi.entry(rewrite_kv=True)
+    with pytest.raises(ValueError, match="prefix_cache"):
+        oi.entry(reuse=oi.Input([oi.T], oi.f32), prefix_cache=False)
+
+    for shape in ([oi.B, 8], [8, oi.T], [8], [oi.T, 0], [oi.T, oi.B]):
+        with pytest.raises(ValueError, match=r"must have shape \[oi\.T"):
+            oi.entry(reuse=oi.Input(shape, oi.f32))
+
+    class Dynamic(oi.Module):
+        def __init__(self, spec):
+            self.spec = spec
+
+        @oi.entry(reuse=lambda m: m.spec)
+        def refine(self, step, hidden):
+            return hidden
+
+    inputs = oi.StepInputs(max_blocks=0)
+    with pytest.raises(TypeError, match="refine.*oi.Input"):
+        oi.trace(Dynamic(None).refine, inputs)
+    with pytest.raises(ValueError, match=r"refine.*must have shape \[oi\.T"):
+        trace_entries(Dynamic(oi.Input([oi.B], oi.f32)), inputs)
+
+    class Unbound(oi.Module):
+        @staticmethod
+        @oi.entry
+        def read(self, step):
+            return step.token_ids
+
+    with pytest.raises(TypeError, match="bound to the model"):
+        trace_entries(Unbound(), inputs)
+
+
+def test_entry_errors_and_no_prefill():
+    from openinfer.graph import trace_entries
 
     class NoEntries(oi.Module):
         def forward(self, step):
@@ -916,54 +1028,9 @@ def test_entry_errors_and_no_prefill():
         with pytest.raises(error, match=match):
             trace_entries(cls(), oi.StepInputs(max_blocks=0))
 
-    class NoStep(oi.Module):
-        @oi.entry
-        def bad(self):
-            return None
-
-    class VarArgs(oi.Module):
-        @oi.entry
-        def bad(self, step, *more):
-            return step.seq_lens
-
-    class KwOnly(oi.Module):
-        @oi.entry
-        def bad(self, step, *, hidden: oi.Input([oi.T, 8], oi.f32)):
-            return hidden
-
-    class FirstIsInput(oi.Module):
-        @oi.entry
-        def bad(self, hidden: oi.Input([oi.T, 8], oi.f32)):
-            return hidden
-
-    class UnannotatedArg(oi.Module):
-        @oi.entry
-        def bad(self, step, hidden):
-            return hidden
-
-    class WrongAnnotation(oi.Module):
-        @oi.entry
-        def bad(self, step, hidden: int):
-            return step.seq_lens
-
-    check_bad(NoStep, TypeError, "must take")
-    check_bad(VarArgs, TypeError, "positional arguments only")
-    check_bad(KwOnly, TypeError, "positional arguments only")
-    check_bad(FirstIsInput, TypeError, "receives oi.Step")
-    check_bad(UnannotatedArg, TypeError, "must be annotated with oi.Input")
-    check_bad(WrongAnnotation, TypeError, "must be annotated with oi.Input")
-
-    for bad_shape in ([oi.B, 8], [8, oi.T], [8], [oi.T, 0], [oi.T, oi.B]):
-        class BadShape(oi.Module):
-            @oi.entry
-            def bad(self, step, hidden: oi.Input(bad_shape, oi.f32)):
-                return hidden
-
-        check_bad(BadShape, ValueError, r"must have shape \[oi\.T")
-
     class DuplicateOwnAndArg(oi.Module):
-        @oi.entry
-        def bad(self, step, hidden: oi.Input([oi.T, 8], oi.f32)):
+        @oi.entry(reuse=oi.Input([oi.T, 8], oi.f32))
+        def bad(self, step, hidden):
             return step.input("hidden", [oi.T, 8], oi.f32)
 
     check_bad(DuplicateOwnAndArg, ValueError, "already declared as an argument of entry 'bad'")
@@ -973,8 +1040,8 @@ def test_entry_errors_and_no_prefill():
         def read(self, step):
             return step.input("hidden", [oi.T, 8], oi.f32)
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, hidden: oi.Input([oi.T, 8], oi.f32)):
+        @oi.entry(reuse=oi.Input([oi.T, 8], oi.f32))
+        def refine(self, step, hidden):
             return {"oi.next_ids": step.seq_lens, "h": hidden}
 
     check_bad(CrossEntryClash, ValueError, "cannot be both an entry argument .* and a request step.input")

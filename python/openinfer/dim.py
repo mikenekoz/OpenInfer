@@ -78,7 +78,7 @@ class Dim:
         return f"Dim({self})"
 
 
-DimLike = "int | Dim"
+DimLike = int | Dim
 
 T = Dim("sym", ("T",))
 B = Dim("sym", ("B",))

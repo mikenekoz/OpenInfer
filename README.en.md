@@ -237,8 +237,8 @@ class Model(oi.Module):
     def read(self, step):
         return self.backbone(step)
 
-    @oi.entry(positions="reuse")
-    def refine(self, step, hidden: oi.Input([oi.T, H], oi.bf16)):
+    @oi.entry(reuse=oi.Input([oi.T, H], oi.bf16))
+    def refine(self, step, hidden):
         return self.head(step, self.refiner(step, hidden))
 
     @oi.entry
@@ -256,13 +256,17 @@ oi.serve(run, lm=lm)
 
 You choose the names and call order. OpenInfer records and validates the entire request before execution. Here `scan` reads all tokens and retains at most the last 128 rows. The second call reuses their original positions and produces the first token. If that token ends generation, the loop body never runs. Each position-reusing entry takes one `[T, ...]` tensor. The total retained rows per request must fit in `max_tokens`. Overlapping slices of the same result count once.
 
+`reuse` describes the tensor passed after `step`. OpenInfer reads its name (`hidden` here) from the method signature. Type annotations are optional. If the hidden dimension depends on the model instance, use `@oi.entry(reuse=lambda m: oi.Input([oi.T, m.cfg.hidden], oi.bf16))`. OpenInfer calls the function once with the current model each time it traces that entry.
+
+To migrate an existing model, remove the decorator's `positions` argument and move `oi.Input(...)` from the parameter annotation to `reuse=`. Existing archives still load without changes.
+
 ### Cache policy per entry
 
 `oi.generate` uses `scan` for entries marked `chunkable=True` and a single call otherwise. By default, scans can share prefixes across requests and whole calls use private caches. Override this on the entry.
 
 - `@oi.entry(prefix_cache=True)` lets a whole call skip a cached prefix. For a ten-token input with eight cached tokens, the entry runs once on positions 8 and 9. The full input must still fit in `max_tokens`. Use this only if later tokens cannot affect earlier results, the entry can resume at a suffix, and it writes every required cache group.
 - `@oi.entry(chunkable=True, prefix_cache=False)` lets chunks reuse state within the same request and keeps that state private.
-- `@oi.entry(positions="reuse", rewrite_kv=True)` lets `refine` update the selected positions through `step.paged(kv).write_slots` without advancing the sequence. The runtime keeps pages private starting with the first page to be modified. Without `rewrite_kv`, the write slots are `-1`.
+- `@oi.entry(reuse=oi.Input([oi.T, H], oi.bf16), rewrite_kv=True)` lets `refine` update the selected positions through `step.paged(kv).write_slots` without advancing the sequence. The runtime keeps pages private starting with the first page to be modified. Without `rewrite_kv`, the write slots are `-1`.
 
 Each entry declares its own page writes. A kernel may use `write_slots` or address pages through `block_table` and declare the cache outputs with `out=[...]`. Reading the block table alone does not publish a prefix.
 

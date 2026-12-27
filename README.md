@@ -237,8 +237,8 @@ class Model(oi.Module):
     def read(self, step):
         return self.backbone(step)
 
-    @oi.entry(positions="reuse")
-    def refine(self, step, hidden: oi.Input([oi.T, H], oi.bf16)):
+    @oi.entry(reuse=oi.Input([oi.T, H], oi.bf16))
+    def refine(self, step, hidden):
         return self.head(step, self.refiner(step, hidden))
 
     @oi.entry
@@ -256,13 +256,17 @@ oi.serve(run, lm=lm)
 
 用户定义入口名和调用顺序。框架先记录并校验整个请求，再执行。这里 `scan` 读完整段输入，框架只保留末尾至多 128 行。第二次调用沿用这些行的原位置，产生首个 token。若已满足停止条件，`loop` 不会再执行。每个复用位置的入口接收一个 `[T, ...]` 张量，每个请求所需的保留行数之和不能超过 `max_tokens`，重叠区间只算一次。
 
+上例用 `reuse` 声明 `hidden` 的形状和数据类型。框架从方法签名读取 `step` 后唯一的参数名，无需类型注解。若隐藏维度取决于模型配置，可写成 `@oi.entry(reuse=lambda m: oi.Input([oi.T, m.cfg.hidden], oi.bf16))`。框架每次追踪该入口时调用一次这个函数，传入当前模型实例。
+
+迁移旧模型时，删除装饰器的 `positions` 参数，把原来写在参数注解里的 `oi.Input(...)` 移到 `reuse=`。已有归档可以直接加载。
+
 ### 入口的缓存策略
 
 `oi.generate` 对声明了 `chunkable=True` 的入口使用 `scan`，其余入口整段调用。默认情况下，`scan` 允许跨请求复用前缀，整段调用使用私有缓存。可以在入口上单独指定缓存行为。
 
 - `@oi.entry(prefix_cache=True)` 让整段调用也能跳过已缓存的前缀。比如输入有 10 个 token，命中前 8 个时，入口只执行一次，处理位置 8、9。完整输入仍须放得进 `max_tokens`。只有前缀计算与后续 token 无关、入口能从中间接着算并写全所需缓存时，才能这样声明。
 - `@oi.entry(chunkable=True, prefix_cache=False)` 允许分块，同一请求的各块继续使用自己的缓存。其他请求不会复用它。
-- `@oi.entry(positions="reuse", rewrite_kv=True)` 让上例中的 `refine` 通过 `step.paged(kv).write_slots` 原位更新所选位置，序列长度不变。框架从首次改写所在的页开始为请求保留私有页。省略 `rewrite_kv` 时写槽为 `-1`。
+- `@oi.entry(reuse=oi.Input([oi.T, H], oi.bf16), rewrite_kv=True)` 让上例中的 `refine` 通过 `step.paged(kv).write_slots` 原位更新所选位置，序列长度不变。框架从首次改写所在的页开始为请求保留私有页。省略 `rewrite_kv` 时写槽为 `-1`。
 
 每个入口独立声明分页写入。算子可以使用 `write_slots`，也可以通过 `block_table` 寻址并用 `out=[...]` 声明写入的缓存。仅读取块表不会发布前缀。
 

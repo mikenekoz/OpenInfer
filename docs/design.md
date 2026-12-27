@@ -27,7 +27,9 @@
 
 ## 缓存和状态
 
-用户在 `@oi.entry` 上分别声明分块能力和缓存策略。`positions="append"` 的入口默认在 `scan` 时允许共享前缀，在整段 `call` 时使用私有缓存。`prefix_cache=False` 关闭跨请求的读取和发布。`prefix_cache=True` 表示入口可以跳过已缓存的前缀，后续输入不会影响此前的计算，且入口会写入全部必要缓存组。整段调用一次处理剩余输入，完整输入仍受 `max_tokens` 限制。
+用户在 `@oi.entry` 上声明分块能力、位置复用和缓存策略。追踪时，框架把 `reuse` 声明的中间张量写入图，并将参数名写入归档的 `args`。有中间参数的入口归档为 `positions="reuse"`，其余归档为 `positions="append"`。
+
+`positions="append"` 的入口默认在 `scan` 时允许共享前缀，在整段 `call` 时使用私有缓存。`prefix_cache=False` 关闭跨请求的读取和发布。`prefix_cache=True` 表示入口可以跳过已缓存的前缀，后续输入不会影响此前的计算，且入口会写入全部必要缓存组。整段调用一次处理剩余输入，完整输入仍受 `max_tokens` 限制。
 
 解析模型时，框架按入口分别检查分页组的 `write_slots` 和算子声明的缓存输出。仅读取 `block_table` 不代表写入。显式开启共享的入口缺少必要的分页写入时，构建 Engine 就会报错。对共享定长状态，使用 `out_slots` 更新当前状态、但没有 `ckpt_slots` 保存检查点的采样入口只能用于 `loop`。框架从图中推导这一限制并记录在归档中，Python 和 Rust 在执行前都会检查调用方式。
 

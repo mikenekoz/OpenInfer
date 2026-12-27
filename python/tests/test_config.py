@@ -37,6 +37,8 @@ def test_nodes(tmp_path):
         "component": "tiered", "path": str(tmp_path), "limit": None, "shares": [1, 0.5],
         "tiers": [{"component": "none"}, {"component": "disk", "depth": 4}], "keep": {"spacing": 8}}
     # only what is given: the defaults are Rust's
+    assert oi.KVManager().to_dict() == {"component": "kv_manager"}
+    assert oi.KVManager(state_units=None).to_dict() == {"component": "kv_manager", "state_units": None}
     assert oi.KVManager(index=oi.HashIndex()).to_dict() == {"component": "kv_manager", "index": {"component": "hash"}}
     assert oi.Serial(buckets=None).to_dict() == {"component": "serial", "buckets": None}
     assert repr(oi.KVManager(state_units=4, index=oi.Component("radix", fanout=2))) == (
@@ -132,8 +134,8 @@ def test_save_and_load(describe, tmp_path):
         def read(self, step):
             return step.token_ids
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, hidden: oi.Input([oi.T], oi.i32)):
+        @oi.entry(reuse=oi.Input([oi.T], oi.i32))
+        def refine(self, step, hidden):
             return {"oi.next_ids": step.seq_lens, "h": hidden}
 
         @oi.entry

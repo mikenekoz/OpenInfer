@@ -23,3 +23,7 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
+
+[tool.ty.environment]
+# Match the module search paths used by the standalone Qwen and Ring Attention scripts.
+extra-paths = ["examples/comm", "examples/qwen3_5"]

@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import io
 import math
-from typing import Any, Callable, Iterable, Iterator, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, NamedTuple
 
 from .engine import _numpy
 from .program import HostFunction, Medium, host
+
+if TYPE_CHECKING:
+    import numpy
 
 # 8K video has 33 million
 MAX_PIXELS = 1 << 26

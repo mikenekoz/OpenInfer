@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from typing import Protocol
 
 from . import _core
 from .engine import Engine, LocalEngine, _check_ranks, _gpu_index, _host_tensor, _numpy, _to_numpy
@@ -231,6 +232,10 @@ class LocalStage:
         return dict(self._info)
 
 
+class _ProgramPart(Protocol):
+    def info(self) -> dict: ...
+
+
 class Program:
     """Stages and engines running on one GPU in this process, as attributes under the names given to
     `oi.start`. It stays on the thread that started it. They take turns: a step of an engine first
@@ -238,7 +243,7 @@ class Program:
 
     def __init__(self, device: int, parts: dict):
         self._rank = _core.Rank(device)
-        self._parts = {}
+        self._parts: dict[str, _ProgramPart] = {}
         try:
             for name, part in parts.items():
                 if isinstance(part, Stage):

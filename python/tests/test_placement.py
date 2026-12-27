@@ -305,8 +305,8 @@ def test_two_graphs(ops):
             with oi.scope(self.layers[1]):
                 return oi.broadcast(self.layers[1].with_cache(x, step))
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, hidden: oi.Input([oi.T, 8], F32)):
+        @oi.entry(reuse=oi.Input([oi.T, 8], F32))
+        def refine(self, step, hidden):
             # Exclusive cache on rank 1 not touched by `read` or `advance`.
             with oi.scope(self.layers[1]):
                 y = ops["keep"](ops["mul"](hidden, self.refiner_w), step.paged(kv).write_slots,

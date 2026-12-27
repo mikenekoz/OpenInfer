@@ -59,14 +59,15 @@ class _HostFuture(Future):
     def __init__(self):
         super().__init__()
         self._owner = threading.Lock()
-        self._pidfd = None
+        self._interrupt = None
         self.interrupted = False
 
     def cancel(self):
         with self._owner:
-            if self._pidfd is not None:
+            if self._interrupt is not None:
+                fd, send_signal = self._interrupt
                 with contextlib.suppress(ProcessLookupError):
-                    _pidfd_signal(self._pidfd, signal.SIGKILL)
+                    send_signal(fd, signal.SIGKILL)
                 self.interrupted = True
         return super().cancel()
 
@@ -76,14 +77,14 @@ class _HostFuture(Future):
                 return False
             if _pidfd_open and _pidfd_signal:
                 with contextlib.suppress(OSError):
-                    self._pidfd = _pidfd_open(pid)
+                    self._interrupt = _pidfd_open(pid), _pidfd_signal
             return True
 
     def detach(self):
         with self._owner:
-            if self._pidfd is not None:
-                os.close(self._pidfd)
-                self._pidfd = None
+            if self._interrupt is not None:
+                os.close(self._interrupt[0])
+                self._interrupt = None
 
 
 class HostPools:

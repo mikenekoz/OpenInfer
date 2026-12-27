@@ -37,6 +37,7 @@
 
 ## 3. 性能
 
+- [ ] **下一步支持 [ReplaySSM](https://arxiv.org/abs/2610.13778) 解码**。先在 Qwen3.5 的 Gated DeltaNet 上用短窗口缓存更新向量，定期写回完整状态。验证前缀恢复和抢占重算的正确性，比较不同并发下的解码速度和额外显存占用。
 - [x] **Gated DeltaNet 的分块并行 prefill**：每层每 token 从 5.0 降到 1.4 μs（RTX 5060 Ti），4B 上 1024 token 的 prefill 从 321 降到 234 ms，其中 63% 是已接近算力上限的矩阵乘法。
 - [x] **融合 `examples/qwen3_5` 的小算子**：每层两个大算子，矩阵乘法手写（`gemm.cuh`）。decode 16 行快 8%，prefill 1024 token 起快 2%。
 - [ ] **`gemm.cuh` 在 64 到 256 行、输出窄（2560 列）时**比 cuBLASLt 慢 15% 到 25%，整步慢 4% 到 5%。

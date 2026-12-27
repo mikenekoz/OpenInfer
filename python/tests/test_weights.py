@@ -147,8 +147,8 @@ def test_manifest_across_entries():
         def read(self, step):
             return self.mlp(embedding(step.token_ids, self.embed))
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, hidden: oi.Input([oi.T, 8], BF16)):
+        @oi.entry(reuse=oi.Input([oi.T, 8], BF16))
+        def refine(self, step, hidden):
             return add(hidden, self.refine_norm)
 
         @oi.entry

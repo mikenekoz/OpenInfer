@@ -132,8 +132,8 @@ def test_intermediate_step(empty_checkpoint):
         def read(self, step):
             return step.input("x", [oi.T, 2], oi.i32)
 
-        @oi.entry(positions="reuse")
-        def refine(self, step, hidden: oi.Input([oi.T, 2], oi.i32)):
+        @oi.entry(reuse=oi.Input([oi.T, 2], oi.i32))
+        def refine(self, step, hidden):
             return {"oi.next_ids": step.seq_lens, "hidden": hidden}
 
         @oi.entry
@@ -168,8 +168,8 @@ def test_rewrite_kv_uses_original_positions_on_all_ranks(empty_checkpoint):
         def banana(self, step):
             return step.paged(self.kv).write_slots
 
-        @oi.entry(positions="reuse", rewrite_kv=True)
-        def refine(self, step, original: oi.Input([oi.T], oi.i32)):
+        @oi.entry(reuse=oi.Input([oi.T], oi.i32), rewrite_kv=True)
+        def refine(self, step, original):
             pages = step.paged(self.kv)
             return {"oi.next_ids": step.seq_lens, "original": original, "slots": pages.write_slots,
                     "table": pages.block_table, "pos": step.positions}
