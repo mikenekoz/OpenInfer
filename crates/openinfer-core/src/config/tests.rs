@@ -217,6 +217,11 @@ fn multi_entry_archive_supports_non_sampling_and_reuse_entries() {
     assert_eq!(resolved.model.entries[2].name, "advance");
     assert!(resolved.model.entries[2].samples());
 
+    for (entry, flag) in [(0, "rewrite_kv"), (1, "prefix_cache")] {
+        let mut invalid = a.clone();
+        invalid["model"]["entries"][entry][flag] = json!(true);
+        assert!(resolve(&invalid.to_string()).unwrap_err().to_string().contains(flag));
+    }
     let mut invalid = a.clone();
     invalid["model"]["entries"][1]["positions"] = json!("append");
     assert!(resolve(&invalid.to_string()).unwrap_err().to_string().contains("append entry"));
@@ -413,6 +418,8 @@ fn check_ranks_validates_entry_table_and_comm_order() {
     let err = check(&|a| a["model"]["entries"][1]["name"] = json!("renamed")).unwrap_err();
     assert!(err.contains("entry 1"), "{err}");
     let err = check(&|a| a["model"]["entries"][1]["chunkable"] = json!(true)).unwrap_err();
+    assert!(err.contains("different metadata"), "{err}");
+    let err = check(&|a| a["model"]["entries"][1]["prefix_cache"] = json!(false)).unwrap_err();
     assert!(err.contains("different metadata"), "{err}");
     // rank 1 skips the collective in entry 1
     let err = check(&|a| {

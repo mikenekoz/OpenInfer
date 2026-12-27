@@ -12,11 +12,25 @@
 //! front has had that rank *lend* it: it is kept until this one has fetched it, or said that it
 //! does not need it. The data goes from rank to rank, through host memory; the front never sees it.
 
+mod control;
+mod groups;
+
+type DecodedInputs = (BTreeMap<String, InputValue>, HashMap<u64, ValueId>);
+
+use crate::ipc::{Control, StageMsg};
+use control::*;
+use groups::*;
+use openinfer_core::engine::inputs::GroupInputs;
+use openinfer_core::engine::{Device, Engine};
+use openinfer_core::stage::{build_stage_on, GroupStage};
+use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,13 +46,14 @@ use openinfer_core::engine::{
     build_engine_on, build_follower_on, BuildReport, Follower, HostTensor, InputValue, PlacedRows,
 };
 use openinfer_core::rank::Rank;
-use openinfer_core::stage::{build_stage, resolve_stage, CallData, PreparedCall};
+use openinfer_core::stage::{resolve_stage, CallData, PreparedCall};
 use openinfer_core::values::ValueId;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::backend::{engine_info, Cancel, Event, OutputSpec, Requests, Submission, DRAIN};
 use crate::ipc::{
-    read_frame, read_step, write_frame, EngineInfo, FromRank, Submit, ToPeer, ToRank, WireCallInput, WireInput,
+    decode_words, read_frame, read_step, write_frame, EngineInfo, FromRank, Submit, ToPeer, ToRank, WireCallInput,
+    WireInput,
 };
 use crate::program::{PartArchive, ProgramSpec};
 use crate::tokenizer::TextTokenizer;
@@ -57,6 +72,7 @@ enum Incoming {
     Peer(usize, ToPeer, Blobs),
     /// The front process is gone, or done.
     End,
+    Failed(String),
 }
 
 /// Build rank `me` of the program the front describes and serve it until the front closes the
@@ -72,7 +88,7 @@ pub fn run_rank(me: usize, connections: Connections) -> Result<(), String> {
     let (inbox_tx, inbox) = crossbeam_channel::unbounded();
     let (out, front_writer) = writer("oi-front-out", front.try_clone().map_err(|e| e.to_string())?);
     let mut peers: HashMap<usize, UnixStream> = peers.into_iter().collect();
-    let result = build(&spec, me, &mut peers).and_then(|(rank, mut parts, infos, rooms)| {
+    let result = build(&spec, me, &mut peers).and_then(|(rank, mut parts, infos, rooms, reports)| {
         let mut to_peers = HashMap::new();
         for (peer, stream) in peers {
             let (tx, _) = writer(&format!("oi-peer{peer}-out"), stream.try_clone().map_err(|e| e.to_string())?);
@@ -86,29 +102,40 @@ pub fn run_rank(me: usize, connections: Connections) -> Result<(), String> {
                 false,
             );
         }
+        let mut coord = Coord::new(&spec, me, reports);
         for (i, part) in parts.iter_mut().enumerate() {
-            let Part::Engine(requests) = part else { continue };
+            let Some(engine) = part.engine_mut() else { continue };
             let (replica, _) = spec.parts[i].replica_of(me).expect("it is here");
-            if replica.len() > 1 {
+            if replica.len() > 1 || spec.manual {
+                let seq = coord.sequence(i).clone();
+                let snapshot = coord.steps[i].clone();
                 let others: Vec<_> = replica[1..].iter().map(|r| to_peers[r].clone()).collect();
-                requests.engine_mut().device_mut().lead(Box::new(move |step| {
-                    let (message, blobs) = ToPeer::step(i, step);
-                    // one that is gone is noticed by the front, which ends the program
-                    others.iter().for_each(|to| drop(to.send((message.clone(), blobs.clone()))));
+                engine.device_mut().lead(Box::new(move |step| {
+                    let next = seq.get() + 1;
+                    seq.set(next);
+                    snapshot.set(Some(Step::new(next, &step.rows)));
+                    if others.is_empty() {
+                        return Ok(());
+                    }
+                    let (message, blobs) = ToPeer::step(i, next, step);
+                    for to in &others {
+                        to.send((message.clone(), blobs.clone()))
+                            .map_err(|e| openinfer_core::engine::EngineError::Device(e.to_string()))?;
+                    }
                     Ok(())
                 }));
             }
         }
         reader("oi-front-in", front, inbox_tx, Incoming::Front, true);
-        out.send((FromRank::Ready { engines: infos, stages: rooms }, Vec::new())).ok();
-        Worker::new(me, rank, parts, out.clone(), to_peers, spec.transfer_memory).run(&inbox)
+        out.send((FromRank::Ready { engines: infos, stages: rooms }, Vec::new())).map_err(|e| e.to_string())?;
+        Worker::new(me, rank, parts, out.clone(), to_peers, spec.transfer_memory, coord).run(&inbox)
     });
     if let Err(message) = &result {
         out.send((FromRank::Failed { message: message.clone() }, Vec::new())).ok();
     }
     // everything queued goes out before the process ends
     drop(out);
-    front_writer.join().ok();
+    front_writer.join().unwrap();
     result
 }
 
@@ -127,7 +154,6 @@ where
                     break;
                 }
             }
-            to.flush().ok();
         })
         .expect("spawn a thread");
     (tx, thread)
@@ -144,7 +170,15 @@ fn reader<M: DeserializeOwned + Send + 'static>(
 ) {
     let run = move || {
         let mut from = BufReader::with_capacity(1 << 16, stream);
-        while let Ok(Some((message, blobs))) = read_frame(&mut from) {
+        loop {
+            let (message, blobs) = match read_frame(&mut from) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(e) => {
+                    inbox.send(Incoming::Failed(format!("invalid rank message: {e}"))).ok();
+                    return;
+                }
+            };
             if inbox.send(wrap(message, blobs)).is_err() {
                 return;
             }
@@ -159,6 +193,8 @@ fn reader<M: DeserializeOwned + Send + 'static>(
 enum Part {
     /// By number on the rank.
     Stage(usize),
+    Group(Box<GroupStage>),
+    Manual(Box<Manual>),
     /// The first rank of an engine, or its only one.
     Engine(Box<Requests<ExecutorDevice>>),
     /// Another rank of one.
@@ -166,7 +202,7 @@ enum Part {
     Elsewhere,
 }
 
-type Built = (Rank, Vec<Part>, Vec<Option<EngineInfo>>, Vec<Option<u64>>);
+type Built = (Rank, Vec<Part>, Vec<Option<EngineInfo>>, Vec<Option<u64>>, Vec<Value>);
 
 /// How long the ranks of an engine wait for each other while they build it: the ops may have to be
 /// compiled first. One that fails ends the program much sooner.
@@ -216,6 +252,7 @@ fn meet(
 
 fn build(spec: &ProgramSpec, me: usize, peers: &mut HashMap<usize, UnixStream>) -> Result<Built, String> {
     let rank = Rank::new(spec.devices[me]);
+    let mut reports = vec![Value::Null; spec.parts.len()];
     let mut tokenizer = None;
     let (mut parts, mut infos, mut rooms) = (Vec::new(), Vec::new(), vec![None; spec.parts.len()]);
     for (i, part) in spec.parts.iter().enumerate() {
@@ -227,29 +264,40 @@ fn build(spec: &ProgramSpec, me: usize, peers: &mut HashMap<usize, UnixStream>) 
             continue;
         };
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        parts.push(match &part.archive {
+        let mut job = match &part.groups {
+            Some(groups) if replica.len() > 1 => {
+                Some(meet(i, replica, position, groups.clone(), peers).map_err(|e| at(&e))?)
+            }
+            _ => None,
+        };
+        let local = match &part.archive {
             PartArchive::Stage(archive) => {
-                let resolved = resolve_stage(&archive.to_string()).map_err(|e| at(&e))?;
-                let (stage, report) = build_stage(&rank, resolved).map_err(|e| at(&e))?;
+                let resolved = resolve_stage(&archive[position].to_string()).map_err(|e| at(&e))?;
+                let (stage, report) = build_stage_on(&rank, resolved, job.as_mut()).map_err(|e| at(&e))?;
                 eprintln!(
                     "openinfer: rank {me}: {name}: weights {:.2} GiB, activations {:.2} GiB, outputs {:.2} GiB",
                     gib(report.weight_bytes),
                     gib(report.activation_bytes),
                     gib(report.output_bytes)
                 );
+                reports[i] = json!({
+                    "weight_bytes": report.weight_bytes,
+                    "input_bytes": report.input_bytes,
+                    "activation_bytes": report.activation_bytes,
+                    "output_bytes": report.output_bytes,
+                    "load_report": {"bytes": report.load.bytes, "unused": report.load.unused},
+                });
                 rooms[i] = Some(report.output_bytes);
-                Part::Stage(rank.add_stage(stage))
+                if replica.len() > 1 {
+                    Part::Group(Box::new(GroupStage::new(stage, rank.values().clone())))
+                } else {
+                    Part::Stage(rank.add_stage(stage))
+                }
             }
             PartArchive::Engine(archives) => {
                 let resolved = resolve(&archives[position].to_string()).map_err(|e| at(&e))?;
                 let max_seq_len = resolved.archive.engine.max_seq_len;
                 let trace = resolved.trace.clone();
-                let mut job = match &part.groups {
-                    Some(groups) if replica.len() > 1 => {
-                        Some(meet(i, replica, position, groups.clone(), peers).map_err(|e| at(&e))?)
-                    }
-                    _ => None,
-                };
                 let say = |report: &BuildReport| {
                     eprintln!(
                         "openinfer: rank {me}: {name}: weights {:.2} GiB, activations {:.2} GiB, caches {:?}",
@@ -259,8 +307,12 @@ fn build(spec: &ProgramSpec, me: usize, peers: &mut HashMap<usize, UnixStream>) 
                     );
                 };
                 if let Some(job) = job.as_mut().filter(|_| position > 0) {
-                    let (follower, report) = build_follower_on(&rank, resolved, job).map_err(|e| at(&e))?;
+                    let (mut follower, report) = build_follower_on(&rank, resolved, job).map_err(|e| at(&e))?;
                     say(&report);
+                    reports[i] = report_info(&report);
+                    if spec.manual {
+                        follower.device_mut().debug_intermediate();
+                    }
                     parts.push(Part::Follower(Box::new(follower)));
                     continue;
                 }
@@ -269,22 +321,31 @@ fn build(spec: &ProgramSpec, me: usize, peers: &mut HashMap<usize, UnixStream>) 
                 if let Some(trace) = &trace {
                     engine.arm(trace).map_err(|e| at(&e))?;
                 }
-                if tokenizer.is_none() {
-                    tokenizer = Some(Arc::new(TextTokenizer::from_dir(&spec.checkpoint).map_err(|e| at(&e))?));
+                reports[i] = report_info(&report);
+                infos[i] = Some(engine_info(&engine, max_seq_len));
+                if spec.manual {
+                    engine.device_mut().debug_intermediate();
+                    Part::Manual(Box::new(Manual::new(engine)))
+                } else {
+                    if tokenizer.is_none() {
+                        tokenizer = Some(Arc::new(TextTokenizer::from_dir(&spec.checkpoint).map_err(|e| at(&e))?));
+                    }
+                    Part::Engine(Box::new(Requests::new(engine, tokenizer.clone().expect("just loaded"))))
                 }
-                *infos.last_mut().expect("pushed") = Some(engine_info(&engine, max_seq_len));
-                Part::Engine(Box::new(Requests::new(engine, tokenizer.clone().expect("just loaded"))))
             }
-        });
+        };
+        parts.push(local);
     }
     if spec.imports(me) {
         device::select(spec.devices[me]).map_err(|e| e.to_string())?;
         rank.accept_imports(spec.transfer_memory).map_err(|e| format!("transfer_memory: {e}"))?;
     }
-    Ok((rank, parts, infos, rooms))
+    Ok((rank, parts, infos, rooms, reports))
 }
 
 struct Worker {
+    coord: Coord,
+    groups: Groups,
     me: usize,
     transfer_memory: u64,
     rank: Rank,
@@ -314,8 +375,11 @@ impl Worker {
         out: Sender<(FromRank, Blobs)>,
         peers: HashMap<usize, Sender<(ToPeer, Blobs)>>,
         transfer_memory: u64,
+        coord: Coord,
     ) -> Self {
         Self {
+            coord,
+            groups: Groups::default(),
             me,
             transfer_memory,
             rank,
@@ -360,6 +424,7 @@ impl Worker {
                     Incoming::Front(message, blobs) => self.front(message, blobs)?,
                     Incoming::Peer(peer, message, blobs) => self.peer(peer, message, blobs)?,
                     Incoming::End => return Ok(()),
+                    Incoming::Failed(message) => return Err(message),
                 }
             }
             progress = self.turn()?;
@@ -369,7 +434,12 @@ impl Worker {
     /// Nothing to do before a message comes.
     fn idle(&self) -> bool {
         let engines = self.parts.iter().all(|p| !matches!(p, Part::Engine(e) if e.pending() > 0));
-        engines && self.wanted.is_empty() && self.rank.waiting_calls() == 0 && !self.rank.waits_to_import()
+        engines
+            && self.groups.reg.is_empty()
+            && !self.coord.pin_needed
+            && self.wanted.is_empty()
+            && self.rank.waiting_calls() == 0
+            && !self.rank.waits_to_import()
     }
 
     /// Returns whether anything moved.
@@ -377,6 +447,8 @@ impl Worker {
         let mut progress = self.rank.run_imports().map_err(|e| e.to_string())?;
         progress |= self.rank.run_stages().map_err(|e| e.to_string())?;
         progress |= self.hand_out()?;
+        self.progress_groups()?;
+        self.progress_pin()?;
         for part in &mut self.parts {
             if let Part::Engine(requests) = part {
                 if requests.pending() > 0 {
@@ -389,6 +461,9 @@ impl Worker {
         progress |= self.unstick()?;
         for id in self.ended.lock().expect("not poisoned").drain(..) {
             self.cancels.remove(&id);
+            if let Some(p) = self.coord.requests.remove(&id) {
+                self.broadcast(p, ToPeer::DropInputs { id });
+            }
         }
         Ok(progress)
     }
@@ -403,7 +478,22 @@ impl Worker {
         }
         // who asked for the oldest value has waited longest
         waiters.sort_by_key(|ids| ids.iter().min().copied());
-        self.rank.unstick(&waiters).map_err(|e| e.to_string())
+        let mut shared = Vec::new();
+        for part in &self.parts {
+            match part {
+                Part::Group(g) => shared.extend(g.waiters()),
+                Part::Manual(m) => shared.extend(m.engine.waiting_group()),
+                Part::Engine(e) => shared.extend(e.waiting_group()),
+                _ => {}
+            }
+        }
+        shared.extend(
+            self.coord.inputs.iter().filter(|(_, r)| !r.pinned).map(|(&id, r)| (id, r.inputs.held().collect())),
+        );
+        shared.sort_by_key(|(id, _)| *id);
+        let mut ordered: Vec<_> = shared.into_iter().map(|(_, ids)| ids).filter(|ids| !ids.is_empty()).collect();
+        ordered.extend(waiters);
+        self.rank.unstick(&ordered).map_err(|e| e.to_string())
     }
 
     /// Send the wanted values that are ready.
@@ -450,10 +540,8 @@ impl Worker {
     fn front(&mut self, message: ToRank, mut blobs: Blobs) -> Result<(), String> {
         match message {
             ToRank::Program { .. } => return Err("the front process sent a second program".into()),
-            ToRank::Call { part, items, inputs, outputs } => {
-                let Some(&Part::Stage(stage)) = self.parts.get(part) else {
-                    return Err(format!("part {part} is not a stage on this rank"));
-                };
+            ToRank::Control { id, op } => self.control(id, op, blobs)?,
+            ToRank::Call { id, part, items, inputs, outputs } => {
                 let (ids, infos): (Vec<u64>, Vec<_>) = outputs.into_iter().unzip();
                 let outputs = infos.into_iter().map(|i| i.info()).collect::<Result<_, _>>()?;
                 let (mut blobs, mut held) = (blobs.into_iter(), HashMap::new());
@@ -465,7 +553,21 @@ impl Worker {
                     }
                 };
                 let inputs = inputs.into_iter().map(&mut taken).collect::<Result<_, _>>()?;
-                let made = self.rank.enqueue(stage, PreparedCall { items, inputs, outputs });
+                let call = PreparedCall { items, inputs, outputs };
+                let made = match &mut self.parts[part] {
+                    Part::Stage(stage) => self.rank.enqueue(*stage, call),
+                    Part::Group(g) => {
+                        let (outputs, missing) = g.register(id, call);
+                        let lead = self.coord.members[part][0];
+                        if lead == self.me {
+                            self.groups.register(part, id, missing);
+                        } else {
+                            self.tell(lead, ToPeer::Group { part, msg: StageMsg::Registered { id, missing } }, vec![]);
+                        }
+                        outputs
+                    }
+                    _ => return Err("expected a stage".into()),
+                };
                 // the call holds them now, if it is to run
                 held.into_values().for_each(|id| self.release(id));
                 self.values.extend(ids.into_iter().zip(made));
@@ -527,42 +629,67 @@ impl Worker {
             ToPeer::Data { value } => {
                 let id =
                     self.arriving.remove(&value).ok_or_else(|| format!("rank {peer} sent value {value} unasked"))?;
-                self.rank.import(id, blobs.pop().unwrap_or_default());
+                let data = blobs.pop().ok_or_else(|| format!("rank {peer}: missing data for value {value}"))?;
+                self.rank.import(id, data);
             }
-            ToPeer::Step { part, entry, transfers, bindings, inputs } => {
+            ToPeer::Step { seq, rows, part, entry, transfers, bindings, inputs } => {
+                self.coord.receive(peer, part, seq)?;
+                self.coord.steps[part].set(Some(Step::new(seq, &rows)));
                 let Some(Part::Follower(follower)) = self.parts.get_mut(part) else {
                     return Err(format!("rank {peer} leads part {part}, which this rank does not follow"));
                 };
-                follower.run(&read_step(entry, transfers, bindings, inputs, blobs)?).map_err(|e| e.to_string())?;
+                let mut step = read_step(entry, transfers, bindings, inputs, blobs)?;
+                step.rows = rows;
+                step.pack_local(follower.device().model_inputs(), |id| {
+                    self.coord.inputs.get(&id).filter(|r| r.part == part).map(|r| &r.inputs)
+                })?;
+                follower.run(&step).map_err(|e| e.to_string())?;
+                if self.coord.manual {
+                    self.tell(peer, ToPeer::StepDone { seq }, vec![]);
+                }
             }
             ToPeer::Meet { .. } => return Err(format!("rank {peer} wants to meet again")),
+            ToPeer::Group { part, msg } => self.group_message(peer, part, msg)?,
+            m => self.peer_control(peer, m)?,
         }
         Ok(())
     }
 
     fn submit(&mut self, s: Submit, mut blobs: Blobs) -> Result<(), String> {
         let id = s.id;
-        let mut held = HashMap::new();
-        let prompt = blobs.pop().unwrap_or_default();
-        let prompt: Vec<u32> = prompt.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
-        let mut inputs = BTreeMap::new();
-        for (name, input) in s.inputs {
-            let value = match input {
-                WireInput::Host { dtype, shape } => {
-                    let dtype = dtype.parse().map_err(|e| format!("{e}"))?;
-                    InputValue::Host(HostTensor { shape, dtype, bytes: blobs.pop().unwrap_or_default() })
-                }
-                WireInput::Rows { rows } => {
-                    let mut placed = Vec::with_capacity(rows.len());
-                    for r in rows {
-                        let value = self.bring_once(&mut held, r.value, r.home, r.info)?;
-                        placed.push(PlacedRows { value, token: r.token, row: r.row, len: r.len });
-                    }
-                    InputValue::Rows(placed)
-                }
+        let prompt = blobs.pop().ok_or_else(|| format!("request {id}: missing prompt"))?;
+        let prompt = decode_words(&prompt, u32::from_le_bytes)?;
+        let (inputs, held) = self.decode_inputs(id, s.inputs, &mut blobs)?;
+        let group = (s.manual.is_some() || !s.peers.is_empty()).then_some(GroupInputs { request: id, peers: s.peers });
+        if let Some(priority) = s.manual {
+            let part = s.part;
+            let Part::Manual(m) = &mut self.parts[part] else { return Err("expected manual engine".into()) };
+            m.now += 1;
+            let req = openinfer_core::engine::NewRequest {
+                prompt,
+                max_new_tokens: s.max_new_tokens,
+                stop_tokens: s.stop_tokens,
+                priority,
+                sampling: s.sampling.into(),
+                inputs,
+                trace_id: None,
             };
-            inputs.insert(name, value);
+            let result = m
+                .engine
+                .submit_group(req, s.checkpoint_hints, m.now, s.operations, group)
+                .map(|req| {
+                    m.ids.insert(req, id);
+                    json!(id)
+                })
+                .map_err(|e| e.to_string());
+            if result.is_err() {
+                self.broadcast(part, ToPeer::DropInputs { id });
+            }
+            held.into_values().for_each(|v| self.release(v));
+            self.reply(id, result, vec![]);
+            return Ok(());
         }
+        self.coord.requests.insert(id, s.part);
         let cancel = Arc::new(Cancel::default());
         self.cancels.insert(id, cancel.clone());
         let (out, ended) = (self.out.clone(), self.ended.clone());
@@ -602,10 +729,39 @@ impl Worker {
         let Some(Part::Engine(requests)) = self.parts.get_mut(s.part) else {
             return Err(format!("part {} is not an engine on this rank", s.part));
         };
-        requests.submit(submission, inputs);
+        requests.submit_group(submission, inputs, group);
         // the request holds them now, or was refused
         held.into_values().for_each(|id| self.release(id));
         Ok(())
+    }
+
+    fn decode_inputs(
+        &mut self,
+        request: u64,
+        wire: Vec<(String, WireInput)>,
+        blobs: &mut Blobs,
+    ) -> Result<DecodedInputs, String> {
+        let mut inputs = BTreeMap::new();
+        let mut held = HashMap::new();
+        for (name, input) in wire {
+            let value = match input {
+                WireInput::Host { dtype, shape } => {
+                    let dtype = dtype.parse().map_err(|e| format!("{e}"))?;
+                    let bytes = blobs.pop().ok_or_else(|| format!("request {request}: missing input {name:?}"))?;
+                    InputValue::Host(HostTensor { shape, dtype, bytes })
+                }
+                WireInput::Rows { rows } => {
+                    let mut placed = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        let value = self.bring_once(&mut held, r.value, r.home, r.info)?;
+                        placed.push(PlacedRows { value, token: r.token, row: r.row, len: r.len });
+                    }
+                    InputValue::Rows(placed)
+                }
+            };
+            inputs.insert(name, value);
+        }
+        Ok((inputs, held))
     }
 
     /// [`Self::bring`], if `held` does not have it yet: the front lends a value once for all the places that one

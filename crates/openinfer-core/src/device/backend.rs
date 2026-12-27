@@ -446,35 +446,122 @@ mod imp {
         Ok(())
     }
 
-    // Fake streams run everything synchronously: a stream is just a non-null token, and an
-    // event remembers when it was last recorded.
+    // Fake streams run everything synchronously, but each stream has a distinct handle and
+    // tracks synchronize counts plus fork/join capture state (mirroring CUDA's event-based
+    // cross-stream capture rules) so multi-stream execution, capture, and draining are tested
+    // on the CPU backend.
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct FakeStream {
+        capture: Mutex<FakeCapture>,
+        syncs: AtomicU64,
+    }
+
+    #[derive(Default)]
+    struct FakeCapture {
+        group: Option<u64>,
+        invalidated: bool,
+        joined: Vec<usize>,
+    }
+
+    static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
+    // capture group id -> (origin stream addr, all forked stream addrs)
+    type Captures = HashMap<u64, (usize, Vec<usize>)>;
+    static CAPTURES: Mutex<Option<Captures>> = Mutex::new(None);
 
     pub fn stream_create() -> Result<RawStream> {
-        Ok(std::ptr::NonNull::<u8>::dangling().as_ptr().cast())
+        let s = FakeStream { capture: Mutex::new(FakeCapture::default()), syncs: AtomicU64::new(0) };
+        Ok(Box::into_raw(Box::new(s)).cast())
+    }
+
+    /// Number of times `stream_synchronize` has been called on fake stream `s` (for CPU tests).
+    ///
+    /// # Safety
+    /// `s` must be a live stream from [`stream_create`].
+    pub unsafe fn fake_stream_syncs(s: RawStream) -> u64 {
+        if s.is_null() {
+            return 0;
+        }
+        (*s.cast::<FakeStream>()).syncs.load(Ordering::Relaxed)
     }
 
     /// # Safety
     /// Same as the CUDA version.
-    pub unsafe fn stream_destroy(_s: RawStream) -> Result<()> {
+    pub unsafe fn stream_destroy(s: RawStream) -> Result<()> {
+        if s.is_null() {
+            return Ok(());
+        }
+        let addr = s as usize;
+        if let Some(map) = CAPTURES.lock().unwrap().as_mut() {
+            for (_, forked) in map.values_mut() {
+                forked.retain(|&p| p != addr);
+            }
+        }
+        drop(Box::from_raw(s.cast::<FakeStream>()));
         Ok(())
     }
 
     /// # Safety
     /// Same as the CUDA version.
-    pub unsafe fn stream_synchronize(_s: RawStream) -> Result<()> {
+    pub unsafe fn stream_synchronize(s: RawStream) -> Result<()> {
+        if s.is_null() {
+            return Ok(());
+        }
+        let stream = &*s.cast::<FakeStream>();
+        stream.syncs.fetch_add(1, Ordering::Relaxed);
+        let mut cap = stream.capture.lock().unwrap();
+        if cap.group.is_some() {
+            cap.invalidated = true;
+        }
         Ok(())
     }
 
     /// # Safety
     /// Same as the CUDA version.
-    pub unsafe fn stream_wait_event(_s: RawStream, _e: RawEvent) -> Result<()> {
+    pub unsafe fn stream_wait_event(s: RawStream, e: RawEvent) -> Result<()> {
+        if s.is_null() || e.is_null() {
+            return Ok(());
+        }
+        let ev_cap = *(*e.cast::<FakeEvent>()).capture.lock().unwrap();
+        let Some((group, src)) = ev_cap else { return Ok(()) };
+        let stream = &*s.cast::<FakeStream>();
+        let addr = s as usize;
+        let mut cap = stream.capture.lock().unwrap();
+        match cap.group {
+            None => {
+                // Fork: secondary stream joins the capture group via event dependency.
+                cap.group = Some(group);
+                cap.invalidated = false;
+                cap.joined.clear();
+                drop(cap);
+                let mut captures = CAPTURES.lock().unwrap();
+                if let Some((_, forked)) = captures.as_mut().and_then(|m| m.get_mut(&group)) {
+                    if !forked.contains(&addr) {
+                        forked.push(addr);
+                    }
+                }
+            }
+            Some(g) if g == group => {
+                if src != addr && !cap.joined.contains(&src) {
+                    cap.joined.push(src);
+                }
+            }
+            Some(_) => {
+                cap.invalidated = true;
+            }
+        }
         Ok(())
     }
 
-    type FakeEvent = Mutex<Option<std::time::Instant>>;
+    struct FakeEvent {
+        recorded: Mutex<Option<std::time::Instant>>,
+        capture: Mutex<Option<(u64, usize)>>,
+    }
 
     pub fn event_create(_timing: bool) -> Result<RawEvent> {
-        Ok(Box::into_raw(Box::new(FakeEvent::new(None))).cast())
+        let ev = FakeEvent { recorded: Mutex::new(None), capture: Mutex::new(None) };
+        Ok(Box::into_raw(Box::new(ev)).cast())
     }
 
     /// # Safety
@@ -486,8 +573,16 @@ mod imp {
 
     /// # Safety
     /// Same as the CUDA version.
-    pub unsafe fn event_record(e: RawEvent, _s: RawStream) -> Result<()> {
-        *(*e.cast::<FakeEvent>()).lock().unwrap() = Some(std::time::Instant::now());
+    pub unsafe fn event_record(e: RawEvent, s: RawStream) -> Result<()> {
+        let ev = &*e.cast::<FakeEvent>();
+        *ev.recorded.lock().unwrap() = Some(std::time::Instant::now());
+        let cap = if s.is_null() {
+            None
+        } else {
+            let st = (*s.cast::<FakeStream>()).capture.lock().unwrap();
+            st.group.filter(|_| !st.invalidated).map(|g| (g, s as usize))
+        };
+        *ev.capture.lock().unwrap() = cap;
         Ok(())
     }
 
@@ -506,7 +601,7 @@ mod imp {
     /// # Safety
     /// Same as the CUDA version.
     pub unsafe fn event_elapsed_ms(start: RawEvent, end: RawEvent) -> Result<f32> {
-        let t = |e: RawEvent| *(*e.cast::<FakeEvent>()).lock().unwrap();
+        let t = |e: RawEvent| *(*e.cast::<FakeEvent>()).recorded.lock().unwrap();
         match (t(start), t(end)) {
             (Some(a), Some(b)) => Ok(b.saturating_duration_since(a).as_secs_f32() * 1e3),
             _ => Err(err("cudaEventElapsedTime", "event not recorded")),
@@ -519,19 +614,81 @@ mod imp {
 
     /// # Safety
     /// Same as the CUDA version.
-    pub unsafe fn stream_begin_capture(_s: RawStream) -> Result<()> {
+    pub unsafe fn stream_begin_capture(s: RawStream) -> Result<()> {
+        if s.is_null() {
+            return Err(err("cudaStreamBeginCapture", "cannot capture null stream"));
+        }
+        let stream = &*s.cast::<FakeStream>();
+        let mut cap = stream.capture.lock().unwrap();
+        if cap.group.is_some() {
+            return Err(err("cudaStreamBeginCapture", "stream is already capturing"));
+        }
+        let group = NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed);
+        cap.group = Some(group);
+        cap.invalidated = false;
+        cap.joined.clear();
+        drop(cap);
+        CAPTURES.lock().unwrap().get_or_insert_with(HashMap::new).insert(group, (s as usize, Vec::new()));
         Ok(())
     }
 
     /// # Safety
     /// Same as the CUDA version.
-    pub unsafe fn stream_capture_status(_s: RawStream) -> Result<CaptureStatus> {
-        Ok(CaptureStatus::Active)
+    pub unsafe fn stream_capture_status(s: RawStream) -> Result<CaptureStatus> {
+        if s.is_null() {
+            return Ok(CaptureStatus::None);
+        }
+        let cap = (*s.cast::<FakeStream>()).capture.lock().unwrap();
+        Ok(if cap.invalidated {
+            CaptureStatus::Invalidated
+        } else if cap.group.is_some() {
+            CaptureStatus::Active
+        } else {
+            CaptureStatus::None
+        })
     }
 
     /// # Safety
     /// Same as the CUDA version.
-    pub unsafe fn stream_end_capture(_s: RawStream) -> Result<RawGraphExec> {
+    pub unsafe fn stream_end_capture(s: RawStream) -> Result<RawGraphExec> {
+        if s.is_null() {
+            return Err(err("cudaStreamEndCapture", "stream is not capturing"));
+        }
+        let stream = &*s.cast::<FakeStream>();
+        let (group, invalidated, joined) = {
+            let mut cap = stream.capture.lock().unwrap();
+            let g = cap.group.take();
+            let inv = std::mem::take(&mut cap.invalidated);
+            let j = std::mem::take(&mut cap.joined);
+            (g, inv, j)
+        };
+        let Some(group) = group else {
+            return Err(err("cudaStreamEndCapture", "stream is not capturing"));
+        };
+        let entry = CAPTURES.lock().unwrap().as_mut().and_then(|m| m.remove(&group));
+        let mut any_invalidated = invalidated;
+        let mut unjoined = false;
+        if let Some((_, forked)) = entry {
+            for addr in forked {
+                let st = &*(addr as *const FakeStream);
+                let mut cap = st.capture.lock().unwrap();
+                if cap.group == Some(group) {
+                    any_invalidated |= cap.invalidated;
+                    cap.group = None;
+                    cap.invalidated = false;
+                    cap.joined.clear();
+                }
+                if !joined.contains(&addr) {
+                    unjoined = true;
+                }
+            }
+        }
+        if any_invalidated {
+            return Err(err("cudaStreamEndCapture", "operation failed due to a previous error during capture"));
+        }
+        if unjoined {
+            return Err(err("cudaStreamEndCapture", "secondary stream was not joined back to the origin stream"));
+        }
         Ok(std::ptr::NonNull::<u8>::dangling().as_ptr().cast())
     }
 

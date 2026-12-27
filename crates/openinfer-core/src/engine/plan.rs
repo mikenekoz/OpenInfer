@@ -13,6 +13,20 @@ pub enum Op {
     Loop,
 }
 
+/// Declared by the entry, independent of the operation chosen for a request.
+#[derive(Clone, Copy, Debug)]
+pub struct EntryPolicy {
+    pub chunkable: bool,
+    pub prefix_cache: Option<bool>,
+    pub rewrite_kv: bool,
+}
+
+impl Default for EntryPolicy {
+    fn default() -> Self {
+        Self { chunkable: true, prefix_cache: None, rewrite_kv: false }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
     pub entry: usize,
@@ -37,7 +51,8 @@ pub struct Transfer {
 pub(super) struct Program {
     ops: Vec<Operation>,
     cursor: usize,
-    shared_prefix: bool,
+    /// Only complete pages and checkpoints ending at or before this boundary may be shared.
+    pub publish_limit: u32,
     pub resume_limit: u32,
     pub retained: u32,
     slots: Vec<u32>,
@@ -52,8 +67,9 @@ impl Program {
         limit: u32,
     ) -> Result<Self, EngineError> {
         let ops = ops.unwrap_or_else(|| {
+            let prompt = if device.entry_policy(0).chunkable { Op::Scan } else { Op::Call };
             vec![
-                Operation { entry: 0, op: Op::Scan, start: 0, end: len, source: None },
+                Operation { entry: 0, op: prompt, start: 0, end: len, source: None },
                 Operation { entry: 0, op: Op::Loop, start: 0, end: 0, source: Some(0) },
             ]
         });
@@ -62,6 +78,7 @@ impl Program {
             return Err(bad("expected an input and a terminal loop"));
         }
         let mut resume_limit = len - 1;
+        let mut publish_limit = len;
         for (i, op) in ops.iter().enumerate() {
             if (op.op == Op::Loop) != (i + 1 == ops.len()) {
                 return Err(bad("only the last operation must be a loop"));
@@ -87,14 +104,29 @@ impl Program {
                 return Err(bad("indivisible call exceeds max_tokens"));
             }
             device.validate_operation(op, op.source.map(|s| ops[s].entry), i + 2 >= ops.len())?;
+            // The plan knows the first position to be rewritten before admission. Recompute
+            // its page privately and never replace it with a duplicate from the shared index.
+            if device.entry_policy(op.entry).rewrite_kv {
+                publish_limit = publish_limit.min(op.start);
+            }
         }
-        // Whole-prompt calls may depend on tokens beyond a prefix boundary.
-        // An entry that omits a group cannot publish a complete prefix either.
-        let shared_prefix = ops[0].op == Op::Scan && device.writes_prefix(ops[0].entry, layout);
-        if !shared_prefix {
-            resume_limit = 0;
+        let first = ops[0];
+        // Explicit sharing is checked when the model is resolved. Only automatic
+        // sharing needs to decide whether this scan can restore a full prefix.
+        let share = device
+            .entry_policy(first.entry)
+            .prefix_cache
+            .unwrap_or_else(|| first.op == Op::Scan && device.writes_prefix(first.entry, layout));
+        if !share {
+            publish_limit = 0;
+        } else if ops.len() == 2
+            && (first.entry == ops[1].entry || device.entry_policy(ops[1].entry).prefix_cache == Some(true))
+        {
+            // A distinct loop must explicitly promise that it extends the same prefix.
+            publish_limit = u32::MAX;
         }
-        let mut plan = Self { ops, cursor: 0, shared_prefix, resume_limit, retained: 0, slots: Vec::new() };
+        resume_limit = resume_limit.min(publish_limit);
+        let mut plan = Self { ops, cursor: 0, publish_limit, resume_limit, retained: 0, slots: Vec::new() };
         for i in 0..plan.ops.len() - 2 {
             for (a, b) in plan.ranges(i) {
                 plan.retained = plan
@@ -138,9 +170,6 @@ impl Program {
             return end == known;
         }
         self.cursor + 2 == self.ops.len() && end == self.current().end && known == self.ops[0].end
-    }
-    pub fn publish(&self) -> bool {
-        self.shared_prefix && (self.cursor == 0 || (self.ops.len() == 2 && self.ops[0].entry == self.ops[1].entry))
     }
     pub fn namespace(&self, base: NamespaceKey) -> NamespaceKey {
         let first = self.ops[0].entry;

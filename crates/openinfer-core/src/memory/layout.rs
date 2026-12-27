@@ -39,6 +39,17 @@ pub struct Layout {
 /// If an alignment is not a power of two, `first > last`, or the region would not fit in
 /// `u64`.
 pub fn layout(buffers: &[Buffer]) -> Layout {
+    layout_with(buffers, |i, j| buffers[i].overlaps(&buffers[j]))
+}
+
+/// Place `buffers` using a custom symmetric conflict predicate: two buffers may share memory
+/// only when `conflicts(i, j)` is `false`. Preserves size-descending deterministic ordering,
+/// alignment, and the topological-sweep [`Layout::lower_bound`].
+///
+/// # Panics
+/// If an alignment is not a power of two, `first > last`, or the region would not fit in
+/// `u64`.
+pub fn layout_with(buffers: &[Buffer], conflicts: impl Fn(usize, usize) -> bool) -> Layout {
     for (i, b) in buffers.iter().enumerate() {
         assert!(b.align.is_power_of_two(), "buffer {i}: alignment {} is not a power of two", b.align);
         assert!(b.first <= b.last, "buffer {i}: lifetime {}..={} is empty", b.first, b.last);
@@ -53,11 +64,8 @@ pub fn layout(buffers: &[Buffer]) -> Layout {
     let mut size = 0u64;
     for &i in &order {
         let b = &buffers[i];
-        let mut busy: Vec<(u64, u64)> = placed
-            .iter()
-            .filter(|&&j| buffers[j].overlaps(b))
-            .map(|&j| (offsets[j], offsets[j] + buffers[j].size))
-            .collect();
+        let mut busy: Vec<(u64, u64)> =
+            placed.iter().filter(|&&j| conflicts(j, i)).map(|&j| (offsets[j], offsets[j] + buffers[j].size)).collect();
         busy.sort_unstable();
 
         // best fit: the smallest gap that holds the buffer; otherwise after everything

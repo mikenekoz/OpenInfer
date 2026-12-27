@@ -22,7 +22,7 @@ use openinfer_api::trace::{self, intern_site, IntoArg, Site, SiteKind, Tag, Trac
 use openinfer_api::{trace_begin, trace_counter, trace_end, trace_instant, trace_span};
 
 use super::inputs::{InputValue, ModelInput, RequestInputs};
-use super::lower::{cache_input, lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, StateLayout};
+use super::lower::{cache_input, lower, Layout, LowerError, LowerRow, Lowered, PagedLayout, ReuseContext, StateLayout};
 use super::sched::{
     place_checkpoints, Checkpoint, Decision, Event, GroupBudget, Limits, ReqStatus, ReqView, Row, SplitScheduler,
     StepPlan, TimedEvent, View,
@@ -102,6 +102,9 @@ pub trait Device {
     }
     /// Whether the graph has this input.
     fn has_input(&self, name: &str) -> bool;
+    fn entry_policy(&self, _entry: usize) -> super::plan::EntryPolicy {
+        super::plan::EntryPolicy::default()
+    }
     /// Can this entry populate every group needed to restore a shared prefix?
     fn writes_prefix(&self, _entry: usize, _layout: &Layout) -> bool {
         true
@@ -131,6 +134,11 @@ pub trait Device {
     /// The GPU timing detail prepared at startup; captures cannot ask for more.
     fn gpu_timing(&self) -> GpuDetail {
         GpuDetail::None
+    }
+    /// Whether this device's replica downgraded Layer/Op GPU timing to Step because of
+    /// multi-stream graphs.
+    fn multi_stream(&self) -> bool {
+        false
     }
     /// Called before every round, outside its span: tracing setup that must not
     /// count against a round (the GPU clock calibration at the start of a window).
@@ -303,17 +311,18 @@ struct Request {
 
 impl Request {
     fn placement(&self, kv: &KvManager, recipe: &Recipe) -> Vec<Checkpoint> {
-        if !self.program.publish() {
+        if self.program.publish_limit == 0 {
             return vec![];
         }
         if let Some(stride) = kv.rules().checkpoint_stride().filter(|_| kv.prefix_cache_enabled()) {
-            let prompt_len = self.path.len() - self.generated;
+            // A checkpoint at position n contains exactly the first n tokens.
+            let last = (self.path.len() - self.generated - 1).min(self.program.publish_limit);
             place_checkpoints(
                 kv.checkpoint_policy(),
                 stride,
                 recipe.len,
                 recipe.kv_match,
-                prompt_len,
+                last + 1,
                 &self.checkpoint_hints,
                 &self.written_checkpoints,
             )
@@ -525,6 +534,14 @@ impl<D: Device> Engine<D> {
             return Err(TraceError::Unavailable(format!("capture {} is {:?}", c.id(), c.state())).into());
         }
         let prepared = self.device.gpu_timing();
+        let mut adjusted;
+        let spec = if self.device.multi_stream() && spec.gpu >= GpuDetail::Layer && prepared == GpuDetail::Step {
+            adjusted = spec.clone();
+            adjusted.gpu = GpuDetail::Step;
+            &adjusted
+        } else {
+            spec
+        };
         let step = spec.gpu == GpuDetail::Step && prepared >= GpuDetail::Step;
         if !(spec.gpu == GpuDetail::None || step || spec.gpu == prepared) {
             return Err(TraceError::Unavailable(format!(
@@ -574,6 +591,11 @@ impl<D: Device> Engine<D> {
         &self.device
     }
 
+    /// Input limit of the default plan when its first entry runs as a single call.
+    pub fn default_call_limit(&self) -> Option<u32> {
+        (!self.device.entry_policy(0).chunkable).then_some(self.cfg.limits.max_tokens)
+    }
+
     pub fn device_mut(&mut self) -> &mut D {
         &mut self.device
     }
@@ -610,6 +632,17 @@ impl<D: Device> Engine<D> {
         now: Tick,
         ops: Option<Vec<Operation>>,
     ) -> Result<ReqId, EngineError> {
+        self.submit_group(req, checkpoint_hints, now, ops, None)
+    }
+
+    pub fn submit_group(
+        &mut self,
+        req: NewRequest,
+        checkpoint_hints: Vec<u32>,
+        now: Tick,
+        ops: Option<Vec<Operation>>,
+        group: Option<super::inputs::GroupInputs>,
+    ) -> Result<ReqId, EngineError> {
         let len = req.prompt.len() as u64;
         if req.prompt.is_empty() || len >= self.cfg.max_seq_len as u64 || req.max_new_tokens == 0 {
             return Err(EngineError::Request(format!(
@@ -624,6 +657,7 @@ impl<D: Device> Engine<D> {
         let mut store = self.values.borrow_mut();
         let mut inputs = RequestInputs::new(&self.layout.inputs, req.inputs, req.prompt.len(), &store)
             .map_err(EngineError::Request)?;
+        inputs.group = group;
         let mut path =
             RequestPath::new(program.namespace(inputs.namespace(&self.layout.inputs, self.cfg.namespace)), base, hash);
         let spans = self.input_spans(&inputs, 0..req.prompt.len() as Pos);
@@ -634,7 +668,11 @@ impl<D: Device> Engine<D> {
         })?;
         // nothing below fails: the request ends with `end`, which lets go of the values
         inputs.held().for_each(|value| store.hold(value).expect("checked"));
-        let blocked = !inputs.resolve(&self.layout.inputs, &mut store);
+        let blocked = if let Some(g) = &inputs.group {
+            inputs.held().next().is_some() || g.peers.iter().any(|p| p.holds_values)
+        } else {
+            !inputs.resolve(&self.layout.inputs, &mut store)
+        };
         drop(store);
         let id = self.next_req;
         self.next_req += 1;
@@ -678,7 +716,7 @@ impl<D: Device> Engine<D> {
     fn unblock(&mut self, now: Tick) {
         let mut store = self.values.borrow_mut();
         let mut ready = Vec::new();
-        for (&id, r) in self.requests.iter_mut().filter(|(_, r)| r.blocked) {
+        for (&id, r) in self.requests.iter_mut().filter(|(_, r)| r.blocked && r.inputs.group.is_none()) {
             r.blocked = !r.inputs.resolve(&self.layout.inputs, &mut store);
             if !r.blocked {
                 ready.push(id);
@@ -688,6 +726,29 @@ impl<D: Device> Engine<D> {
         ready.into_iter().for_each(|id| self.event(now, Event::Arrived(id)));
     }
 
+    /// Grouped requests are only admitted after the followers have pinned their
+    /// own shards. Recheck the leader last, while holding the local value store.
+    pub fn waiting_group(&self) -> impl Iterator<Item = (u64, Vec<ValueId>)> + '_ {
+        self.requests
+            .values()
+            .filter(|r| r.blocked)
+            .filter_map(|r| Some((r.inputs.group.as_ref()?.request, r.inputs.held().collect())))
+    }
+    pub fn admit_group(&mut self, request: u64, now: Tick) -> bool {
+        let Some((&id, r)) = self
+            .requests
+            .iter_mut()
+            .find(|(_, r)| r.blocked && r.inputs.group.as_ref().is_some_and(|g| g.request == request))
+        else {
+            return false;
+        };
+        if !r.inputs.resolve(&self.layout.inputs, &mut self.values.borrow_mut()) {
+            return false;
+        }
+        r.blocked = false;
+        self.event(now, Event::Arrived(id));
+        true
+    }
     /// What the values of the model's own inputs add to the prefix keys of `tokens`.
     fn input_spans(&self, inputs: &RequestInputs, tokens: std::ops::Range<Pos>) -> Vec<ExtraSpan> {
         if self.kv.prefix_cache_enabled() {
@@ -1227,7 +1288,10 @@ impl<D: Device> Engine<D> {
                 LowerRow {
                     tokens: &req.path.tokens()[r.start as usize..r.end as usize],
                     start: r.start,
-                    reuse_context: req.program.reuses().then_some(req.committed),
+                    reuse_context: req.program.reuses().then(|| ReuseContext {
+                        len: req.committed,
+                        rewrite_kv: self.device.entry_policy(req.program.current().entry).rewrite_kv,
+                    }),
                     sample: req.program.samples(r.end, req.path.len()),
                     sampling: &req.sampling,
                     inputs: &req.inputs,
@@ -1257,6 +1321,9 @@ impl<D: Device> Engine<D> {
         step.entry = entry;
         let mut packed = 0;
         for r in rows {
+            if let Some(g) = &self.requests[&r.req].inputs.group {
+                step.rows.push(super::lower::RowSpec { request: g.request, start: r.start, len: r.end - r.start });
+            }
             self.requests[&r.req].program.transfers(r.req, r.start, r.end, packed, &mut step.transfers);
             packed += r.end - r.start;
         }
@@ -1365,16 +1432,18 @@ impl<D: Device> Engine<D> {
 
     fn publish_pages(&mut self, row: &ResolvedRow, now: Tick) -> Result<(), EngineError> {
         let req = self.requests.get_mut(&row.req).expect("row");
-        if !req.program.reuses() {
-            req.committed = row.end;
+        if req.program.reuses() {
+            return Ok(());
         }
-        if !req.program.publish() {
+        req.committed = row.end;
+        let end = row.end.min(req.program.publish_limit);
+        if row.start >= end {
             return Ok(());
         }
         let mut publish = Vec::new();
         let mut slots = Vec::new();
         for (i, p) in self.layout.paged.iter().enumerate() {
-            let full = (row.end / p.block_size) as usize;
+            let full = (end / p.block_size) as usize;
             for (k, &u) in req.pages[i].iter().enumerate().take(full).skip(req.sealed[i]) {
                 self.kv.store_mut(p.group).seal(u)?;
                 publish.push(Published { pos: (k as u32 + 1) * p.block_size, group: p.group, unit: u });

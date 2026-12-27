@@ -136,9 +136,10 @@ impl Rank {
 type Shapes = BTreeMap<String, (Vec<i64>, String)>;
 
 #[pyfunction]
-pub fn stage_shapes(archive_json: &str, inputs: BTreeMap<String, Vec<i64>>) -> PyResult<Shapes> {
+#[pyo3(signature = (archive_json, inputs, items=None))]
+pub fn stage_shapes(archive_json: &str, inputs: BTreeMap<String, Vec<i64>>, items: Option<i64>) -> PyResult<Shapes> {
     let resolved = resolve_core(archive_json).map_err(value_err)?;
-    let (_, outputs) = resolved.signature.shapes(inputs).map_err(value_err)?;
+    let (_, outputs) = resolved.signature.shard_shapes(inputs, items).map_err(value_err)?;
     Ok(resolved
         .signature
         .output_names()

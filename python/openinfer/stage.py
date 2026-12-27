@@ -12,6 +12,7 @@ import os
 from . import _core
 from .engine import Engine, LocalEngine, _check_ranks, _gpu_index, _host_tensor, _numpy, _to_numpy
 from .graph import Graph
+from .shards import per_rank
 
 
 class Stage:
@@ -32,34 +33,61 @@ class Stage:
       rest for outputs. A stage whose outputs are all still in use waits.
     - `max_items`: the most items in one batch, so also in one call.
     - `max_calls` (8): the most calls in one batch.
-    - `ranks`: where `oi.serve` puts it: a list of replicas, each the list of its ranks (so far one
-      rank each): `[[0], [1]]` is two replicas.
+    - `ranks`: where `oi.serve` puts it: a list of replicas, each the list of its ranks in replica order: `[[0], [1]]` is two replicas.
     """
 
-    def __init__(self, graph: Graph, checkpoint, *, memory: int, max_items: int, max_calls: int = 8,
-                 ranks=((0,),)):
-        self.ranks = _check_ranks(ranks)
-        if not isinstance(graph, Graph):
-            raise TypeError(f"Stage takes an oi.Graph, got {graph!r}")
-        if len(self.ranks[0]) > 1:
-            raise NotImplementedError(f"a stage runs on one rank per replica so far, got {self.ranks}")
-        if any(r is not None for r in graph.ranks):
-            raise NotImplementedError("a stage runs on one rank per replica so far: its modules cannot have `ranks`")
-        if graph.cache is not None:
-            raise ValueError("a stage keeps nothing between calls: its graph cannot have caches")
-        self._archive = json.loads(_core.resolve_stage(json.dumps({
-            "version": _core.STAGE_VERSION,
-            "model": {
-                "graph": graph.data,
-                "manifest": json.loads(graph.weights.to_json()),
-                "checkpoint": os.path.abspath(os.fspath(checkpoint)),
-            },
-            "stage": {"memory": memory, "max_items": max_items, "max_calls": max_calls},
-        })))
+    def __init__(self, graph, checkpoint, *, memory: int, max_items: int, max_calls: int = 8,
+                 ranks=((0,),), groups=None, transfer=None):
+        from .comm import make_groups
+        from .placement import ALL, _check_transfer, place
+        self.transfer = transfer
 
-    def start(self, *, device: int = 0) -> "Program":
-        """Run it alone in this process: `with stage.start() as s: s.stage(...)`."""
-        return start(device=device, stage=self)
+        self.ranks = _check_ranks(ranks)
+        size = len(self.ranks[0])
+        if isinstance(graph, Graph) and (size > 1 or groups):
+            raise TypeError("a stage on several ranks takes a function build(groups) that makes a graph")
+        lists, seen = make_groups(groups, size)
+        built = [graph(g) for g in seen] if callable(graph) and not isinstance(graph, Graph) else [graph]
+        for g in built:
+            if not isinstance(g, Graph):
+                raise TypeError(f"Stage takes an oi.Graph, got {g!r}")
+
+        def archive(g):
+            return json.loads(_core.resolve_stage(json.dumps({
+                "version": _core.STAGE_VERSION,
+                "model": {
+                    "graph": g.data,
+                    "manifest": json.loads(g.weights.to_json()),
+                    "checkpoint": os.path.abspath(os.fspath(checkpoint)),
+                    "grouped": size > 1,
+                },
+                "stage": {"memory": memory, "max_items": max_items, "max_calls": max_calls},
+            })))
+
+        self._groups, self.moves = None, []
+        if size > 1:
+            if ALL in lists:
+                raise ValueError(f"reserved group name {ALL!r}")
+            placed = [place(g, r, size, transfer, stage=True) for r, g in enumerate(built)]
+            self.moves = placed[0][1]
+            self._archives = [archive(g) for g, _ in placed]
+            lists = {**lists, ALL: [list(range(size))]}
+            used = {n["comm"] for a in self._archives for n in a["model"]["graph"]["nodes"] if "comm" in n}
+            self._groups = {"world_size": size,
+                            "groups": {k: [r for r in rows if len(r) > 1] for k, rows in lists.items() if k in used}}
+            _core.check_stage_ranks([json.dumps(a) for a in self._archives], json.dumps(self._groups))
+        else:
+            _check_transfer(transfer)
+            if built[0].cache is not None:
+                raise ValueError("a stage keeps nothing between calls: its graph cannot have caches")
+            if any(r is not None for r in built[0].ranks):
+                raise ValueError("module placement needs a multi-rank stage")
+            self._archives = [archive(built[0])]
+        self._archive = self._archives[0]
+
+    def start(self, *, device=None, devices=None, transfer_memory=256 << 20) -> "Program":
+        """Run this stage alone, available as program.stage."""
+        return start(device=device, devices=devices, transfer_memory=transfer_memory, stage=self)
 
     def __repr__(self) -> str:
         return f"<oi.Stage {self._archive['model']['checkpoint']}: {json.dumps(self._archive['stage'])}>"
@@ -90,8 +118,12 @@ class Handle:
     def at(self, tokens) -> "Placement":
         """Its rows at `tokens` of a prompt, for an input declared `[oi.T, ...]`: a first token for
         consecutive ones, or one token per row, increasing."""
+        return self[:].at(tokens)
+
+    def _place(self, tokens, first, rows):
+        if rows == 0:
+            raise ValueError("cannot place 0 rows")
         np = _numpy("place a handle's rows")
-        rows = len(self)
         tokens = np.asarray(tokens)
         if tokens.dtype.kind not in "iu":
             raise TypeError(f"tokens are integers, got {tokens.dtype}")
@@ -103,7 +135,7 @@ class Handle:
             raise ValueError("tokens must be increasing and not negative")
         starts = np.flatnonzero(np.diff(tokens, prepend=-2) != 1)
         ends = np.append(starts[1:], rows)
-        return Placement(self, [(int(tokens[s]), int(s), int(e - s)) for s, e in zip(starts, ends)])
+        return Placement(self, [(int(tokens[s]), first + int(s), int(e - s)) for s, e in zip(starts, ends)])
 
     def __getitem__(self, rows: slice) -> "Rows":
         """Some of its rows, consecutive ones, to call a stage with: `handle[4:8]`."""
@@ -112,8 +144,14 @@ class Handle:
         start, stop, _ = rows.indices(len(self))
         return Rows(self, start, max(stop - start, 0))
 
-    def numpy(self):
-        """The data in host memory (bf16 as f32). Runs the stages until it is there."""
+    def on(self, rank):
+        if rank != 0:
+            raise ValueError("this handle has one shard")
+        return self
+
+    def numpy(self, *, rank=0):
+        """Read a single shard in host memory, converting bf16 to f32."""
+        self.on(rank)
         while (host := self._rank.read(self._value)) is None:
             if not self._rank.step(self._value):
                 raise RuntimeError("this output does not fit in its stage's memory next to what requests read")
@@ -141,6 +179,12 @@ class Rows:
         self.handle = handle
         self.first = first
         self.rows = rows
+
+    def at(self, tokens) -> Placement:
+        return self.handle._place(tokens, self.first, self.rows)
+
+    def on(self, rank) -> "Rows":
+        return Rows(self.handle.on(rank), self.first, self.rows)
 
 
 def own_value(name: str, handle: Handle, rank) -> int:
@@ -176,7 +220,9 @@ class LocalStage:
     def __call__(self, **inputs):
         if unknown := sorted(set(inputs) - set(self._inputs)):
             raise ValueError(f"the stage has no input {unknown[0]!r} (its inputs: {sorted(self._inputs)})")
-        arrays = {name: stage_input(name, value, self._inputs[name], self._rank) for name, value in inputs.items()}
+        from .shards import shard
+        arrays = {name: stage_input(name, shard(value, 0, 1), self._inputs[name], self._rank)
+                  for name, value in inputs.items()}
         outputs = {name: Handle(self._rank, *output) for name, *output in self._rank.call(self._stage, arrays)}
         return outputs if len(outputs) > 1 else next(iter(outputs.values()))
 
@@ -229,16 +275,23 @@ class Program:
         self.close()
 
 
-def start(*, device: int = 0, **parts) -> Program:
-    """Build stages and engines on GPU `device`, in this process and on this thread:
+def start(*, device=None, devices=None, transfer_memory=256 << 20, **parts) -> Program:
+    """Build stages and engines on one local device or a list of devices.
 
         with oi.start(vision=vision, lm=engine) as p:
             image = p.vision(patches=patches)
             p.lm.generate([tokens], 32, inputs=[{"media": image.at(5)}])
 
-    Each has the memory it was described with. On one GPU they cannot run at the same time, so they
-    do hold each other up; apart from that they share nothing.
+    With `device=0` each component runs in the current process. With `devices=[0, 1]`
+    each rank has a local worker process. Components can share the same ranks.
     """
     if not parts:
         raise ValueError("oi.start needs at least one stage or engine: oi.start(name=...)")
-    return Program(_gpu_index(device), parts)
+    if devices is not None:
+        if device is not None:
+            raise ValueError("device and devices are mutually exclusive")
+        from .local import LocalProgram
+        return LocalProgram(devices, transfer_memory, parts)
+    if any(isinstance(p, Stage) and len(p._archives) > 1 for p in parts.values()):
+        raise ValueError("a multi-rank stage needs devices=")
+    return Program(_gpu_index(0 if device is None else device), parts)

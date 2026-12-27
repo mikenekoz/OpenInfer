@@ -504,15 +504,57 @@ def test_non_chunkable_append_call_and_limits():
     assert req_big.generated is None and req_big.failed is not None
     assert req_big.failed[1] is True and "exceeding max_tokens=8" in req_big.failed[0]
 
-    # Calling .scan on non-chunkable entry: rejected.
+    auto = FakeRequest([1, 2, 3])
+    _run_one(lambda p, r: generate(p.lm.full, r.tokens), parts, auto)
+    assert [op["op"] for op in json.loads(auto.generated[4])] == ["call", "loop"]
+
+    # Explicit scans still require a chunkable entry.
     req_scan = FakeRequest([1, 2, 3])
-    _run_one(lambda p, r: generate(p.lm.full, r.tokens), parts, req_scan)
+    _run_one(lambda p, r: p.lm.full.loop(p.lm.full.scan(r.tokens)), parts, req_scan)
     assert req_scan.generated is None and req_scan.failed is not None
     assert req_scan.failed[1] is True and "not chunkable" in req_scan.failed[0]
 
 
 # ---------------------------------------------------------------------------
 # 2. Invalid plans MUST submit zero host and zero stage calls
+
+
+def test_loop_without_checkpoint_slots_cannot_start_a_shared_prompt(tmp_path):
+    state = oi.CacheGroup.state("ssm", checkpoint_align=4)
+
+    class Model(oi.Module):
+        def __init__(self):
+            self.ssm = state.entry(s=oi.CachePart([1], oi.i32))
+
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return {**self.advance(step), "ckpt": step.state(state).ckpt_slots}
+
+        @oi.entry(prefix_cache=True)
+        def advance(self, step):
+            return {"oi.next_ids": step.seq_lens, "live": step.state(state).out_slots}
+
+    lm = oi.Engine(Model(), tmp_path, memory=2 << 20, max_seq_len=16)
+    stage = _make_stage(tmp_path, _OneStage(), {"x": oi.Input([oi.P, 2], oi.f32)})
+    front = FakeFront({0: stage._archive})
+    with FakeHostPools({"prep": lambda n: np.zeros((n, 2), np.float32)}) as pools:
+        parts = {
+            "prep": _HostCall(pools, "prep", out=lambda n: oi.Input([n, 2], oi.f32)),
+            "enc": _ServedStage(front, 0, "enc", stage._archive),
+            "lm": _ServedEngine(front, 1, "lm", lm._archive),
+        }
+
+        def run(p, r):
+            p.enc(x=p.prep(2))
+            return oi.generate(p.lm.advance, r.tokens)
+
+        req = FakeRequest([1, 2, 3])
+        _run_one(run, parts, req)
+        assert req.failed and "ckpt_slots" in req.failed[0]
+        assert pools.submissions == [] and front.calls == []
+        req = FakeRequest([1, 2, 3])
+        _run_one(lambda p, r: p.lm.advance.loop(p.lm.read.scan(r.tokens)), parts, req)
+        assert req.generated and req.failed is None
 
 
 def test_invalid_plans_zero_submissions(tmp_path):

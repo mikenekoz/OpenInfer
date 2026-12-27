@@ -21,15 +21,15 @@
 //! named by scope in errors and traces, and consecutive nodes with equal stage form one group for
 //! layer-level GPU timing. Neither string is ever parsed here.
 //!
-//! The JSON format (version 2) is produced by `openinfer.trace` and can be saved to a file
-//! to reproduce an experiment.
+//! The JSON format (version 3; version 2 is also accepted with default stream and control edges)
+//! is produced by `openinfer.trace` and can be saved to a file to reproduce an experiment.
 
 mod expr;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cache::{CacheRef, CacheSpec};
 use crate::dtype::DType;
@@ -37,7 +37,8 @@ use crate::ops::{AttrScalar, AttrSchema, AttrType, AttrValue, OpDecl};
 
 pub use expr::{BinOp, Bindings, Expr, ExprError, Sym};
 
-pub const GRAPH_VERSION: u32 = 2;
+pub const GRAPH_VERSION: u32 = 3;
+pub const MAIN_STREAM: &str = "main";
 
 pub type TensorId = usize;
 
@@ -106,6 +107,23 @@ pub struct InputFill {
     pub repeat_last: bool,
 }
 
+/// Direction of a placement-generated point-to-point tensor transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Send,
+    Recv,
+}
+
+/// Placement-generated point-to-point transfer metadata on a [`Node`].
+/// The peer position within the node's communication group is read from `attrs["peer"]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transfer {
+    pub pair: u32,
+    pub direction: TransferDirection,
+}
+
 /// One kernel call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
@@ -120,6 +138,12 @@ pub struct Node {
     pub stage: String,
     /// The communication group the call runs in: given exactly when the op declares `comm`.
     pub comm: Option<String>,
+    /// Placement-generated point-to-point transfer metadata, if any.
+    pub transfer: Option<Transfer>,
+    /// Logical stream name (`"main"` by default).
+    pub stream: String,
+    /// Control-dependency predecessor node indices, strictly less than this node's index.
+    pub after: Vec<usize>,
 }
 
 /// A validated graph.
@@ -140,7 +164,7 @@ impl Graph {
             version: u32,
         }
         let Version { version } = serde_json::from_str(text).map_err(|e| GraphError::Json(e.to_string()))?;
-        if version != GRAPH_VERSION {
+        if !(2..=GRAPH_VERSION).contains(&version) {
             return Err(GraphError::Version(version));
         }
         let raw: RawGraph = serde_json::from_str(text).map_err(|e| GraphError::Json(e.to_string()))?;
@@ -428,6 +452,16 @@ struct RawNode {
     stage: String,
     #[serde(default)]
     comm: Option<String>,
+    #[serde(default)]
+    transfer: Option<Transfer>,
+    #[serde(default = "default_stream")]
+    stream: String,
+    #[serde(default)]
+    after: Vec<usize>,
+}
+
+fn default_stream() -> String {
+    MAIN_STREAM.to_owned()
 }
 
 /// An op name and where it was traced: `linear_bf16 at layers.3.mlp.experts` (just the op name
@@ -656,6 +690,7 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
         _ => true,
     };
     let mut nodes = Vec::with_capacity(raw.nodes.len());
+    let mut transfer_pairs = HashSet::new();
     for (index, n) in raw.nodes.into_iter().enumerate() {
         let decl = ops.get(n.op).ok_or_else(|| GraphError::Node {
             index,
@@ -716,6 +751,38 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             (false, Some(g)) => return Err(err(format!("node sets comm group {g:?}, but op does not declare comm"))),
             (false, None) => None,
         };
+        if let Some(tr) = n.transfer {
+            if comm.is_none() {
+                return Err(err("transfer node must declare comm".into()));
+            }
+            match attrs.iter().find(|(k, _)| k == "peer") {
+                Some((_, AttrValue::Int(p))) if *p >= 0 => {}
+                _ => return Err(err("transfer node requires non-negative integer attribute \"peer\"".into())),
+            }
+            match tr.direction {
+                TransferDirection::Send if n.inputs.len() != 1 || n.outputs.len() != 1 => {
+                    return Err(err("transfer send node must have 1 input and 1 output".into()));
+                }
+                TransferDirection::Recv if !n.inputs.is_empty() || n.outputs.len() != 1 => {
+                    return Err(err("transfer recv node must have 0 inputs and 1 output".into()));
+                }
+                _ => {}
+            }
+            if !transfer_pairs.insert(tr.pair) {
+                return Err(err(format!("transfer pair {} appears more than once in this graph", tr.pair)));
+            }
+        }
+        if n.stream.is_empty() {
+            return Err(err("stream name must not be empty".into()));
+        }
+        let mut after = n.after;
+        for &pred in &after {
+            if pred >= index {
+                return Err(err(format!("after predecessor {pred} must be earlier than node {index}")));
+            }
+        }
+        after.sort_unstable();
+        after.dedup();
         nodes.push(Node {
             op: n.op,
             inputs: n.inputs,
@@ -724,6 +791,9 @@ fn build(raw: RawGraph) -> Result<Graph, GraphError> {
             scope: n.scope,
             stage: n.stage,
             comm,
+            transfer: n.transfer,
+            stream: n.stream,
+            after,
         });
     }
 

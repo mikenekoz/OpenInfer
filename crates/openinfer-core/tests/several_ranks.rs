@@ -16,7 +16,7 @@ use openinfer_core::config::{check_ranks, resolve, Resolved};
 use openinfer_core::engine::lower::Lowered;
 use openinfer_core::engine::plan::{Op, Operation};
 use openinfer_core::engine::{
-    build_engine_on, build_follower_on, HostTensor, InputValue, NewRequest, PlacedRows, Sampling,
+    build_engine_on, build_follower_on, Device, HostTensor, InputValue, NewRequest, PlacedRows, Sampling,
 };
 use openinfer_core::rank::Rank;
 use openinfer_core::stage::{build_stage, resolve_stage};
@@ -215,4 +215,58 @@ fn ranks_that_do_not_fit_together_are_refused() {
     assert!(e.unwrap_err().contains("\"media\""));
     let e = with(&|a| a["model"]["entries"][0]["graph"]["tensors"][3]["name"] = json!("oi.positions"));
     assert!(e.unwrap_err().contains("\"oi.positions\""));
+}
+
+#[test]
+fn multi_rank_mismatched_buckets_fail_before_capture() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let follower = std::thread::spawn(move || {
+        let rank = Rank::new(0);
+        let mut job = job(Rendezvous::join(&addr, config(1)).unwrap());
+        let mut a = archive("mismatch-follower", 1 << 20);
+        a["engine"]["executor"]["buckets"] = json!([1, 2]);
+        build_follower_on(&rank, resolved(&a), &mut job).err().unwrap().to_string()
+    });
+    let rank = Rank::new(0);
+    let mut job = job(Rendezvous::host(listener, config(0)).unwrap());
+    let mut a = archive("mismatch-leader", 1 << 20);
+    a["engine"]["executor"]["buckets"] = json!([1, 2, 4]);
+    let leader_err = build_engine_on(&rank, resolved(&a), Some(&mut job)).err().unwrap().to_string();
+    let follower_err = follower.join().unwrap();
+    assert!(leader_err.contains("capture plan"), "{leader_err}");
+    assert!(follower_err.contains("capture plan"), "{follower_err}");
+}
+
+#[test]
+fn multi_rank_same_capture_plan_with_op_detail_succeeds_and_arms() {
+    use openinfer_core::trace::GpuDetail;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sr-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let trace_f = dir.join("f.json");
+    let trace_l = dir.join("l.json");
+
+    let follower = std::thread::spawn(move || {
+        let rank = Rank::new(0);
+        let mut job = job(Rendezvous::join(&addr, config(1)).unwrap());
+        let mut a = archive("op-follower", 1 << 20);
+        a["trace"] = json!({"path": trace_f, "steps": [0, 1], "gpu": "op"});
+        let (follower, _) = build_follower_on(&rank, resolved(&a), &mut job).unwrap();
+        follower.device().gpu_timing()
+    });
+    let rank = Rank::new(0);
+    let mut job = job(Rendezvous::host(listener, config(0)).unwrap());
+    let mut a = archive("op-leader", 1 << 20);
+    a["trace"] = json!({"path": trace_l, "steps": [0, 1], "gpu": "op"});
+    let res = resolved(&a);
+    let trace = res.trace.clone().unwrap();
+    let (mut engine, _) = build_engine_on(&rank, res, Some(&mut job)).unwrap();
+    assert_eq!(engine.device().gpu_timing(), GpuDetail::Op);
+    let id = engine.arm(&trace).unwrap();
+    engine.disarm(id).unwrap();
+    assert_eq!(follower.join().unwrap(), GpuDetail::Op);
+    let _ = std::fs::remove_dir_all(&dir);
 }

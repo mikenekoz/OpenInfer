@@ -363,6 +363,105 @@ def test_a_graph_for_prefill(empty_checkpoint):  # noqa: F811
         oi.Engine(Fickle(), empty_checkpoint, memory=1 << 20, max_seq_len=16)
 
 
+@pytest.mark.skipif(_core.CUDA and not has_gpu(), reason="no NVIDIA GPU available")
+@pytest.mark.parametrize("chunkable,policy,writes,start", [
+    (False, None, True, 0), (False, True, True, 8), (True, None, True, 8), (True, False, True, 0),
+    (True, None, False, 0),  # Reading a block table alone cannot populate a prefix.
+])
+def test_entry_prefix_cache_after_reload(empty_checkpoint, tmp_path, chunkable, policy, writes, start):
+    kv = oi.CacheGroup.paged("kv", block_size=4)
+
+    class Model(oi.Module):
+        def __init__(self):
+            self.cache = kv.entry(k=oi.CachePart([4], oi.i32))
+
+        @oi.entry(chunkable=chunkable, prefix_cache=policy)
+        def banana(self, step):
+            pages = step.paged(kv)
+            outputs = {"oi.next_ids": step.seq_lens, "pos": step.positions, "pages": pages.block_table}
+            if writes:
+                outputs["slots"] = pages.write_slots
+            return outputs
+
+    desc = oi.Engine(Model(), empty_checkpoint, memory=2 << 20, max_seq_len=16,
+                     max_tokens=12, max_rows=2, executor=oi.Serial(buckets=[]))
+    path = tmp_path / "cache.json"
+    desc.save(path)
+    with oi.Engine.load(path).start() as lm:
+        lm.generate([list(range(10))], 1)
+        lm.generate([list(range(8)) + [12, 13]], 1)
+        assert lm.last_outputs()["pos"].tolist() == list(range(start, 10))
+
+
+def test_prefix_writes_are_checked_per_entry_at_build_time(empty_checkpoint):
+    kv = oi.CacheGroup.paged("kv", block_size=4)
+    store = declare("store_by_table", "i32 ids[T], i32 table[B, M] -> cache i32 k[4]")
+
+    class Model(oi.Module):
+        def __init__(self, writes):
+            self.cache = kv.entry(k=oi.CachePart([4], oi.i32))
+            self.writes = writes
+
+        @oi.entry(prefix_cache=True)
+        def read(self, step):
+            table = step.paged(kv).block_table
+            if self.writes:
+                store(step.token_ids, table, out=[self.cache.k])
+            return step.token_ids
+
+        @oi.entry(positions="reuse", rewrite_kv=True)
+        def refine(self, step, x: oi.Input([oi.T], oi.i32)):
+            return {"oi.next_ids": step.seq_lens, "slots": step.paged(kv).write_slots, "x": x}
+
+        @oi.entry
+        def advance(self, step):
+            return {"oi.next_ids": step.seq_lens}
+
+    oi.Engine(Model(True), empty_checkpoint, memory=2 << 20, max_seq_len=16)
+    with pytest.raises(ValueError, match="read.*prefix_cache.*kv"):
+        oi.Engine(Model(False), empty_checkpoint, memory=2 << 20, max_seq_len=16)
+
+
+@pytest.mark.skipif(_core.CUDA and not has_gpu(), reason="no NVIDIA GPU available")
+def test_mixed_cache_loop_needs_no_checkpoint_slots(empty_checkpoint, tmp_path):
+    kv = oi.CacheGroup.paged("kv", block_size=4)
+    state = oi.CacheGroup.state("ssm", checkpoint_align=4)
+
+    class Model(oi.Module):
+        def __init__(self):
+            self.kv = kv.entry(k=oi.CachePart([4], oi.i32))
+            self.ssm = state.entry(s=oi.CachePart([1], oi.i32))
+
+        @oi.entry(chunkable=True)
+        def read(self, step):
+            return {**self.advance(step), "checkpoints": step.state(state).ckpt_slots}
+
+        @oi.entry(prefix_cache=True)
+        def advance(self, step):
+            pages, live = step.paged(kv), step.state(state)
+            return {"oi.next_ids": step.seq_lens, "pos": step.positions, "slots": pages.write_slots,
+                    "pages": pages.block_table, "before": live.in_slots, "after": live.out_slots}
+
+    desc = oi.Engine(Model(), empty_checkpoint, memory=2 << 20, max_seq_len=16, max_tokens=8,
+                     max_rows=1, executor=oi.Serial(buckets=[]), kv=oi.KVManager(state_units=8))
+    path = tmp_path / "mixed.json"
+    desc.save(path)
+    ops = [
+        {"entry": 0, "op": "scan", "start": 0, "end": 6, "source": None},
+        {"entry": 1, "op": "loop", "start": 0, "end": 0, "source": 0},
+    ]
+    with oi.Engine.load(path).start() as lm:
+        req = lm.submit(list(range(6)), 3, plan_json=json.dumps(ops))
+        assert lm.step() == [(req, 6, None)]
+        live = lm.last_outputs()["after"].tolist()
+        assert lm.step() == [(req, 7, None)]
+        assert lm.last_outputs()["before"].tolist() == live
+        assert lm.step() == [(req, 8, "length")]
+        ops[0].update(entry=1, op="call")
+        with pytest.raises(ValueError, match="ckpt_slots"):
+            lm.submit(list(range(6)), 1, plan_json=json.dumps(ops))
+
+
 def test_three_entries_with_hidden_edge_and_reload(empty_checkpoint, tmp_path):
     if _core.CUDA and not has_gpu():
         pytest.skip("no NVIDIA GPU available")

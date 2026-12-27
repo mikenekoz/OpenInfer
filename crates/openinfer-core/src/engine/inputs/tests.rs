@@ -252,3 +252,41 @@ fn spans_of_rows_name_the_value_and_the_row() {
     let other = digests(spans(vec![rows(b, 2, 0, 3)]));
     assert!(digests(one).iter().all(|d| !other.contains(d)));
 }
+
+#[test]
+fn peer_spans_follow_position_and_repeat_the_last_token() {
+    let defs = [ModelInput {
+        name: "x".into(),
+        dtype: DType::I32,
+        before: vec![],
+        after: vec![],
+        per_token: true,
+        outer: 1,
+        inner: 4,
+        default: vec![0; 4],
+        repeat_last: true,
+    }];
+    let peer = |x: &[i32]| {
+        let t = HostTensor {
+            shape: vec![x.len() as i64],
+            dtype: DType::I32,
+            bytes: x.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        };
+        RequestInputs::new(&defs, BTreeMap::from([("x".to_owned(), t.into())]), x.len(), &Values::default())
+            .unwrap()
+            .summary(&defs)
+    };
+    let spans = |x: &[i32]| {
+        let mut leader = RequestInputs::NONE;
+        leader.prompt = x.len();
+        leader.group = Some(GroupInputs { request: 10, peers: vec![peer(x)] });
+        leader.spans(&[], 0..4).into_iter().map(|s| (s.start, s.digest)).collect::<Vec<_>>()
+    };
+    let a = spans(&[0, 1, 2]);
+    assert_eq!(a, spans(&[0, 1, 2, 2]));
+    let b = spans(&[0, 1, 3]);
+    assert_eq!(a[0].0, 1);
+    assert_eq!(a[0], b[0]);
+    assert_ne!(a[1], b[1]);
+    assert!(spans(&[0, 0, 0]).is_empty());
+}

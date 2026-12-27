@@ -4,6 +4,7 @@ them through with made-up ops whose results say how they came about."""
 import json
 import random
 from collections import deque
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,8 @@ from openinfer.graph import trace_entries
 from openinfer.placement import place, place_entries
 
 F32, I32 = oi.f32, oi.i32
+MOVES = oi.Transfer(send="../../examples/comm/kernel/send.cu", recv="../../examples/comm/kernel/recv.cu")
+_SAMPLING = {"oi.next_ids", "oi.logprobs", "oi.top_logprobs.ids", "oi.top_logprobs.values"}
 
 
 @pytest.fixture
@@ -78,7 +81,7 @@ def trace(m):
 
 def play(graphs):
     """Run the graphs side by side. Returns, by rank, each graph's outputs and what it wrote to caches; and
-    the tensors sent."""
+    the transfers `(pair, from, to)` sent."""
     wires, sent = {}, []
 
     def run(rank, g):
@@ -95,16 +98,19 @@ def play(graphs):
 
         for node in data["nodes"]:
             op, inputs = data["ops"][node["op"]]["name"], [value(t) for t in node["inputs"]]
-            if op.startswith("oi.send."):
+            tr = node.get("transfer")
+            if tr is not None and tr["direction"] == "send":
                 to = node["attrs"]["peer"]
-                wires.setdefault((rank, to), deque()).append(inputs[0])
-                sent.append((rank, to))
+                wires.setdefault((rank, to), deque()).append((tr["pair"], inputs[0]))
+                sent.append((tr["pair"], rank, to))
                 continue
-            if op.startswith("oi.recv."):
+            if tr is not None and tr["direction"] == "recv":
                 wire = wires.setdefault((node["attrs"]["peer"], rank), deque())
                 while not wire:
                     yield
-                values[node["outputs"][0]] = wire.popleft()
+                sent_pair, item = wire.popleft()
+                assert sent_pair == tr["pair"]
+                values[node["outputs"][0]] = item
                 continue
             for i, t in enumerate(node["outputs"]):
                 info, result = data["tensors"][t], (op, i, *inputs)
@@ -128,18 +134,35 @@ def play(graphs):
     return [results[r] for r in range(len(graphs))], sent
 
 
-def check(graph, size):
+def check(graph, size, *, stage=False):
     """The placed graphs do what `graph` does; returns them."""
     [(want, wrote)], _ = play([graph])
-    parts = [place(graph, r, size)[0] for r in range(size)]
+    parts = [place(graph, r, size, MOVES, stage=stage)[0] for r in range(size)]
     results, sent = play(parts)
-    assert results[0][0] == want
+    if stage:
+        for r in range(size):
+            assert results[r][0] == want
+    else:
+        for k in want:
+            if k in _SAMPLING:
+                assert results[0][0][k] == want[k]
+        seen_debug = {}
+        for r, (outs, _) in enumerate(results):
+            if r > 0 and "oi.next_ids" in want:
+                assert outs["oi.next_ids"] == ("input", "oi.seq_lens")
+                assert not (_SAMPLING - {"oi.next_ids"}) & set(outs)
+            for k, v in outs.items():
+                if k not in _SAMPLING:
+                    assert v == want[k]
+                    seen_debug[k] = v
+        assert seen_debug == {k: v for k, v in want.items() if k not in _SAMPLING}
     everything = {}
     for _, written in results:
         for key, value in written.items():
             assert everything.setdefault(key, value) == value
     assert everything == wrote
-    assert len(sent) == len(place(graph, 0, size)[1])
+    assert [pair for pair, _, _ in sent] == list(range(len(sent)))
+    assert len(sent) == len(place(graph, 0, size, MOVES, stage=stage)[1])
     for part in parts:
         part.validate()
     return parts
@@ -147,6 +170,12 @@ def check(graph, size):
 
 def weights(graph):
     return {t["name"] for t in graph.data["tensors"] if t["kind"] == "weight"}
+
+
+def test_builtins_removed():
+    for name in ("all_reduce", "all_gather", "shift"):
+        assert not hasattr(oi, name)
+    assert oi.Transfer is not None
 
 
 def test_layers_on_two_ranks(ops):
@@ -161,10 +190,12 @@ def test_layers_on_two_ranks(ops):
     assert weights(a) == weights(graph) - weights(b) and set(a.params) == weights(a)
     entries = [[e["name"] for e in json.loads(g.cache.to_json())["groups"][0]["entries"]] for g in (a, b)]
     assert entries == [["layers.0.cache", "layers.1.cache"], ["layers.2.cache", "layers.3.cache"]]
-    # over once and back once, and h2 for the outputs
-    moves = place(graph, 0, 2)[1]
+    # extra debug outputs stay on the rank that computes them: no debug move for h2
+    assert set(a.data["outputs"]) == {"oi.next_ids", "h0", "h1"}
+    assert set(b.data["outputs"]) == {"oi.next_ids", "h2", "h3"}
+    moves = place(graph, 0, 2, MOVES)[1]
     assert [(m.source, m.target, m.made, m.needed) for m in moves] == [
-        (0, 1, "layers.1", "layers.2"), (1, 0, "layers.2", "an output"), (1, 0, "layers.3", "the model")]
+        (0, 1, "layers.1", "layers.2"), (1, 0, "layers.3", "the model")]
     assert str(moves[0]) == "rank 0 to 1: f32 [T, 8], from layers.1 to layers.2"
 
 
@@ -191,7 +222,7 @@ def test_a_rank_without_caches(ops):
     m.ranks, m.layers.ranks = [0], [1]
     a, b = check(trace(m), 2)
     assert [e["name"] for e in json.loads(a.cache.to_json())["groups"][0]["entries"]] == ["oi.none"]
-    # the first rank has every input a step is made of
+    # the first rank has every framework input a step is made of
     names = lambda g: {t["name"] for t in g.data["tensors"] if t["kind"] == "input"}  # noqa: E731
     assert "oi.cache.kv.write_slots" in names(a) and names(b) <= names(a)
     # and one that has no layer with a cache can still be told about it
@@ -215,22 +246,26 @@ def test_any_placement(ops, seed):
 
 
 def test_sets_of_ranks(ops):
-    # two halves, each on two ranks that do the same: every rank gets its counterpart's value
-    m = model(ops, debug=False)
+    # two halves, each on two ranks that do the same: every rank gets its counterpart's value,
+    # and rank-local debug outputs (h0, h1 on [0, 1]; h2, h3 on [2, 3]) stay where they are made
+    m = model(ops, debug=True)
     m.ranks = [0, 1]
     oi.split_layers(m.layers, [[0, 1], [2, 3]])
     parts = check(trace(m), 4)
     assert [n["attrs"]["peer"] for n in parts[1].data["nodes"] if "attrs" in n] == [3, 3]
-    m = model(ops)
+    assert set(parts[0].data["outputs"]) == {"oi.next_ids", "h0", "h1"}
+    assert set(parts[2].data["outputs"]) == {"oi.next_ids", "h2", "h3"}
+    # sampling output made on [2, 3] cannot reach [0] without broadcast or single-rank head
+    m = model(ops, debug=False)
     oi.split_layers(m.layers, [[0, 1], [2, 3]])
-    m.ranks = [0, 1]
-    with pytest.raises(ValueError, match=r"output 'h2' is read on ranks \[0\] and needs a value that layers.2 makes on \[2, 3\]"):
-        place(trace(m), 0, 4)
+    m.ranks = [2, 3]
+    with pytest.raises(ValueError, match=r"output 'oi.next_ids' is read on ranks \[0\] and needs a value that the model makes on \[2, 3\]"):
+        place(trace(m), 0, 4, MOVES)
     # one to all has to be said
     m = model(ops)
     m.layers[1].ranks = [1]
     with pytest.raises(ValueError, match=r"layers.2 runs on ranks \[0, 1\].*layers.1 makes on \[1\].*oi.broadcast"):
-        place(trace(m), 0, 2)
+        place(trace(m), 0, 2, MOVES)
     m = model(ops, layers=2)
     forward, layer = type(m).forward, m.layers[1]
     layer.ranks = [1]
@@ -291,7 +326,7 @@ def test_two_graphs(ops):
     m = Multi()
     m.ranks, m.layers[1].ranks = [0], [1]
     entries = trace_entries(m, oi.StepInputs(max_blocks=4))
-    by_rank = [place_entries(entries, r, 2)[0] for r in range(2)]
+    by_rank = [place_entries(entries, r, 2, MOVES)[0] for r in range(2)]
     for idx, entry in enumerate(entries):
         [(want, wrote)], _ = play([entry.graph])
         per_rank = [by_rank[r][idx].graph for r in range(2)]
@@ -335,8 +370,10 @@ def test_where_the_model_samples(ops, tmp_path, on):
 
     (tmp_path / "config.json").write_text('{"vocab_size": 64}')
     (tmp_path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
-    engine = oi.Engine(build, tmp_path, memory=1 << 20, max_seq_len=8, ranks=[[0, 1]])
-    # the tokens and their logprobs go to the rank that answers
+    # on == 0 needs zero moves, so transfer=None works!
+    engine = oi.Engine(build, tmp_path, memory=1 << 20, max_seq_len=8, ranks=[[0, 1]],
+                       transfer=None if on == 0 else MOVES)
+    assert engine.transfer == (None if on == 0 else MOVES)
     assert len(engine.moves) == (0 if on == 0 else 5)
 
     class Alternating(Model):
@@ -354,15 +391,105 @@ def test_where_the_model_samples(ops, tmp_path, on):
         m.ranks, m.head.ranks, m.other.ranks = [0], [on], [1 - on]
         return m
 
-    placed = oi.Engine(two_heads, tmp_path, memory=1 << 20, max_seq_len=8, ranks=[[0, 1]])
+    placed = oi.Engine(two_heads, tmp_path, memory=1 << 20, max_seq_len=8, ranks=[[0, 1]], transfer=MOVES)
     assert len(placed.moves) == 5
+
+
+def test_transfer_validation_and_legacy_archives(ops, tmp_path):
+    (tmp_path / "s.cu").write_text("// send\n")
+    (tmp_path / "r.cu").write_text("// recv\n")
+    tr = oi.Transfer(send=tmp_path / "s.cu", recv=tmp_path / "r.cu")
+    assert tr == oi.Transfer(str(tmp_path / "s.cu"), str(tmp_path / "r.cu"))
+    assert hash(tr) == hash(oi.Transfer(tmp_path / "s.cu", tmp_path / "r.cu"))
+    with pytest.raises(AttributeError):
+        tr.send = "other.cu"
+    with pytest.raises(FileNotFoundError, match="transfer send source"):
+        oi.Transfer(send=tmp_path / "missing.cu", recv=tmp_path / "r.cu")
+    with pytest.raises(TypeError, match="oi.Transfer or None"):
+        place(trace(model(ops)), 0, 2, transfer="bad")  # type: ignore[arg-type]
+
+    # missing Transfer when placement deduces a move reports tensor, modules, and both ranks
+    m = model(ops, layers=2, debug=False)
+    m.ranks = [0]
+    oi.split_layers(m.layers, 2)
+    with pytest.raises(ValueError, match=r"moving tensor .*f32 \[T, 8\].*from layers\.0 on rank 0 to layers\.1 on rank 1.*oi\.Transfer"):
+        place(trace(m), 0, 2)
+
+    # old archive referencing removed built-in openinfer/kernels/*.cu gives migration instructions
+    g = trace(model(ops, layers=1, debug=False))
+    legacy = json.loads(g.to_json())
+    legacy["ops"][0]["source"] = "/opt/site-packages/openinfer/kernels/all_reduce.cu"
+    legacy_path = tmp_path / "legacy_graph.json"
+    legacy_path.write_text(json.dumps(legacy))
+    with pytest.raises(ValueError, match="built-in communication kernels were removed.*oi.Transfer.*trace the model again"):
+        oi.Graph.load(legacy_path)
+
+
+def test_stage_placement_and_unused_step_input_pruning(ops):
+    # Stage placement: retains all outputs on all ranks, prunes unused stage inputs, injects no oi.seq_lens
+    class SplitStage(oi.Module):
+        def __init__(self):
+            self.left = oi.Module()
+            self.right = oi.Module()
+            self.left.ranks, self.right.ranks = [0], [1]
+            self.w0, self.w1 = oi.Parameter([8], F32), oi.Parameter([8], F32)
+
+        def forward(self, x0, x1):
+            with oi.scope(self.left):
+                a = oi.broadcast(ops["mul"](x0, self.w0))
+            with oi.scope(self.right):
+                b = oi.broadcast(ops["mul"](x1, self.w1))
+            return {"a": a, "b_half": b.slice(1, 0, 4)}
+
+    stage_graph = oi.trace(SplitStage(), inputs={"x0": oi.Input([oi.P, 8], F32), "x1": oi.Input([oi.P, 8], F32)})
+    s0, s1 = check(stage_graph, 2, stage=True)
+    for g in (s0, s1):
+        in_names = {t["name"] for t in g.data["tensors"] if t["kind"] == "input"}
+        assert "oi.seq_lens" not in in_names
+        assert set(g.data["outputs"]) == {"a", "b_half"}
+        assert g.shapes(P=5)[g.data["outputs"]["b_half"]] == [5, 4]
+    assert {t["name"] for t in s0.data["tensors"] if t["kind"] == "input"} == {"x0"}
+    assert {t["name"] for t in s1.data["tensors"] if t["kind"] == "input"} == {"x1"}
+
+    # Stage rejects caches even under Module.ranks
+    m_cached = model(ops, layers=2, cached=True)
+    m_cached.ranks = [0]
+    oi.split_layers(m_cached.layers, 2)
+    with pytest.raises(ValueError, match="cannot have caches"):
+        place(trace(m_cached), 0, 2, MOVES, stage=True)
+
+    # Engine placement prunes unused step.input on rank 0 while keeping oi.* system inputs
+    class FollowerInput(oi.Module):
+        def __init__(self):
+            self.ranks = [0]
+            self.sub = oi.Module()
+            self.sub.ranks = [1]
+            self.w = oi.Parameter([8], F32)
+
+        def forward(self, step):
+            _ = step.token_ids
+            with oi.scope(self.sub):
+                feat = step.input("follower_only", [oi.T, 8], F32)
+                y = ops["mul"](feat, self.w)
+            return {"oi.next_ids": step.seq_lens, "sub_y": y}
+
+    fg = trace(FollowerInput())
+    p0, moves0 = place(fg, 0, 2)
+    p1, moves1 = place(fg, 1, 2)
+    assert moves0 == [] and moves1 == []
+    in0 = {t["name"] for t in p0.data["tensors"] if t["kind"] == "input"}
+    in1 = {t["name"] for t in p1.data["tensors"] if t["kind"] == "input"}
+    assert "follower_only" not in in0 and "oi.token_ids" in in0
+    assert "follower_only" in in1
+    assert set(p0.data["outputs"]) == {"oi.next_ids"}
+    assert set(p1.data["outputs"]) == {"oi.next_ids", "sub_y"}
 
 
 def test_mistakes(ops, tmp_path):
     m = model(ops)
     m.layers[0].ranks = [2]
     with pytest.raises(ValueError, match="layers.0 is to run on rank 2, but the engine has 2"):
-        place(trace(m), 0, 2)
+        place(trace(m), 0, 2, MOVES)
     for wrong in ([], [0, 0], 1, [-1], ["a"]):
         m = model(ops)
         m.layers[1].ranks = wrong
@@ -373,7 +500,7 @@ def test_mistakes(ops, tmp_path):
     m.layers[1].ranks = [1]
     m.layers[1].cache = m.layers[0].cache
     with pytest.raises(ValueError, match="use the same cache"):
-        place(trace(m), 0, 2)
+        place(trace(m), 0, 2, MOVES)
     # also when the two uses are in different @oi.entry methods
     kv = oi.CacheGroup.paged("kv", block_size=4)
 
@@ -402,7 +529,7 @@ def test_mistakes(ops, tmp_path):
     traced = trace_entries(shared, oi.StepInputs(max_blocks=4))
     for rank in (0, 1):
         with pytest.raises(ValueError, match="use the same cache"):
-            place_entries(traced, rank, 2)
+            place_entries(traced, rank, 2, MOVES)
     with pytest.raises(ValueError, match="cannot be given"):
         oi.split_layers(m.layers, 3)
     # a stage is on one rank
@@ -415,7 +542,7 @@ def test_mistakes(ops, tmp_path):
             return ops["square"](x, x)
 
     graph = oi.trace(One(), inputs={"x": oi.Input([oi.P, 2], F32)})
-    with pytest.raises(NotImplementedError, match="a stage runs on one rank"):
+    with pytest.raises(ValueError, match="placement needs a multi-rank stage"):
         oi.Stage(graph, tmp_path, memory=1 << 20, max_items=2)
 
 
@@ -431,13 +558,24 @@ def test_an_engine_of_placed_layers(ops, tmp_path):
 
     # which also has the Rust side play the copies through
     # a group that is not used is not made
-    lm = oi.Engine(build, tmp_path, memory=1 << 20, max_seq_len=8, ranks=[[0, 1]], groups={"tp": 2})
-    assert len(lm.moves) == 3 and lm._groups == {"world_size": 2, "groups": {"oi.ranks": [[0, 1]]}}
+    lm = oi.Engine(build, tmp_path, memory=1 << 20, max_seq_len=8, ranks=[[0, 1]], groups={"tp": 2}, transfer=MOVES)
+    assert len(lm.moves) == 2 and lm.transfer == MOVES
+    assert lm._groups == {"world_size": 2, "groups": {"oi.ranks": [[0, 1]]}}
+    assert Path(MOVES.send).is_file() and Path(MOVES.recv).is_file()
+
     broken = [json.dumps(a) for a in lm._archives]
+    # peer mismatch
     other = json.loads(broken[1])
-    sends = next(n for n in other["model"]["entries"][0]["graph"]["nodes"] if "peer" in n.get("attrs", {}))
+    sends = next(n for n in other["model"]["entries"][0]["graph"]["nodes"] if "transfer" in n)
     sends["attrs"]["peer"] = 1
-    with pytest.raises(ValueError, match="wait for each other for good"):
+    with pytest.raises(ValueError, match="peer mismatch"):
+        _core.check_ranks([broken[0], json.dumps(other)], json.dumps(lm._groups))
+
+    # pair mismatch
+    other = json.loads(broken[1])
+    first_tr = next(n for n in other["model"]["entries"][0]["graph"]["nodes"] if "transfer" in n)
+    first_tr["transfer"]["pair"] = 99
+    with pytest.raises(ValueError, match="transfer pair 0 cannot meet transfer pair 99"):
         _core.check_ranks([broken[0], json.dumps(other)], json.dumps(lm._groups))
 
     # build(groups) returning a Module with multiple @oi.entry methods is called once per rank in a replica
@@ -461,6 +599,120 @@ def test_an_engine_of_placed_layers(ops, tmp_path):
         calls.append(groups)
         return TwoEntryPlaced()
 
-    lm2 = oi.Engine(build_module, tmp_path, memory=1 << 20, max_seq_len=16, ranks=[[0, 1], [2, 3]])
+    lm2 = oi.Engine(build_module, tmp_path, memory=1 << 20, max_seq_len=16, ranks=[[0, 1], [2, 3]], transfer=MOVES)
     assert len(calls) == 2
     assert [e["name"] for e in lm2._archives[0]["model"]["entries"]] == ["read", "step_one"]
+
+
+def test_placement_remaps_after_and_preserves_stream(ops):
+    class OnlyZero(oi.Module):
+        def __init__(self):
+            self.w = oi.Parameter([8], F32)
+
+        def forward(self, x):
+            return ops["mul"](x, self.w)
+
+    class Both(oi.Module):
+        def __init__(self):
+            self.w = oi.Parameter([8], F32)
+
+        def forward(self, x):
+            return ops["mul"](x, self.w)
+
+    class M(oi.Module):
+        def __init__(self):
+            self.table = oi.Parameter([64, 8], F32)
+            self.only0 = OnlyZero()
+            self.only0.ranks = [0]
+            self.both = Both()
+
+        def forward(self, step):
+            x = ops["embed"](step.token_ids, self.table)  # node 0 on both ranks, main
+            with oi.stream("link", after=x):
+                _ = self.only0(x)  # node 1 on rank 0 only, link, after=[0]
+                y = self.both(x)   # node 2 on both ranks, link, after=[0]
+            return {"oi.next_ids": ops["pick"](y, step.sample_indices)}
+
+    g = trace(M())
+    assert [n.get("after", []) for n in g.data["nodes"]] == [[], [0], [0], []]
+
+    r0, _ = place(g, 0, 2)
+    r1, _ = place(g, 1, 2)
+    r0.validate()
+    r1.validate()
+    # Rank 0 keeps node 1 (after=[0]) and node 2 (redundant after=[0] dropped by same-stream order).
+    assert [(n.get("stream", "main"), n.get("after", [])) for n in r0.data["nodes"]] == [
+        ("main", []), ("link", [0]), ("link", []), ("main", []),
+    ]
+    # Rank 1 prunes node 1, so node 2 is the first kept node on "link" and retains after=[0]!
+    assert [(n.get("stream", "main"), n.get("after", [])) for n in r1.data["nodes"]] == [
+        ("main", []), ("link", [0]), ("main", []),
+    ]
+
+
+def test_placement_rejects_cross_rank_after_and_transfer_follows_producer_stream(ops):
+    class Producer(oi.Module):
+        def __init__(self):
+            self.w = oi.Parameter([8], F32)
+
+        def forward(self, x):
+            return ops["mul"](x, self.w)
+
+    class Consumer(oi.Module):
+        def __init__(self):
+            self.w = oi.Parameter([8], F32)
+
+        def forward(self, x):
+            return ops["mul"](x, self.w)
+
+    # Cross-rank after where consumer is kept on rank 1 while producer runs only on rank 0 -> error.
+    class BadCrossRankAfter(oi.Module):
+        def __init__(self):
+            self.table = oi.Parameter([64, 8], F32)
+            self.prod = Producer()
+            self.prod.ranks = [0]
+            self.cons = Consumer()
+
+        def forward(self, step):
+            x = ops["embed"](step.token_ids, self.table)
+            p = self.prod(x)
+            with oi.stream("link", after=p):
+                y = self.cons(x)
+            return {"oi.next_ids": ops["pick"](y, step.sample_indices)}
+
+    g_bad = trace(BadCrossRankAfter())
+    place(g_bad, 0, 2)[0].validate()
+    with pytest.raises(ValueError, match="waits via after"):
+        place(g_bad, 1, 2)
+
+    # Producer on rank 0 inside stream "link", consumer on rank 1 -> send & recv follow "link"!
+    class StreamTransfer(oi.Module):
+        def __init__(self):
+            self.ranks = [0]
+            self.table = oi.Parameter([64, 8], F32)
+            self.prod = Producer()
+            self.prod.ranks = [0]
+            self.cons = Consumer()
+            self.cons.ranks = [1]
+
+        def forward(self, step):
+            x = ops["embed"](step.token_ids, self.table)
+            with oi.stream("link"):
+                p = self.prod(x)
+            y = self.cons(p)
+            return {"oi.next_ids": ops["pick"](y, step.sample_indices), "y": y}
+
+    g_xfer = trace(StreamTransfer())
+    r0, _ = place(g_xfer, 0, 2, MOVES)
+    r1, _ = place(g_xfer, 1, 2, MOVES)
+    r0.validate()
+    r1.validate()
+    sends_r0 = [n for n in r0.data["nodes"] if r0.data["ops"][n["op"]]["name"].startswith("oi.send.")]
+    recvs_r1 = [n for n in r1.data["nodes"] if r1.data["ops"][n["op"]]["name"].startswith("oi.recv.")]
+    assert len(sends_r0) == 1 and sends_r0[0].get("stream") == "link"
+    assert len(recvs_r1) == 1 and recvs_r1[0].get("stream") == "link"
+    # Return transfer from cons (on main) follows "main" (omitted stream key).
+    sends_r1 = [n for n in r1.data["nodes"] if r1.data["ops"][n["op"]]["name"].startswith("oi.send.")]
+    recvs_r0 = [n for n in r0.data["nodes"] if r0.data["ops"][n["op"]]["name"].startswith("oi.recv.")]
+    assert len(sends_r1) == 1 and sends_r1[0].get("stream", "main") == "main"
+    assert len(recvs_r0) == 1 and recvs_r0[0].get("stream", "main") == "main"

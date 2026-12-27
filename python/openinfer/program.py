@@ -206,8 +206,8 @@ class _Part:
 class _ServedStage(_Part):
     """Deferred stage part: calling it infers output shapes and records a stage op in the plan."""
 
-    def __init__(self, front, part: int, name: str, archive: dict, infer_shapes=None):
-        self._spec = StageSpec.from_archive(name, part, archive, front, infer_shapes=infer_shapes)
+    def __init__(self, front, part: int, name: str, archive: dict, infer_shapes=None, archives=None):
+        self._spec = StageSpec.from_archive(name, part, archive, front, infer_shapes=infer_shapes, archives=archives)
 
     def __call__(self, **inputs):
         self._call.check()
@@ -317,17 +317,7 @@ def serve(run: Callable, *, checkpoint=None, devices: list[int] | None = None, t
     if devices is None:
         devices = list(range(ranks))
     checkpoint = engines[0]._archive["model"]["checkpoint"] if checkpoint is None else os.path.abspath(checkpoint)
-    spec = json.dumps({
-        "version": _core.PROGRAM_VERSION,
-        "parts": [{"name": name, "ranks": part.ranks,
-                   "archive": {"stage": part._archive} if isinstance(part, Stage) else {"engine": part._archives},
-                   "groups": None if isinstance(part, Stage) else part._groups}
-                  for name, part in placed.items()],
-        "devices": devices,
-        "checkpoint": checkpoint,
-        "transfer_memory": transfer_memory,
-    })
-    _core.check_program(spec)
+    spec = _program_spec(placed, devices, transfer_memory, checkpoint=checkpoint)
     settings = dict(host=host, port=port, model=served_model_name, sampling_defaults=sampling_defaults,
                     max_pending=max_pending, timeout=timeout)
     settings = json.dumps({k: _to_json(k, v) for k, v in settings.items() if v is not _UNSET})
@@ -345,15 +335,15 @@ def serve(run: Callable, *, checkpoint=None, devices: list[int] | None = None, t
     pools = HostPools({name: (f.function, f.workers) for name, f in functions.items()})
     ranks_running = None
     try:
-        ranks_running = _Ranks(len(devices), _environment(engines, devices))
+        ranks_running = _Ranks(len(devices), _environment(list(placed.values()), devices))
         front = ranks_running.connect(spec)
         served: dict[str, _Part] = {name: _HostCall(pools, name, f.out) for name, f in functions.items()}
         for i, (name, part) in enumerate(placed.items()):
             is_stage = isinstance(part, Stage)
             served[name] = (
-                _ServedStage(front, i, name, part._archive)
+                _ServedStage(front, i, name, part._archive, archives=part._archives)
                 if is_stage
-                else _ServedEngine(front, i, name, part._archive)
+                else _ServedEngine(front, i, name, part._archives)
             )
         with _Runs(run, served) as runs, _signals(front.stop):
             front.serve(settings, body_memory, runs.start)
@@ -369,20 +359,30 @@ def serve(run: Callable, *, checkpoint=None, devices: list[int] | None = None, t
                 ranks_running.stop()
 
 
-def _engine_graphs(archive: dict) -> list[dict]:
-    """Every entry graph of an engine archive (v2 `model.entries`)."""
-    model = archive["model"]
-    return [entry["graph"] for entry in model["entries"]]
+def _program_spec(placed, devices, transfer_memory, *, checkpoint="", manual=False):
+    spec = json.dumps({
+        "version": _core.PROGRAM_VERSION,
+        "manual": manual,
+        "parts": [{"name": name, "ranks": part.ranks,
+                   "archive": {"stage" if isinstance(part, Stage) else "engine": part._archives},
+                   "groups": part._groups} for name, part in placed.items()],
+        "devices": devices,
+        "checkpoint": checkpoint,
+        "transfer_memory": transfer_memory,
+    })
+    _core.check_program(spec)
+    return spec
 
 
-def _environment(engines: list[Engine], devices: list[int]) -> dict[str, str]:
+def _environment(parts: list[Engine | Stage], devices: list[int]) -> dict[str, str]:
     """What the rank processes need to know to reach each other's GPUs."""
-    for engine in engines:
-        for archive in engine._archives:
-            for graph in _engine_graphs(archive):
+    from .engine import model_graphs
+    for part in parts:
+        for archive in part._archives:
+            for graph in model_graphs(archive):
                 find_library(graph)
     env = dict(os.environ)
-    if any(len({devices[r] for r in replica}) < len(replica) for e in engines for replica in e.ranks):
+    if any(len({devices[r] for r in replica}) < len(replica) for part in parts for replica in part.ranks):
         env.setdefault("NCCL_MULTI_RANK_GPU_ENABLE", "1")  # for trying things out on one GPU
     return env
 

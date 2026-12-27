@@ -13,6 +13,10 @@ use openinfer_core::ops::{Compiler, OpRegistry};
 
 mod common;
 
+// Device-wide synchronization and intentional capture failures must not
+// invalidate a concurrent test's CUDA Graph capture in the same process.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use common::gpu::{assert_close, kernel, values, Gpu, KERNELS};
 
 #[test]
@@ -134,6 +138,7 @@ fn fill_weights(gpu: &Gpu, exec: &openinfer_core::exec::Executor) {
 /// flight at once.
 #[test]
 fn executor_runs_a_model() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use openinfer_api::graph::Bindings;
     use openinfer_core::exec::{ExecConfig, Executor};
     use openinfer_core::graph::resolve_ops;
@@ -205,6 +210,7 @@ fn executor_runs_a_model() {
 /// GPU: it waits for its stream before freeing op state and staging memory.
 #[test]
 fn executor_drops_with_steps_in_flight() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use openinfer_api::graph::{Bindings, Graph};
     use openinfer_core::exec::{ExecConfig, Executor};
     use openinfer_core::graph::resolve_ops;
@@ -256,6 +262,7 @@ fn executor_drops_with_steps_in_flight() {
 /// node gives, including a batch padded up to a bucket.
 #[test]
 fn graphs_match_eager_steps() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use openinfer_api::graph::Bindings;
     use openinfer_core::exec::{ExecConfig, Executor};
     use openinfer_core::graph::resolve_ops;
@@ -311,6 +318,7 @@ fn graphs_match_eager_steps() {
 /// calibration maps them into the CPU interval the step ran in.
 #[test]
 fn stamped_steps_match_plain_ones() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use openinfer_api::graph::Bindings;
     use openinfer_core::exec::{ExecConfig, Executor, Stamps};
     use openinfer_core::graph::resolve_ops;
@@ -361,6 +369,7 @@ fn stamped_steps_match_plain_ones() {
 /// An op that synchronizes in oi_run breaks the capture; the error names the node.
 #[test]
 fn capture_errors_name_the_op() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use openinfer_api::graph::{Bindings, Graph};
     use openinfer_core::exec::{ExecConfig, Executor};
     use openinfer_core::graph::resolve_ops;
@@ -372,11 +381,13 @@ fn capture_errors_name_the_op() {
         &source,
         r#"#include <cuda_runtime.h>
 #include <openinfer/kernel_abi.h>
-// Copies its input with a blocking copy: not allowed while a CUDA graph is captured.
+// The explicit stream synchronization invalidates capture. During eager execution
+// the copy still needs to be ordered before the executor's readback on this stream.
 OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi_tensor_t* out, int32_t,
                          const void*, size_t, void*, size_t, void* stream) {
     cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
-    cudaMemcpy(out[0].data, in[0].data, in[0].shape[0] * 4, cudaMemcpyDeviceToDevice);
+    cudaMemcpyAsync(out[0].data, in[0].data, in[0].shape[0] * 4, cudaMemcpyDeviceToDevice,
+                    static_cast<cudaStream_t>(stream));
     cudaGetLastError();
     return OI_OK;
 }
@@ -416,6 +427,7 @@ OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi
 /// captured bucket with padding rows pointing at the null unit.
 #[test]
 fn paged_kv_through_the_executor() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use openinfer_api::cache::CacheSpec;
     use openinfer_api::graph::{Bindings, Graph};
     use openinfer_core::cache::CachePools;
@@ -565,6 +577,7 @@ fn paged_kv_through_the_executor() {
 /// each one produces alone with no cache and no CUDA Graphs.
 #[test]
 fn engine_batches_and_caches_like_single_requests() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use openinfer_api::cache::CacheSpec;
     use openinfer_api::graph::{Bindings, Graph};
     use openinfer_api::prefix::{NamespaceKey, PrefixIndex};
@@ -710,4 +723,357 @@ fn engine_batches_and_caches_like_single_requests() {
     assert!(stats.graph_steps > 0, "decode steps replayed CUDA graphs: {stats:?}");
     assert!(batched.kv().stats().cached_units > 0);
     gpu.stream.synchronize().unwrap();
+}
+
+/// Multi-stream eager execution and CUDA Graph capture (fork -> cross-stream view/read-only
+/// parallel branches -> after -> merge -> tail join), switching buckets and replaying repeatedly.
+#[test]
+fn multi_stream_eager_and_graph_capture_match() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::exec::{ExecConfig, Executor, Stamps};
+    use openinfer_core::graph::resolve_ops;
+
+    const H: usize = 64;
+    let src = kernel;
+    let norm_attrs = serde_json::json!([["eps", "f32"], ["weight_offset_one", "i32"]]);
+    let norm = serde_json::json!({"eps": 1e-6, "weight_offset_one": 1});
+    let g = serde_json::json!({
+        "version": 3,
+        "ops": [
+            {"name": "rmsnorm_f32", "source": src("rmsnorm.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": norm_attrs},
+            {"name": "add_f32", "source": src("add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": [], "inplace": [[0, 0]]},
+            {"name": "silu_mul_f32", "source": src("silu_mul.cu"), "inputs": ["f32"], "outputs": ["f32"], "attrs": []},
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T", H], "dtype": "f32"},
+            {"kind": "weight", "id": 1, "name": "w1", "shape": [H], "dtype": "f32"},
+            {"kind": "weight", "id": 2, "name": "w2", "shape": [H], "dtype": "f32"},
+            {"kind": "activation", "id": 3, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "view", "id": 4, "of": 3, "offset": 0, "shape": ["T", H], "strides": [H, 1], "dtype": "f32"},
+            {"kind": "activation", "id": 5, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 6, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 7, "shape": ["T", H], "dtype": "f32"},
+            {"kind": "activation", "id": 8, "shape": ["T", H / 2], "dtype": "f32"},
+        ],
+        "nodes": [
+            // 0 (main): h = rmsnorm(x, w1)
+            {"op": 0, "inputs": [0, 1], "outputs": [3], "attrs": norm},
+            // 1 (link): branch_a = rmsnorm(view(h), w2)  (read-only parallel with node 2)
+            {"op": 0, "inputs": [4, 2], "outputs": [5], "stream": "link", "attrs": norm},
+            // 2 (main): branch_b = add(h, x)  (cannot overwrite h because link reads view(h))
+            {"op": 1, "inputs": [3, 0], "outputs": [6]},
+            // 3 (main, after=[1]): merged = add(branch_a, branch_b)
+            {"op": 1, "inputs": [5, 6], "outputs": [7], "after": [1]},
+            // 4 (link): out_silu = silu_mul(merged)  (runs on secondary stream, joined at tail)
+            {"op": 2, "inputs": [7], "outputs": [8], "stream": "link"},
+        ],
+        "outputs": {"merged": 7, "silu": 8},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let w1 = values(H, 41);
+    let w2 = values(H, 42);
+    let upload = |gpu: &Gpu, exec: &Executor| {
+        for (name, v) in [("w1", &w1), ("w2", &w2)] {
+            let staging = gpu.host.carve(v.len() as u64 * 4, MemTag::Staging).unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), staging.as_ptr().cast(), v.len());
+                backend::memcpy(exec.weight(name).unwrap().ptr(), staging.as_ptr() as u64, v.len() as u64 * 4).unwrap();
+            }
+        }
+    };
+    let t = |n: i64| Bindings { t: Some(n), ..Default::default() };
+    let mut eager = Executor::new(
+        graph.clone(),
+        ops.clone(),
+        &gpu.dev,
+        &gpu.host,
+        ExecConfig { max: t(8), input_slots: 2, graph_buckets: vec![], detail_groups: None },
+    )
+    .unwrap();
+    let mut graphed = Executor::new(
+        graph,
+        ops,
+        &gpu.dev,
+        &gpu.host,
+        ExecConfig { max: t(8), input_slots: 2, graph_buckets: vec![t(2), t(4)], detail_groups: None },
+    )
+    .unwrap();
+    assert!(graphed.is_multi_stream());
+    // Node 2 cannot overwrite tensor 3 (read concurrently by node 1 on "link"); node 3 may overwrite 5.
+    assert!(!graphed.plan().inplace.iter().any(|p| p.input == 3));
+    upload(&gpu, &eager);
+    upload(&gpu, &graphed);
+
+    let run = |exec: &mut Executor, rows: usize, seed: u64, stamped: bool| -> (Vec<u8>, Vec<u8>, bool) {
+        let x = values(rows * H, seed);
+        let mut step = exec.begin(t(rows as i64)).unwrap();
+        step.set("x", &x).unwrap();
+        let ticket = if stamped { step.submit_stamped(Stamps::Step) } else { step.submit() }.unwrap();
+        let out = exec.finish(ticket).unwrap();
+        if stamped {
+            let s = out.stamps().unwrap();
+            assert_eq!(s.len(), 4);
+            assert!(s.windows(2).all(|w| w[0] < w[1]), "{s:?}");
+        }
+        (out.bytes("merged").unwrap().to_vec(), out.bytes("silu").unwrap().to_vec(), out.used_graph())
+    };
+
+    // Switch buckets and replay repeatedly, comparing bit-for-bit against eager execution.
+    for (rows, seed, stamped, expect_graph) in [
+        (4, 1, false, true),
+        (2, 2, false, true),
+        (4, 3, true, true),
+        (3, 4, false, false),
+        (2, 5, true, true),
+        (4, 6, false, true),
+    ] {
+        let (gm, gs, used) = run(&mut graphed, rows, seed, stamped);
+        let (em, es, _) = run(&mut eager, rows, seed, false);
+        assert_eq!(used, expect_graph);
+        assert_eq!((gm, gs), (em, es));
+    }
+    assert_eq!((graphed.stats().graph_steps, graphed.stats().eager_steps), (5, 1));
+    gpu.stream.synchronize().unwrap();
+}
+
+/// Secondary stream capture error is caught by checking the actual launch stream's capture_status,
+/// leaving capture cleanly exited so eager execution continues to work.
+#[test]
+fn multi_stream_capture_checks_secondary_stream_and_recovers() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ms-cap-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad_src = dir.join("bad_aux_sync.cu");
+    std::fs::write(
+        &bad_src,
+        r#"#include <cuda_runtime.h>
+#include <openinfer/kernel_abi.h>
+OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t* in, int32_t, oi_tensor_t* out, int32_t,
+                         const void*, size_t, void*, size_t, void* stream) {
+    cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+    cudaMemcpyAsync(out[0].data, in[0].data, static_cast<size_t>(in[0].shape[0]) * 4, cudaMemcpyDeviceToDevice,
+                    static_cast<cudaStream_t>(stream));
+    cudaGetLastError();
+    return OI_OK;
+}
+"#,
+    )
+    .unwrap();
+    let g = serde_json::json!({
+        "version": 3,
+        "ops": [
+            {"name": "add_f32", "source": kernel("add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []},
+            {"name": "bad_aux_sync", "source": bad_src, "inputs": ["f32"], "outputs": ["f32"], "attrs": []},
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 1, "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 2, "shape": ["T"], "dtype": "f32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [0, 0], "outputs": [1]},
+            {"op": 1, "inputs": [1], "outputs": [2], "stream": "link"},
+        ],
+        "outputs": {"y": 2},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let t = |n: i64| Bindings { t: Some(n), ..Default::default() };
+
+    let err = Executor::new(
+        graph.clone(),
+        ops.clone(),
+        &gpu.dev,
+        &gpu.host,
+        ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![t(2)], detail_groups: None },
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("node 1 (bad_aux_sync)") && err.contains("cannot be captured"), "{err}");
+
+    let mut exec = Executor::new(
+        graph,
+        ops,
+        &gpu.dev,
+        &gpu.host,
+        ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![], detail_groups: None },
+    )
+    .unwrap();
+    let mut step = exec.begin(t(3)).unwrap();
+    step.set("x", &[1.0f32, 2.0, 3.0]).unwrap();
+    let ticket = step.submit().unwrap();
+    assert_eq!(exec.finish(ticket).unwrap().get::<f32>("y").unwrap(), [2.0, 4.0, 6.0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Inject a main-stream launch failure while a slow kernel is still running on a secondary stream:
+/// submit() must drain the secondary stream before returning (and before callers drop arenas or
+/// return cache leases).
+#[test]
+fn multi_stream_mid_enqueue_failure_drains_secondary_stream() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use openinfer_api::graph::{Bindings, Graph};
+    use openinfer_core::exec::{ExecConfig, Executor};
+    use openinfer_core::graph::resolve_ops;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ms-drain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let slow_src = dir.join("slow_aux.cu");
+    std::fs::write(
+        &slow_src,
+        r#"#include <cuda_runtime.h>
+#include <openinfer/kernel_abi.h>
+__global__ void slow_fill(float* out, int64_t n) {
+    unsigned long long start = clock64();
+    while (clock64() - start < 5000000ULL) {}
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = 42.0f;
+}
+OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t*, int32_t, oi_tensor_t* out, int32_t,
+                         const void*, size_t, void*, size_t, void* stream) {
+    int64_t n = out[0].shape[0];
+    slow_fill<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<float*>(out[0].data), n);
+    return cudaGetLastError() == cudaSuccess ? OI_OK : OI_ERR_CUDA;
+}
+"#,
+    )
+    .unwrap();
+    let fail_src = dir.join("fail_main.cu");
+    std::fs::write(
+        &fail_src,
+        r#"#include <openinfer/kernel_abi.h>
+OI_EXPORT int32_t oi_run(const oi_context_t*, const oi_tensor_t*, int32_t, oi_tensor_t*, int32_t,
+                         const void*, size_t, void*, size_t, void*) {
+    return OI_ERR_INVALID_ARG;
+}
+"#,
+    )
+    .unwrap();
+    let g = serde_json::json!({
+        "version": 3,
+        "ops": [
+            {"name": "slow_aux", "source": slow_src, "inputs": ["f32"], "outputs": ["f32"], "attrs": []},
+            {"name": "fail_main", "source": fail_src, "inputs": ["f32"], "outputs": ["f32"], "attrs": []},
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 1, "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 2, "shape": ["T"], "dtype": "f32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [0], "outputs": [1], "stream": "link"},
+            {"op": 1, "inputs": [0], "outputs": [2]},
+        ],
+        "outputs": {"a": 1, "b": 2},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let mut gpu = Gpu::new();
+    let ops = resolve_ops(&graph, &mut gpu.reg, &gpu.compiler).unwrap();
+    let t = |n: i64| Bindings { t: Some(n), ..Default::default() };
+    let mut exec = Executor::new(
+        graph,
+        ops,
+        &gpu.dev,
+        &gpu.host,
+        ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![], detail_groups: None },
+    )
+    .unwrap();
+    let mut step = exec.begin(t(4)).unwrap();
+    step.set("x", &[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+    let err = step.submit().unwrap_err().to_string();
+    assert!(err.contains("node 1 (fail_main)"), "{err}");
+    // Dropping the executor and synchronizing the device sees no error from in-flight work.
+    drop(exec);
+    backend::device_synchronize().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Building an engine with a multi-stream graph and `gpu: "op"` trace config downgrades GPU timing
+/// to `Step`, allows `Engine::arm` with the original `Op` CaptureSpec, and runs captured buckets.
+#[test]
+fn multi_stream_build_engine_downgrades_op_trace() {
+    let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use openinfer_core::config::resolve;
+    use openinfer_core::engine::{build_engine, Device, NewRequest, Sampling};
+    use openinfer_core::trace::GpuDetail;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ms-engine-op-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), [&2u64.to_le_bytes()[..], b"{}"].concat()).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"vocab_size": 64}"#).unwrap();
+
+    let archive = serde_json::json!({
+        "version": 2,
+        "model": {
+            "entries": [{
+                "name": "forward", "args": [], "chunkable": true, "positions": "append",
+                "graph": {
+                    "version": 3,
+                    "ops": [{"name": "add_f32", "source": kernel("add.cu"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []}],
+                    "tensors": [
+                        {"id": 0, "kind": "input", "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+                        {"id": 1, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+                        {"id": 2, "kind": "input", "name": "oi.cache.kv.block_table", "shape": ["B", 8], "dtype": "i32"},
+                        {"id": 3, "kind": "input", "name": "x", "shape": ["T"], "dtype": "f32", "default": 2.0},
+                        {"id": 4, "kind": "activation", "shape": ["T"], "dtype": "f32"},
+                        {"id": 5, "kind": "activation", "shape": ["T"], "dtype": "f32"},
+                    ],
+                    "nodes": [
+                        {"op": 0, "inputs": [3, 3], "outputs": [4], "stream": "link"},
+                        {"op": 0, "inputs": [4, 3], "outputs": [5]},
+                    ],
+                    "outputs": {"oi.next_ids": 1, "y": 5},
+                }
+            }],
+            "cache": {"version": 1, "base_block_size": 4, "groups": [
+                {"name": "kv", "kind": "paged", "block_size": 4,
+                 "entries": [{"name": "k", "parts": [{"name": "k", "shape": [4], "dtype": "i32"}]}]}
+            ]},
+            "manifest": {"version": 1, "ops": [], "targets": []},
+            "checkpoint": dir,
+        },
+        "engine": {"memory": 64 << 20, "max_seq_len": 32, "max_tokens": 16, "max_rows": 4,
+                   "executor": {"component": "serial", "buckets": [1, 2]}},
+        "trace": {"path": dir.join("trace.json"), "steps": [0, 2], "gpu": "op"},
+    })
+    .to_string();
+
+    let resolved = resolve(&archive).unwrap();
+    let trace = resolved.trace.clone().unwrap();
+    let (mut engine, _) = build_engine(resolved, 0, None).unwrap();
+    assert_eq!(engine.device().gpu_timing(), GpuDetail::Step);
+    assert!(engine.device().multi_stream());
+    let id = engine.arm(&trace).unwrap();
+    engine
+        .submit(
+            NewRequest {
+                prompt: vec![1, 2],
+                max_new_tokens: 2,
+                stop_tokens: vec![],
+                priority: 0,
+                sampling: Sampling::default(),
+                inputs: Default::default(),
+                trace_id: None,
+            },
+            1,
+        )
+        .unwrap();
+    for now in 2..=4 {
+        if engine.pending() == 0 {
+            break;
+        }
+        engine.step(now).unwrap();
+    }
+    assert_eq!(engine.pending(), 0);
+    engine.disarm(id).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

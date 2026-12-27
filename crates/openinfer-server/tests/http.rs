@@ -32,11 +32,16 @@ const MAX_SEQ_LEN: u32 = 64;
 struct FakeDevice {
     reply: Vec<i32>,
     eos: i32,
+    chunkable: bool,
     /// The disconnect test releases one device step at a time.
     steps: Option<Receiver<()>>,
 }
 
 impl Device for FakeDevice {
+    fn entry_policy(&self, _: usize) -> openinfer_core::engine::plan::EntryPolicy {
+        openinfer_core::engine::plan::EntryPolicy { chunkable: self.chunkable, ..Default::default() }
+    }
+
     fn has_input(&self, _name: &str) -> bool {
         true
     }
@@ -71,6 +76,16 @@ impl Device for FakeDevice {
 }
 
 fn server(max_pending: usize, steps: Option<Receiver<()>>, capture: Option<CaptureSpec>) -> Option<(Router, usize)> {
+    server_with_limit(max_pending, steps, capture, true, MAX_SEQ_LEN)
+}
+
+fn server_with_limit(
+    max_pending: usize,
+    steps: Option<Receiver<()>>,
+    capture: Option<CaptureSpec>,
+    chunkable: bool,
+    max_tokens: u32,
+) -> Option<(Router, usize)> {
     let checkpoint = std::env::var_os("OPENINFER_QWEN3_5_4B")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::home_dir().unwrap().join("models/Qwen3.5-4B"));
@@ -83,7 +98,7 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>, capture: Option<Captu
     let reply: Vec<i32> = tokenizer.encode(REPLY, false).unwrap().get_ids().iter().map(|&t| t as i32).collect();
     let n = reply.len();
     assert_eq!(reply.iter().collect::<HashSet<_>>().len(), n, "the scripted tokens must be distinct");
-    let device = FakeDevice { reply, eos: tokenizer.token_to_id("<|im_end|>").unwrap() as i32, steps };
+    let device = FakeDevice { reply, eos: tokenizer.token_to_id("<|im_end|>").unwrap() as i32, steps, chunkable };
     let vocab_size = tokenizer.get_vocab_size(true) as u32;
     drop(tokenizer);
     let cfg = ServeConfig {
@@ -108,7 +123,7 @@ fn server(max_pending: usize, steps: Option<Receiver<()>>, capture: Option<Captu
         let restore = StateRestore::FromCheckpoint { every: BLOCK };
         let kv = KvManager::new(&pools, restore, Box::new(NoneIndex), CheckpointPolicy::default()).unwrap();
         let cfg = EngineConfig {
-            limits: Limits { max_tokens: MAX_SEQ_LEN, max_rows: 1 },
+            limits: Limits { max_tokens, max_rows: 1 },
             vocab_size,
             max_seq_len: MAX_SEQ_LEN,
             namespace: NamespaceKey([0; 32]),
@@ -218,6 +233,22 @@ async fn discovery_and_request_errors() {
     }
     let malformed = send(&app, Request::post(COMPLETIONS).header(header::CONTENT_TYPE, "application/json"), "{").await;
     assert_eq!(json_body(malformed, StatusCode::BAD_REQUEST).await["error"]["param"], "body");
+}
+
+#[tokio::test]
+async fn whole_prompt_limit_is_checked_before_streaming() {
+    let Some((app, _)) = server_with_limit(1, None, None, false, 4) else { return };
+    for stream in [false, true] {
+        let response = post(&app, COMPLETIONS, json!({"prompt": [1,2,3,4,5], "stream":stream})).await;
+        let error = json_body(response, StatusCode::BAD_REQUEST).await;
+        assert_eq!(error["error"]["param"], "prompt");
+        assert!(error["error"]["message"].as_str().unwrap().contains("max_tokens"));
+    }
+    let within = post(&app, COMPLETIONS, json!({"prompt": [1,2,3,4], "max_tokens":2})).await;
+    json_body(within, StatusCode::OK).await;
+    let Some((scan, _)) = server_with_limit(1, None, None, true, 4) else { return };
+    let longer = post(&scan, COMPLETIONS, json!({"prompt": [1,2,3,4,5], "max_tokens":1})).await;
+    json_body(longer, StatusCode::OK).await;
 }
 
 #[tokio::test]

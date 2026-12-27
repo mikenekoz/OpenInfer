@@ -49,7 +49,7 @@ fn archive(dir: &Path, memory: u64) -> String {
         json!({"name": name, "source": source, "inputs": inputs, "outputs": [output], "attrs": attrs})
     };
     let comm_op = |name: &str, attrs: serde_json::Value, inplace: serde_json::Value| {
-        let source = format!("{}/../../python/openinfer/kernels/{name}.cu", env!("CARGO_MANIFEST_DIR"));
+        let source = format!("{}/../../examples/comm/kernel/{name}.cu", env!("CARGO_MANIFEST_DIR"));
         json!({"name": name, "source": source, "inputs": ["f32"], "outputs": ["f32"], "attrs": attrs,
                "inplace": inplace, "comm": true})
     };

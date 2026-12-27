@@ -20,8 +20,11 @@ from pathlib import Path
 import pytest
 
 import openinfer as oi
+from made_up import declare
 from openinfer import _core
 from test_graph import has_gpu
+
+COMM_DIR = str(Path(__file__).resolve().parents[2] / "examples" / "comm")
 
 pytest.importorskip("numpy")
 TOKENIZER = Path(os.environ.get("OPENINFER_QWEN3_5_4B", Path.home() / "models/Qwen3.5-4B"))
@@ -46,6 +49,11 @@ SCRIPT = """
 
     if GROUPS:                            # needs a compiler
         plus = oi.op("plus.cu")
+        sys.path.insert(0, COMM_DIR)
+        from collectives import all_reduce, make_transfer, shift
+        moves = make_transfer()
+    else:
+        moves = None
 
     class Plus(oi.Module):
         def __init__(self, rank):
@@ -64,13 +72,13 @@ SCRIPT = """
         def forward(self, step):
             n = step.seq_lens
             for group in self.groups.values():
-                n = oi.all_reduce(n, group)
+                n = all_reduce(n, group)
             if self.groups:
                 # 10 from rank 1 and 20 from rank 2, each on its own; then what the next but one rank has,
                 # from the one before twice; every rank had the same but for what it added
                 n = oi.broadcast(self.second(oi.broadcast(self.first(n))))
                 mine = plus(n, by=self.groups["all"].rank)
-                n = oi.shift(oi.shift(mine, self.groups["all"]), self.groups["all"])
+                n = shift(shift(mine, self.groups["all"]), self.groups["all"])
             return {"oi.next_ids": n, "media": step.input("media", [oi.T, 2], oi.f32)}
 
     class Odd(ValueError):                # does not survive pickling
@@ -109,6 +117,11 @@ SCRIPT = """
             except BaseException:
                 open(log, "w").write("cancelled")
                 raise
+        if command["do"] == "shards":
+            x = np.full((3, 2), command["add"], dtype=np.float32)
+            a = p.enc(x=oi.per_rank([x, x + 1]))
+            b = p.enc2(x=a[1:])
+            return p.lm.generate([5, 5, 5] + req.tokens, media=[a.on(1)[:1].at(0), b.at(1)])
         command["parent"]=os.getpid()
         if command["do"]=="threads":
             with ThreadPoolExecutor(4) as pool:
@@ -137,15 +150,16 @@ SCRIPT = """
         return p.lm.generate(tokens, media=[h.at(n * i) for i, h in enumerate(handles)])
 
     def stage(ranks):
-        return oi.Stage(oi.trace(Echo(), inputs={"x": oi.Input([oi.P, 2], oi.f32)}), checkpoint, memory=MEMORY,
-                        max_items=64, ranks=ranks)
+        def build(groups):
+            return oi.trace(Echo(), inputs={"x": oi.Input([oi.P, 2], oi.f32)})
+        return oi.Stage(build if len(ranks[0]) > 1 else build({}), checkpoint, memory=MEMORY, max_items=64, ranks=ranks)
 
     enc, enc2 = stage(ENC), stage(ENC2)
     two = oi.Stage(oi.trace(Two(), inputs={n: oi.Input([oi.P, 2], oi.f32) for n in "ab"}), checkpoint, memory=8 << 20,
                    max_items=64, ranks=TWO)
     lm = oi.Engine(lambda groups: oi.trace(Reader(groups), inputs=oi.StepInputs(max_blocks=0)), checkpoint, memory=LM_MEMORY,
                    max_seq_len=60, max_rows=4, executor=oi.Serial(buckets=[1, 2, 4]), ranks=LM,
-                   groups=GROUPS)
+                   groups=GROUPS, transfer=moves)
     sys.exit(oi.serve(run, work=oi.host(work, out=shapes, workers=2), enc=enc, enc2=enc2, two=two, lm=lm, checkpoint=tokenizer, devices=DEVICES,
                       transfer_memory=TRANSFER, body_memory=4 << 20, host="127.0.0.1", port=int(port),
                       served_model_name="m", timeout=20))
@@ -179,7 +193,7 @@ class Server:
     def __init__(self, tmp_path, placement, memory=8 << 20, transfer=2 << 20, wait=True):
         script = textwrap.dedent(SCRIPT)
         where = dict(LM_MEMORY=1 << 20, GROUPS=None, ENC2=[[0]], TWO=[[0]]) | (PLACEMENTS[placement] if isinstance(placement, str) else placement)
-        for name, value in {**where, "MEMORY": memory, "TRANSFER": transfer}.items():
+        for name, value in {**where, "MEMORY": memory, "TRANSFER": transfer, "COMM_DIR": COMM_DIR}.items():
             script = re.sub(rf"\b{name}\b", repr(value), script)
         (tmp_path / "program.py").write_text(script)
         (tmp_path / "config.json").write_text('{"vocab_size": 1000}')
@@ -444,6 +458,22 @@ def test_requests_that_hold_parts_of_what_others_need(tmp_path, placement):
 
 
 @needs_tokenizer
+def test_sharded_stages_and_engine_over_http(tmp_path):
+    pair = [[1, 0]]
+    server = Server(tmp_path, dict(ENC=pair, ENC2=pair, LM=pair, DEVICES=[0, 0]))
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(server.ask, [{"do": "shards", "add": i % 3} for i in range(9)]))
+        for status, answer in results:
+            assert status == 200, answer
+            assert answer["usage"]["completion_tokens"] == 2
+        code, err, left = server.stop()
+        assert (code, left) == (0, []), err
+    finally:
+        server.process.kill()
+
+
+@needs_tokenizer
 def test_a_handle_that_a_stage_and_an_engine_read(tmp_path):
     # three ranks: what the first makes goes to the second, for two inputs, and to the third
     server = Server(tmp_path, dict(ENC=[[0]], TWO=[[1]], LM=[[2]], DEVICES=[0, 0, 0]))
@@ -547,11 +577,14 @@ def test_wrong_programs(tmp_path):
                 return {"oi.next_ids": step.seq_lens, **extra}
         return oi.trace(Model(), inputs=oi.StepInputs(max_blocks=0))
 
+    reduce_op = declare("all_reduce", "i32 x[N] -> i32 y[N]", "comm")
+
     def lonely(groups):
         class Model(oi.Module):
             def forward(self, step):
                 x = step.seq_lens
-                return {"oi.next_ids": oi.all_reduce(x, groups["tp"]) if groups["tp"].rank == 0 else x}
+                tp = groups["tp"]
+                return {"oi.next_ids": reduce_op(x, comm=tp) if tp.rank == 0 else x}
         return oi.trace(Model(), inputs=oi.StepInputs(max_blocks=0))
 
     def run(p, req):
@@ -560,6 +593,7 @@ def test_wrong_programs(tmp_path):
     async def old_run(p, req):
         pass
 
+    several([[0, 1]], uneven)  # User inputs may be local to a follower.
     for call, error, match in [
         (lambda: oi.serve(old_run, lm=engine()), TypeError, "ordinary function"),
         (lambda: oi.serve(None, lm=engine()), TypeError, "must be a function"),
@@ -575,7 +609,7 @@ def test_wrong_programs(tmp_path):
         (lambda: several([[0, 1]]).save("x"), NotImplementedError, "oi.serve"),
         (lambda: several([[0, 1]], groups={"tp": 3}), ValueError, "for 3 ranks, but there are 2"),
         (lambda: several([[0, 1]], lambda g: None), TypeError, "a function that returns one"),
-        (lambda: several([[0, 1]], uneven), ValueError, 'rank 1 reads input "x"'),
+
         (lambda: several([[0, 1]], lonely, {"tp": 2}), ValueError, "wait for each other for good.*rank 1 is done"),
         (lambda: engine(ranks=[0]), ValueError, "a list of replicas"),
         (lambda: oi.host(3), TypeError, "takes a function"),

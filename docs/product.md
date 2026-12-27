@@ -199,6 +199,10 @@ oi.serve(run, lm=lm, devices=[0, 1, 2, 3])
 
 使用 `CacheGroup.paged` 和 `CacheGroup.state` 表达分页数据和定长状态，允许模型只使用其中一种或都不用。只读输入沿用值句柄。用户声明哪些数据可复用、哪些状态需要更新，框架从图中收集实际读写关系。不能可靠推导的位置推进和重放语义由用户显式声明。
 
+`@oi.entry` 的 `chunkable` 决定输入能否分块，`prefix_cache` 决定前缀能否跨请求复用。默认允许 `scan` 共享，整段调用默认私有。用户可用 `@oi.entry(prefix_cache=True)` 让整段调用只处理未命中的部分，也可以用 `@oi.entry(chunkable=True, prefix_cache=False)` 让分块计算保持私有。
+
+上例中的 `refine` 如需改写已有的分页缓存，可声明 `@oi.entry(positions="reuse", rewrite_kv=True)`。框架提前为可能改写的页分配私有空间，算子通过 `step.paged(group).write_slots` 写入原位置，序列长度保持不变。
+
 同一请求在入口之间切换时，由运行时统一管理资源。取消后停止提交后续计算，已提交的工作安全结束后再回收。被抢占后若丢失了仍要读取的中间结果，恢复过程必须把它补齐。
 
 ## 7. 第一版边界

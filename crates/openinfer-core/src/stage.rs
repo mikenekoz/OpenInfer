@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::comm::CommGroups;
+use crate::comm::{CommGroups, Job};
 use crate::device::{self, DeviceArena, HostArena, Stream};
 use crate::engine::build::compile_ops;
 use crate::engine::components::{config_err, device_err, exec_err};
@@ -58,6 +58,9 @@ pub struct StageArchive {
 #[serde(deny_unknown_fields)]
 pub struct StageModel {
     pub graph: Value,
+    /// Shape bindings may come from another rank's inputs after placement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grouped: bool,
     pub manifest: Value,
     /// Absolute path.
     pub checkpoint: PathBuf,
@@ -205,7 +208,7 @@ pub fn resolve_stage(text: &str) -> Result<ResolvedStage, ConfigError> {
     let graph = Graph::from_json(&archive.model.graph.to_string()).map_err(|e| at("model.graph", e.to_string()))?;
     let manifest = WeightManifest::from_json(&archive.model.manifest.to_string())
         .map_err(|e| at("model.manifest", e.to_string()))?;
-    let layout = layout(&graph).map_err(|e| at("model.graph", e))?;
+    let layout = layout(&graph, archive.model.grouped).map_err(|e| at("model.graph", e))?;
     let json = serde_json::to_vec(&archive).expect("plain data");
     let identity = Sha256::new_with_prefix(b"openinfer.stage.v1\0").chain_update(json).finalize().into();
     let signature =
@@ -213,14 +216,14 @@ pub fn resolve_stage(text: &str) -> Result<ResolvedStage, ConfigError> {
     Ok(ResolvedStage { archive, signature, graph, manifest })
 }
 
-fn layout(graph: &Graph) -> Result<Layout, String> {
+fn layout(graph: &Graph, grouped: bool) -> Result<Layout, String> {
     if graph.caches().next().is_some() {
         return Err("a stage keeps nothing between calls: it cannot have caches".into());
     }
     if graph.symbols().contains(&Sym::T) {
         return Err("a stage has no tokens: use P for its items and B for its calls".into());
     }
-    if let Some(n) = graph.nodes().iter().position(|n| n.comm.is_some()) {
+    if let Some(n) = graph.nodes().iter().position(|n| !grouped && n.comm.is_some()) {
         return Err(format!(
             "{} communicates with other ranks, but a stage runs as a single one",
             graph.describe_node(n)
@@ -254,7 +257,7 @@ fn layout(graph: &Graph) -> Result<Layout, String> {
         let bytes = size(name, t.dtype, &rest)? as usize;
         inputs.push(CallInput { name: name.into(), dtype: t.dtype, per_item, rest, bytes });
     }
-    if !inputs.iter().any(|i| i.per_item) {
+    if !grouped && !inputs.iter().any(|i| i.per_item) {
         return Err("no input has a first dimension of P, so a call would not say how many items it has".into());
     }
     let mut outputs = Vec::new();
@@ -311,6 +314,14 @@ pub struct StageReport {
 /// Build a stage on its rank's device thread. The rank's engines and other stages can be built
 /// before or after it.
 pub fn build_stage(rank: &Rank, resolved: ResolvedStage) -> Result<(StageRunner, StageReport), BuildError> {
+    build_stage_on(rank, resolved, None)
+}
+
+pub fn build_stage_on(
+    rank: &Rank,
+    resolved: ResolvedStage,
+    job: Option<&mut Job>,
+) -> Result<(StageRunner, StageReport), BuildError> {
     let ResolvedStage { archive, signature, graph, manifest } = resolved;
     let (spec, device) = (archive.stage, rank.device());
     let checkpoint = Checkpoint::open(&archive.model.checkpoint).map_err(config_err)?;
@@ -322,10 +333,16 @@ pub fn build_stage(rank: &Rank, resolved: ResolvedStage) -> Result<(StageRunner,
         graph_buckets: Vec::new(),
         detail_groups: None,
     };
-    let plan = ExecPlan::new(graph, ops, device, cfg, None, &CommGroups::default())
-        .map_err(exec_err)?
-        .keep_outputs_on_device();
-    let arena = DeviceArena::with_capacity(device, spec.memory).map_err(device_err)?;
+    let comms = match job {
+        Some(job) => CommGroups::init(job, device).map_err(device_err)?,
+        None => CommGroups::default(),
+    };
+    let memory = spec
+        .memory
+        .checked_sub(comms.bytes())
+        .ok_or_else(|| config_err("stage.memory cannot hold its communicators"))?;
+    let plan = ExecPlan::new(graph, ops, device, cfg, None, &comms).map_err(exec_err)?.keep_outputs_on_device();
+    let arena = DeviceArena::with_capacity(device, memory).map_err(device_err)?;
     let weights = Arc::new(WeightStore::carve(&arena, &[plan.graph()]).map_err(config_err)?);
     let carve = |bytes, tag| (bytes != 0).then(|| arena.carve(bytes, tag)).transpose().map_err(config_err);
     let (activation_bytes, input_bytes) = (plan.activation_bytes(), plan.input_bytes());
@@ -431,11 +448,25 @@ impl StageSignature {
     /// Validate shapes and infer outputs before a producer has run. No content
     /// identity is assigned until the actual inputs are available.
     pub fn shapes(&self, given: BTreeMap<String, Vec<i64>>) -> Result<(i64, OutputShapes), String> {
-        self.infer(given.into_iter().map(|(k, v)| (k, (v, None))).collect())
+        self.shard_shapes(given, None)
     }
 
-    fn infer(&self, mut given: BTreeMap<String, (Vec<i64>, Option<DType>)>) -> Result<(i64, OutputShapes), String> {
-        let mut items: Option<(i64, &str)> = None;
+    /// Placement may leave this member without any per-item inputs. All members
+    /// still use the item count supplied by the caller of the whole stage.
+    pub fn shard_shapes(
+        &self,
+        given: BTreeMap<String, Vec<i64>>,
+        items: Option<i64>,
+    ) -> Result<(i64, OutputShapes), String> {
+        self.infer(given.into_iter().map(|(k, v)| (k, (v, None))).collect(), items)
+    }
+
+    fn infer(
+        &self,
+        mut given: BTreeMap<String, (Vec<i64>, Option<DType>)>,
+        count: Option<i64>,
+    ) -> Result<(i64, OutputShapes), String> {
+        let mut items = count.map(|n| (n, "another rank"));
         for input in &self.layout.inputs {
             let name = &input.name;
             let (shape, kind) = given.remove(name).ok_or_else(|| format!("input {name:?} is missing"))?;
@@ -464,7 +495,7 @@ impl StageSignature {
             let known: Vec<&str> = self.layout.inputs.iter().map(|i| i.name.as_str()).collect();
             return Err(format!("the stage has no input {name:?} (its inputs: {known:?})"));
         }
-        let (items, _) = items.expect("some input is per item");
+        let (items, _) = items.ok_or("a stage call needs an input with P items")?;
         self.check_items(items, 1).map_err(|e| format!("a call with {items} items: {e}"))?;
 
         let outputs = self
@@ -480,7 +511,20 @@ impl StageSignature {
     }
 
     /// Check a call. The error says what is wrong with its inputs.
-    pub fn prepare(&self, mut given: BTreeMap<String, CallValue>) -> Result<PreparedCall, String> {
+    pub fn prepare(&self, given: BTreeMap<String, CallValue>) -> Result<PreparedCall, String> {
+        self.prepare_shard(given, None)
+    }
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+    pub fn input_names(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.layout.inputs.iter().map(|i| (i.name.as_str(), i.per_item))
+    }
+    pub fn prepare_shard(
+        &self,
+        mut given: BTreeMap<String, CallValue>,
+        count: Option<i64>,
+    ) -> Result<PreparedCall, String> {
         let mut shapes = BTreeMap::new();
         for (name, value) in &given {
             let (shape, dtype) = match value {
@@ -502,7 +546,7 @@ impl StageSignature {
             };
             shapes.insert(name.clone(), (shape, Some(dtype)));
         }
-        let (items, outputs) = self.infer(shapes)?;
+        let (items, outputs) = self.infer(shapes, count)?;
         let mut inputs = Vec::with_capacity(self.layout.inputs.len());
         let mut hash = Sha256::new_with_prefix(b"openinfer.call.v1\0").chain_update(self.identity);
         for input in &self.layout.inputs {
@@ -629,13 +673,13 @@ impl StageRunner {
         if batch.is_empty() {
             return Ok(false);
         }
-        self.run(&batch, items, values).map_err(|e| EngineError::Device(e.to_string()))?;
+        self.run(&batch.iter().collect::<Vec<_>>(), items, values).map_err(|e| EngineError::Device(e.to_string()))?;
         batch.iter().flat_map(|c| &c.fill).for_each(|&(_, id)| values.fill(id));
         batch.iter().for_each(|c| c.release(values));
         Ok(true)
     }
 
-    fn run(&mut self, batch: &[Call], items: i64, values: &Values) -> Result<(), Box<dyn std::error::Error>> {
+    fn run(&mut self, batch: &[&Call], items: i64, values: &Values) -> Result<(), Box<dyn std::error::Error>> {
         let mut step = self.exec.begin(bindings(items, batch.len() as i64))?;
         for (i, input) in self.signature.layout.inputs.iter().enumerate() {
             let given = || batch.iter().map(|c| &c.inputs[i]);
@@ -695,6 +739,9 @@ impl StageRunner {
         Ok(())
     }
 }
+
+mod group;
+pub use group::{identify, GroupStage, Proposal};
 
 #[cfg(test)]
 mod tests;

@@ -8,16 +8,20 @@ use openinfer_core::api::comm::GroupTable;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROGRAM_VERSION: u32 = 3;
+pub const PROGRAM_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgramSpec {
     pub version: u32,
+    /// Manual engine steps with raw token events, no HTTP or tokenizer.
+    #[serde(default)]
+    pub manual: bool,
     pub parts: Vec<PartSpec>,
     /// The GPU of each rank. Two ranks can share one.
     pub devices: Vec<u32>,
     /// The checkpoint whose tokenizer the text goes through.
+    #[serde(default)]
     pub checkpoint: PathBuf,
     /// Bytes a rank with an engine keeps for values from other ranks, if a stage is on one.
     pub transfer_memory: u64,
@@ -51,14 +55,31 @@ impl PartSpec {
 #[serde(rename_all = "snake_case")]
 pub enum PartArchive {
     /// [`openinfer_core::stage::StageArchive`]
-    Stage(Value),
+    Stage(Vec<Value>),
     /// [`openinfer_core::config::Archive`], one for each rank of a replica.
     Engine(Vec<Value>),
 }
 
 impl ProgramSpec {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let spec: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut raw: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if raw["version"] == 3 {
+            raw["version"] = PROGRAM_VERSION.into();
+            if let Some(parts) = raw["parts"].as_array_mut() {
+                for part in parts {
+                    if let Some(archive) = part["archive"].get_mut("stage") {
+                        *archive = Value::Array(vec![archive.take()]);
+                    }
+                }
+            }
+        }
+        let spec: Self = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+        if spec.parts.is_empty() {
+            return Err("a program needs at least one part".into());
+        }
+        if spec.manual && spec.parts.iter().any(|p| p.ranks.len() != 1) {
+            return Err("local debugging takes one replica per part".into());
+        }
         if spec.version != PROGRAM_VERSION {
             return Err(format!("program version {} is not supported (expected {PROGRAM_VERSION}), re-export the program from its Python definition", spec.version));
         }
@@ -77,10 +98,7 @@ impl ProgramSpec {
                 return Err(format!("{name:?}: every replica needs as many ranks as the others, got {:?}", part.ranks));
             }
             match &part.archive {
-                PartArchive::Stage(_) if size > 1 => {
-                    return Err(format!("{name:?}: a stage runs on one rank per replica, got {:?}", part.ranks));
-                }
-                PartArchive::Engine(archives) if archives.len() != size => {
+                PartArchive::Stage(archives) | PartArchive::Engine(archives) if archives.len() != size => {
                     return Err(format!("{name:?}: {} archives for {size} ranks", archives.len()));
                 }
                 _ => {}
@@ -114,10 +132,10 @@ impl ProgramSpec {
                 }
             }
         }
-        if let Some(rank) = used.iter().position(|used| !used) {
+        if let Some(rank) = used.iter().position(|used| !used).filter(|_| !spec.manual) {
             return Err(format!("nothing is on rank {rank}"));
         }
-        if !spec.parts.iter().any(|p| matches!(p.archive, PartArchive::Engine(_))) {
+        if !spec.manual && !spec.parts.iter().any(|p| matches!(p.archive, PartArchive::Engine(_))) {
             return Err("a program needs an engine to serve".into());
         }
         Ok(spec)
@@ -125,11 +143,10 @@ impl ProgramSpec {
 
     /// Whether requests on `rank` may need values from other ranks.
     pub fn imports(&self, rank: usize) -> bool {
-        // requests go to the rank that leads
-        let leads = |p: &PartSpec| p.replica_of(rank).is_some_and(|(_, position)| position == 0);
+        let member = |p: &PartSpec| p.replica_of(rank).is_some();
         let engine = |p: &PartSpec| matches!(p.archive, PartArchive::Engine(_));
         // a stage with replicas here and elsewhere counts: the front picks one per call
-        self.parts.iter().any(|p| engine(p) && leads(p))
+        self.parts.iter().any(|p| engine(p) && member(p))
             && self.parts.iter().any(|p| !engine(p) && p.ranks.iter().flatten().any(|&r| r != rank))
     }
 }
@@ -142,7 +159,7 @@ mod tests {
     fn spec(parts: &[(&str, &[&[usize]], &str)], ranks: usize) -> Result<ProgramSpec, String> {
         let part = |(name, ranks, kind): &(&str, &[&[usize]], &str)| {
             let size = ranks.first().map_or(1, |r| r.len());
-            let archive = if *kind == "stage" { json!({}) } else { json!(vec![json!({}); size]) };
+            let archive = json!(vec![json!({}); size]);
             let groups = if size > 1 { json!({"world_size": size, "groups": {}}) } else { Value::Null };
             json!({"name": name, "ranks": ranks, "archive": {*kind: archive}, "groups": groups})
         };
@@ -163,7 +180,6 @@ mod tests {
             (&[("a", &[&[0]], "engine")], 2, "nothing is on rank 1"),
             (&[("a", &[&[0]], "stage")], 1, "needs an engine"),
             (&[("a", &[&[0, 1], &[2]], "engine")], 3, "as many ranks as the others"),
-            (&[("a", &[&[0, 1]], "stage")], 2, "one rank per replica"),
             (&[("a", &[&[0, 1]], "engine"), ("b", &[&[1, 2]], "engine")], 3, "would wait for each other"),
             (&[("a", &[&[0, 1]], "engine"), ("b", &[&[1, 0]], "engine")], 2, "would wait for each other"),
         ] {
@@ -181,7 +197,7 @@ mod tests {
             ("c", &[&[2]], "engine"),
         ];
         let s = spec(parts, 5).unwrap();
-        assert_eq!([0, 1, 2, 3, 4].map(|r| s.imports(r)), [false, true, true, true, false]);
+        assert_eq!([0, 1, 2, 3, 4].map(|r| s.imports(r)), [false, true, true, true, true]);
         assert_eq!(s.parts[1].replica_of(4), Some((&[3, 4][..], 1)));
     }
 }

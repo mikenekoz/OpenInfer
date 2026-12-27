@@ -13,7 +13,7 @@ from .comm import CommGroup, make_groups
 from .config import _UNSET, Component, _to_json
 from .graph import Entry, Graph, Module, StepInputs, trace_entries
 from .ops import check_sources
-from .placement import ALL, place_entries
+from .placement import ALL, Transfer, place_entries
 from .timeline import Trace
 from .weights import weight_manifest
 
@@ -23,8 +23,8 @@ class Engine:
     and the components that run it.
 
     This is only a description: creating one checks everything that needs neither the GPU nor the
-    checkpoint's files, and never touches the GPU. Run it with `start()` (in this process), or
-    `serve()` (an HTTP server in a worker process); keep it with `save()`.
+    checkpoint's files, and never touches the GPU. Run it with `start()` in this process,
+    `start(devices=[...])` in local worker processes or `serve()` as an HTTP server.
 
     - `memory`: bytes of device memory for everything: weights, activations, then the caches.
     - `max_seq_len`: the longest request, prompt and output.
@@ -32,7 +32,7 @@ class Engine:
     - `scheduler` (`oi.SplitScheduler()`), `kv` (`oi.KVManager()`), `executor` (`oi.Serial()`): the
       components; `oi.Component(name, ...)` selects any registered one.
     - `trace`: an `oi.Trace`, armed when the engine is ready (building it is not traced).
-    - `ranks`: where `oi.serve` puts it: a list of replicas, each the list of its ranks. Not kept by
+    - `ranks`: a list of replicas, each the list of its ranks. Local runs take one replica. Not kept by
       `save()`.
 
     One model on several ranks, such as `ranks=[[0, 1]]`: give a function instead of the model or
@@ -47,15 +47,18 @@ class Engine:
       from 0 within a replica. Sizes make a grid whose product is the number of ranks; ranks next
       to each other are in the first group. `build` gets them as `oi.CommGroup`s, by name.
     - All ranks run every step together, each its own entry graph; `memory` is what each takes of
-      its GPU. Such an engine runs with `oi.serve`.
-    - Modules can be given to some of the ranks (`Module.ranks`, `oi.split_layers`). `moves` lists the
-      copies from rank to rank that steps then make: few is what you want.
+      its GPU. Use `with lm.start(devices=[0, 1]) as e` for local debugging or `oi.serve`.
+    - Modules can be given to some of the ranks (`Module.ranks`, `oi.split_layers`). Pass
+      `transfer=oi.Transfer(send=..., recv=...)` when placement deduces cross-rank copies; `moves`
+      lists the copies from rank to rank that steps then make: few is what you want.
     """
 
     def __init__(self, graph: "Module | Graph | Callable[[dict[str, CommGroup]], Module | Graph]", checkpoint, *,
                  memory: int, max_seq_len: int, max_tokens: int = _UNSET, max_rows: int = _UNSET,
                  scheduler: Component = _UNSET, kv: Component = _UNSET, executor: Component = _UNSET,
-                 trace: Trace | None = None, ranks=((0,),), groups: dict | None = None):
+                 trace: Trace | None = None, ranks=((0,),), groups: dict | None = None,
+                 transfer: Transfer | None = None):
+        self.transfer = transfer
         self.ranks = _check_ranks(ranks)
         size = len(self.ranks[0])
         if isinstance(graph, (Module, Graph)):
@@ -71,7 +74,7 @@ class Engine:
         else:
             raise TypeError(f"expected a module or graph, or a function that returns one, got {graph!r}")
         rank_entries = [_entries_of(m, max_seq_len) for m in built]
-        placed = [place_entries(es, r, size) for r, es in enumerate(rank_entries)]
+        placed = [place_entries(es, r, size, transfer) for r, es in enumerate(rank_entries)]
         rank_entries, self.moves = [es for es, _ in placed], placed[0][1]
         engine = dict(memory=memory, max_seq_len=max_seq_len, max_tokens=max_tokens, max_rows=max_rows,
                       scheduler=scheduler, kv=kv, executor=executor)
@@ -123,7 +126,7 @@ class Engine:
     def _from(cls, archive: dict) -> "Engine":
         engine = cls.__new__(cls)
         engine._archives = [_resolve(archive)]
-        engine._groups, engine.moves = None, []
+        engine._groups, engine.moves, engine.transfer = None, [], None
         engine.ranks = [[0]]
         return engine
 
@@ -139,9 +142,12 @@ class Engine:
         with open(path, "w") as f:
             json.dump(archive, f, indent=1)
 
-    def start(self, *, device: int = 0) -> "LocalEngine":
-        """Build the engine in this process, on this thread and GPU `device`."""
-        return LocalEngine(json.dumps(self._one_rank("start")), device=_gpu_index(device))
+    def start(self, *, device=None, devices=None, transfer_memory=256 << 20) -> "LocalEngine":
+        """Run locally. With devices, each rank runs in a worker process."""
+        if devices is not None:
+            from .stage import start
+            return start(device=device, devices=devices, transfer_memory=transfer_memory, lm=self).lm
+        return LocalEngine(json.dumps(self._one_rank("start")), device=_gpu_index(0 if device is None else device))
 
     def serve(self, *, host: str = _UNSET, port: int = _UNSET, served_model_name: str | None = _UNSET,
               sampling_defaults: dict = _UNSET, max_pending: int = _UNSET, timeout: float = _UNSET,
@@ -301,12 +307,17 @@ class LocalEngine:
         inputs = inputs or {}
         if unknown := sorted(set(inputs) - set(self._inputs)):
             raise ValueError(f"the model has no input {unknown[0]!r} (its own inputs: {sorted(self._inputs)})")
-        inputs = {name: _request_input(name, value, self._inputs[name], self._rank) for name, value in inputs.items()}
+        inputs = self._pack_inputs(inputs)
         kw = dict(temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, seed=seed,
                   top_logprobs=top_logprobs, checkpoint_hints=checkpoint_hints, inputs=inputs)
         if plan_json is not None:
             kw["plan_json"] = plan_json
         return self._engine.submit(prompt, max_new_tokens, stop, priority, **kw)
+
+    def _pack_inputs(self, inputs):
+        from .shards import shard
+        return {name: _request_input(name, shard(value, 0, 1), self._inputs[name], self._rank)
+                for name, value in inputs.items()}
 
     def step(self) -> list[tuple[int, int | None, str | None]]:
         """Run one scheduling round and return (request id, token, finish reason) events."""

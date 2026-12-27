@@ -256,6 +256,18 @@ oi.serve(run, lm=lm)
 
 You choose the names and call order. OpenInfer records and validates the entire request before execution. Here `scan` reads all tokens and retains at most the last 128 rows. The second call reuses their original positions and produces the first token. If that token ends generation, the loop body never runs. Each position-reusing entry takes one `[T, ...]` tensor. The total retained rows per request must fit in `max_tokens`. Overlapping slices of the same result count once.
 
+### Cache policy per entry
+
+`oi.generate` uses `scan` for entries marked `chunkable=True` and a single call otherwise. By default, scans can share prefixes across requests and whole calls use private caches. Override this on the entry.
+
+- `@oi.entry(prefix_cache=True)` lets a whole call skip a cached prefix. For a ten-token input with eight cached tokens, the entry runs once on positions 8 and 9. The full input must still fit in `max_tokens`. Use this only if later tokens cannot affect earlier results, the entry can resume at a suffix, and it writes every required cache group.
+- `@oi.entry(chunkable=True, prefix_cache=False)` lets chunks reuse state within the same request and keeps that state private.
+- `@oi.entry(positions="reuse", rewrite_kv=True)` lets `refine` update the selected positions through `step.paged(kv).write_slots` without advancing the sequence. The runtime keeps pages private starting with the first page to be modified. Without `rewrite_kv`, the write slots are `-1`.
+
+Each entry declares its own page writes. A kernel may use `write_slots` or address pages through `block_table` and declare the cache outputs with `out=[...]`. Reading the block table alone does not publish a prefix.
+
+If the prompt feeds directly into a different loop entry that produces equivalent cache contents, set `prefix_cache=True` on that loop entry to extend the shared prefix. For recurrent state, the prompt entry needs `ckpt_slots` to save checkpoints. A dedicated loop entry can update the live state using `out_slots` and omit `ckpt_slots`. Use `oi.KVManager(index=oi.NoIndex())` to disable prefix reuse for the entire engine.
+
 ### Images and Video
 
 This excerpt follows the [Qwen example](examples/qwen3_5/Qwen3.5-4B.py) for one media item. It uses the example's [vision module](examples/qwen3_5/vision.py) and `layout = vision.prompt_layout(cfg, tokenizer)`. Install Pillow and PyAV for media support.
@@ -284,16 +296,25 @@ During planning, `out` describes the shapes and types using metadata. You can sl
 
 ### Multiple Ranks on One Host
 
-One model can also take several GPUs. Give `Engine` a function that builds the graph; it is called once for each GPU. Ranks talk through `oi.all_reduce` and `oi.all_gather`, or through your own communicating ops:
+One model can also take several GPUs. Give `Engine` a function that builds the graph; it is called once for each GPU. Communicating ops are loaded with `oi.op` like any compute op (declaring `"comm"` in `OI_OP`; see [examples/comm/](examples/comm/collectives.py)), with the single-rank branch handled in Python:
 
 ```python
+all_reduce = oi.op("kernel/all_reduce.cu")
+
+def reduce_tp(x, tp):
+    return x if tp.size == 1 else all_reduce(x, comm=tp)
+
 def build(groups):
     return oi.trace(Model(cfg, tp=groups["tp"]), oi.StepInputs(max_blocks=256))
 
 lm = oi.Engine(build, ckpt, ranks=[[0, 1]], groups={"tp": 2}, memory=20 << 30, max_seq_len=8192)
 ```
 
-To only put some of the layers on another GPU, no communication has to be written: `model.ranks = [0]`, then `oi.split_layers(model.layers, 2)`, or `layer.ranks = [1]` one by one. Values are copied where they are needed.
+To place some layers on another GPU, set `model.ranks = [0]`, then `oi.split_layers(model.layers, 2)`, or `layer.ranks = [1]` one by one. When placement deduces cross-rank copies, supply `transfer=oi.Transfer(send="kernel/send.cu", recv="kernel/recv.cu")`; models with no automatic cross-rank copies can omit `transfer`.
+
+For local debugging, use `with lm.start(devices=[0, 1]) as e`. After `e.step()`, inspect `e.info(rank=1)` and `e.last_outputs(rank=1)`. Rank numbers are positions within the replica. Pass distinct inputs with `oi.per_rank([x0, x1])`. Stage outputs connect shard by shard, or you can select a single shard with `h.on(1)`.
+
+The [Pass-Q example](examples/pass_q/pass_q.py) uses `oi.stream("link", after=previous_output)` for query exchange. The framework schedules events and buffer reuse from data dependencies and explicit waits.
 
 [Ring Attention](examples/ring_attention/ring.py) uses two entries to partition and exchange tokens. Even a one-token final chunk runs the entry selected by the plan.
 
@@ -333,7 +354,7 @@ crates/
   openinfer-cuda-sys/   FFI declarations for the CUDA shim
 python/openinfer/       Python package
 backends/cuda/          operator C ABI (kernel_abi.h) and CUDA shim
-examples/               Qwen3.5-4B with images and videos, and ring attention
+examples/               Qwen3.5-4B with images and videos, ring attention, Pass-Q, and shared comm ops
 docs/                   design documents (in Chinese)
 ```
 

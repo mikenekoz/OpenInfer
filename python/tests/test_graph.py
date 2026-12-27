@@ -362,7 +362,7 @@ def test_example_memory_plan_writes_over_h():
 
 def test_node_scopes_and_stages_tiny():
     g = tiny_graph()
-    assert g.data["version"] == 2
+    assert g.data["version"] == 3
     assert [(n["scope"], n["stage"]) for n in g.data["nodes"]] == [
         ("", ""),
         ("layers.0", "layers.0"),
@@ -978,3 +978,135 @@ def test_entry_errors_and_no_prefill():
             return {"oi.next_ids": step.seq_lens, "h": hidden}
 
     check_bad(CrossEntryClash, ValueError, "cannot be both an entry argument .* and a request step.input")
+
+
+def test_stream_context_manager_and_after():
+    copy = declare("copy", "bf16 x[N, H] -> bf16 y[N, H]")
+    add = declare("add", "bf16 a[N, H], bf16 b[N, H] -> bf16 y[N, H]")
+
+    class M(oi.Module):
+        def forward(self, x):
+            a = copy(x)  # node 0, main
+            a_view = a.slice(1, 0, 64)
+            with oi.stream("link", after=a_view):
+                b = copy(x)  # node 1, link, after=[0]
+                with oi.stream("other"):
+                    c = copy(x)  # node 2, other, no after from link
+                d = copy(b)  # node 3, link, after=[0] (kept in trace until placement)
+                with oi.stream("link", after=c):
+                    e = copy(d)  # node 4, link, after=[0, 2]
+            try:
+                with oi.stream("broken"):
+                    raise RuntimeError("boom")
+            except RuntimeError:
+                pass
+            with oi.stream("main", after=[b, c]):
+                f = add(e, c)  # node 5, main, after=[1, 2]
+            return f
+
+    g = oi.trace(M(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    assert g.data["version"] == 3
+    nodes = g.data["nodes"]
+    assert [n.get("stream", "main") for n in nodes] == ["main", "link", "other", "link", "link", "main"]
+    assert "stream" not in nodes[0] and "stream" not in nodes[5]
+    assert [n.get("after", []) for n in nodes] == [[], [0], [], [0], [0, 2], [1, 2]]
+    g.validate()
+
+    # Outside trace, oi.stream with after=None is a no-op; with after=Tensor raises RuntimeError.
+    with oi.stream("link"):
+        pass
+    with oi.stream("link", after=None):
+        pass
+
+    # Argument validation
+    with pytest.raises(ValueError, match="non-empty"):
+        oi.stream("")
+    with pytest.raises(TypeError, match="str"):
+        oi.stream(123)
+    with pytest.raises(TypeError, match="Tensor"):
+        oi.stream("link", after=123)
+    with pytest.raises(TypeError, match="Tensor"):
+        oi.stream("link", after=[None])
+
+    # Non-activation `after` (input, view of input, weight, tensor from another trace) is rejected
+    class BadInputAfter(oi.Module):
+        def forward(self, x):
+            with oi.stream("link", after=x):
+                return copy(x)
+
+    with pytest.raises(ValueError, match="activation"):
+        oi.trace(BadInputAfter(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+
+    class BadViewOfInputAfter(oi.Module):
+        def forward(self, x):
+            with oi.stream("link", after=x.slice(1, 0, 32)):
+                return copy(x)
+
+    with pytest.raises(ValueError, match="activation"):
+        oi.trace(BadViewOfInputAfter(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+
+    leaked = {}
+
+    class CaptureTensor(oi.Module):
+        def forward(self, x):
+            y = copy(x)
+            leaked["t"] = y
+            return y
+
+    oi.trace(CaptureTensor(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+    with pytest.raises(RuntimeError, match="outside oi.trace"):
+        with oi.stream("link", after=leaked["t"]):
+            pass
+
+    class CrossTraceAfter(oi.Module):
+        def forward(self, x):
+            with oi.stream("link", after=leaked["t"]):
+                return copy(x)
+
+    with pytest.raises(ValueError, match="another trace"):
+        oi.trace(CrossTraceAfter(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+
+
+def test_pass_q_double_buffer_memory_plan():
+    copy = declare("copy", "bf16 x[N, H] -> bf16 y[N, H]")
+    exchange = declare("exchange_q", "bf16 x[N, H] -> bf16 y[N, H]", "comm")
+    attn = declare("local_attn", "bf16 q[N, H] -> bf16 out[N, 1]")
+    cp = oi.CommGroup("cp", [[0, 1, 2, 3]], world_rank=0)
+
+    def trace_pass_q(use_after: bool):
+        qs = []
+
+        class PassQ(oi.Module):
+            def forward(self, x):
+                q = copy(x)
+                qs.append(q)
+                prev_out = None
+                outs = {}
+                for hop in range(4):
+                    if hop + 1 < 4:
+                        with oi.stream("link", after=prev_out if use_after else None):
+                            next_q = exchange(q, comm=cp)
+                        qs.append(next_q)
+                    out = attn(q)
+                    outs[f"out{hop}"] = out
+                    prev_out = out
+                    if hop + 1 < 4:
+                        q = next_q
+                return outs
+
+        g = oi.trace(PassQ(), inputs={"x": oi.Input([oi.T, 64], oi.bf16)})
+        g.validate()
+        return g, [t.id for t in qs]
+
+    g_after, qs_after = trace_pass_q(True)
+    plan_after = g_after.memory_plan(T=16)
+    offsets_after = [plan_after.slots[tid][0] for tid in qs_after]
+    assert offsets_after[0] == offsets_after[2]
+    assert offsets_after[1] == offsets_after[3]
+    assert offsets_after[0] != offsets_after[1]
+
+    g_no, qs_no = trace_pass_q(False)
+    plan_no = g_no.memory_plan(T=16)
+    offsets_no = [plan_no.slots[tid][0] for tid in qs_no]
+    assert len(set(offsets_no)) == 4
+    assert plan_no.size > plan_after.size

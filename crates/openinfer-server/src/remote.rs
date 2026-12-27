@@ -11,19 +11,20 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use openinfer_core::api::trace::Tracer;
+use openinfer_core::engine::inputs::InputSummary;
 use openinfer_core::engine::HostTensor;
 use openinfer_core::stage::{resolve_stage, CallData, CallValue, PreparedCall, StageSignature, ValueRows};
 use openinfer_core::values::{ValueInfo, UNIT};
 use tokio::sync::watch;
 
 use crate::backend::{Backend, Event, EventSink, GivenInput, Submission};
-use crate::ipc::{read_frame, EngineInfo, FromRank, Submit, ToRank, WireCallInput, WireInput, WireRows};
+use crate::ipc::{read_frame, Control, EngineInfo, FromRank, Submit, ToRank, WireCallInput, WireInput, WireRows};
 use crate::output::{Delta, Split};
 use crate::program::{PartArchive, ProgramSpec};
 use crate::worker::writer;
@@ -34,6 +35,9 @@ pub struct Remote {
     parts: Vec<Part>,
     /// Values the front holds.
     values: Mutex<HashMap<u64, Known>>,
+    /// First front id of an equal call whose entire result is still held.
+    /// Always locked after values.
+    calls: Mutex<HashMap<(usize, [u8; 32]), u64>>,
     /// Bytes for values of other ranks, on each rank whose stages read any.
     transfer_memory: u64,
     next: AtomicU64,
@@ -43,6 +47,8 @@ pub struct Remote {
 
 /// A value the front holds: the rank it is on, and the stage that makes it.
 struct Known {
+    refs: usize,
+    call: Option<([u8; 32], u64)>,
     rank: usize,
     part: usize,
     info: ValueInfo,
@@ -54,17 +60,19 @@ struct Link {
     waiting: Arc<Waiting>,
 }
 
+pub type Response = (serde_json::Value, Vec<Vec<u8>>);
+type Registration = (Vec<(String, WireInput)>, Vec<Vec<u8>>, Vec<InputSummary>);
 type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
 
 /// Who waits for something from a rank.
 #[derive(Default)]
 struct Waiting {
+    replies: Mutex<HashMap<u64, Sender<Result<Response, String>>>>,
     requests: Mutex<HashMap<u64, EventSink>>,
     reads: Mutex<HashMap<u64, Vec<ReadDone>>>,
 }
 
 struct State {
-    healthy: AtomicBool,
     failure: watch::Sender<Option<String>>,
     /// Of every link: when one rank fails, nothing on the others is waited for either, as it may
     /// need that rank.
@@ -73,7 +81,6 @@ struct State {
 
 impl State {
     fn fail(&self, why: &str) {
-        self.healthy.store(false, Ordering::SeqCst);
         self.failure.send_if_modified(|f| {
             let first = f.is_none();
             f.get_or_insert_with(|| why.to_owned());
@@ -82,6 +89,9 @@ impl State {
         // taken out first: what is called may take other locks, Python's among them
         let links: Vec<Arc<Waiting>> = lock(&self.waiting).clone();
         for waiting in links {
+            for (_, tx) in lock(&waiting.replies).drain() {
+                tx.send(Err(why.to_owned())).ok();
+            }
             let sinks: Vec<EventSink> = lock(&waiting.requests).drain().map(|(_, sink)| sink).collect();
             let reads: Vec<ReadDone> = lock(&waiting.reads).drain().flat_map(|(_, done)| done).collect();
             sinks.into_iter().for_each(|sink| sink(Event::Error(why.to_owned())));
@@ -94,7 +104,8 @@ enum Part {
     /// `room`: the bytes it has for outputs, on each of the ranks.
     Stage {
         name: String,
-        signature: Arc<StageSignature>,
+        signatures: Vec<Arc<StageSignature>>,
+        groups: Vec<u8>,
         ranks: Vec<usize>,
         room: Vec<u64>,
     },
@@ -105,6 +116,7 @@ enum Part {
 }
 
 struct Replica {
+    members: Vec<usize>,
     rank: usize,
     pending: Arc<AtomicUsize>,
     seen: Mutex<Seen>,
@@ -143,7 +155,7 @@ fn blocks(prompt: &[u32]) -> Vec<u64> {
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap()
 }
 
 impl Remote {
@@ -151,7 +163,7 @@ impl Remote {
     /// have built their parts, or the first failure.
     pub fn connect(spec: &ProgramSpec, streams: Vec<UnixStream>) -> Result<Self, String> {
         let (failure, _) = watch::channel(None);
-        let state = Arc::new(State { healthy: AtomicBool::new(true), failure, waiting: Mutex::default() });
+        let state = Arc::new(State { failure, waiting: Mutex::default() });
         let (ready_tx, ready) = std::sync::mpsc::channel();
         let mut links = Vec::new();
         for (rank, stream) in streams.into_iter().enumerate() {
@@ -163,7 +175,7 @@ impl Remote {
                 .name(format!("oi-rank{rank}-in"))
                 .spawn(move || listen(rank, stream, &w, &s, tx))
                 .map_err(|e| e.to_string())?;
-            out.send((ToRank::Program { spec: Box::new(spec.clone()) }, Vec::new())).ok();
+            out.send((ToRank::Program { spec: Box::new(spec.clone()) }, Vec::new())).map_err(|e| e.to_string())?;
             links.push(Link { out, waiting });
         }
         drop(ready_tx);
@@ -177,16 +189,28 @@ impl Remote {
         let parts = spec.parts.iter().enumerate().map(|(i, part)| {
             Ok(match &part.archive {
                 PartArchive::Stage(archive) => {
-                    let resolved = resolve_stage(&archive.to_string()).map_err(|e| format!("{}: {e}", part.name))?;
+                    let signatures = archive
+                        .iter()
+                        .map(|a| {
+                            resolve_stage(&a.to_string())
+                                .map(|s| s.signature)
+                                .map_err(|e| format!("{}: {e}", part.name))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let groups = serde_json::to_vec(&part.groups).map_err(|e| e.to_string())?;
                     let ranks = part.ranks.concat();
                     let room = ranks.iter().map(|&r| rooms[r].get(i).copied().flatten());
                     let room = room.collect::<Option<_>>().ok_or_else(|| missing(&part.name))?;
-                    Part::Stage { name: part.name.clone(), signature: resolved.signature, ranks, room }
+                    Part::Stage { name: part.name.clone(), signatures, groups, ranks, room }
                 }
                 PartArchive::Engine(_) => {
                     // requests go to the first rank of a replica
-                    let replica =
-                        |r: &Vec<usize>| Replica { rank: r[0], pending: Arc::default(), seen: Mutex::default() };
+                    let replica = |r: &Vec<usize>| Replica {
+                        members: r.clone(),
+                        rank: r[0],
+                        pending: Arc::default(),
+                        seen: Mutex::default(),
+                    };
                     let info = infos[part.ranks[0][0]].get(i).copied().flatten();
                     let info = info.ok_or_else(|| missing(&part.name))?;
                     Part::Engine { info, replicas: part.ranks.iter().map(replica).collect() }
@@ -198,6 +222,7 @@ impl Remote {
             links,
             parts,
             values: Mutex::default(),
+            calls: Mutex::default(),
             transfer_memory: spec.transfer_memory,
             next: AtomicU64::new(0),
             state,
@@ -217,55 +242,118 @@ impl Remote {
         part: usize,
         inputs: BTreeMap<String, CallArg>,
     ) -> Result<Vec<(String, u64, ValueInfo)>, String> {
-        let Some(Part::Stage { signature, ranks, .. }) = self.parts.get(part) else {
-            return Err("this part of the program is not a stage".into());
+        let outputs = self.call_shards(part, vec![inputs])?;
+        Ok(outputs.into_iter().map(|(name, ids, info)| (name, ids[0], info)).collect())
+    }
+
+    pub fn call_shards(
+        &self,
+        part: usize,
+        shards: Vec<BTreeMap<String, CallArg>>,
+    ) -> Result<Vec<(String, Vec<u64>, ValueInfo)>, String> {
+        let Some(Part::Stage { signatures, groups, ranks, .. }) = self.parts.get(part) else {
+            return Err("not a stage".into());
         };
-        let given = inputs.into_iter().map(|(name, arg)| {
-            let value = match arg {
-                CallArg::Host(t) => CallValue::Host(t),
-                CallArg::Rows { value, first, rows } => {
-                    let values = lock(&self.values);
-                    let known = values.get(&value).ok_or_else(|| format!("input {name:?}: its handle was released"))?;
-                    CallValue::Rows(ValueRows { value, info: known.info.clone(), first, rows })
-                }
-            };
-            Ok((name, value))
-        });
-        let call = signature.prepare(given.collect::<Result<_, String>>()?)?;
-        let digest = call.outputs[0].digest;
-        let rank = ranks[u64::from_le_bytes(digest[..8].try_into().expect("eight bytes")) as usize % ranks.len()];
-        self.check_room(part, rank, &call)?;
-        let first = self.next.fetch_add(call.outputs.len() as u64, Ordering::Relaxed);
-        let outputs: Vec<(String, u64, ValueInfo)> = signature
-            .output_names()
-            .zip(call.outputs)
-            .enumerate()
-            .map(|(i, (name, info))| (name.to_owned(), first + i as u64, info))
-            .collect();
-        let mut values = lock(&self.values);
-        let (mut wire_inputs, mut blobs, mut lent) = (Vec::new(), Vec::new(), HashSet::new());
-        for input in call.inputs {
-            wire_inputs.push(match input {
-                CallData::Bytes(bytes) => {
-                    blobs.push(bytes);
-                    WireCallInput::Host
-                }
-                CallData::Value { value, from, bytes } => {
-                    let known = values.get(&value).ok_or("a handle was released during the call")?;
-                    if known.rank != rank {
-                        lent.insert((known.rank, value));
+        let width = signatures.len();
+        if shards.len() != width {
+            return Err(format!("stage expects {width} input shards"));
+        }
+        let mut count = None;
+        let mut inputs = Vec::new();
+        for (sig, shard) in signatures.iter().zip(shards) {
+            let mut given = BTreeMap::new();
+            for (name, arg) in shard {
+                let value = match arg {
+                    CallArg::Host(t) => CallValue::Host(t),
+                    CallArg::Rows { value, first, rows } => {
+                        let values = lock(&self.values);
+                        let info = values
+                            .get(&value)
+                            .ok_or_else(|| format!("input {name:?}: its handle was released"))?
+                            .info
+                            .clone();
+                        CallValue::Rows(ValueRows { value, info, first, rows })
                     }
-                    WireCallInput::Value { value, home: known.rank, info: (&known.info).into(), from, bytes }
+                };
+                if sig.input_names().any(|(n, item)| n == name && item) {
+                    count = match &value {
+                        CallValue::Host(t) => t.shape.first().copied(),
+                        CallValue::Rows(r) => Some(i64::from(r.rows)),
+                    };
                 }
-            });
+                given.insert(name, value);
+            }
+            inputs.push(given);
         }
-        for (home, value) in lent {
-            self.send(home, ToRank::Lend { value }, Vec::new());
+        let mut calls =
+            signatures.iter().zip(inputs).map(|(s, i)| s.prepare_shard(i, count)).collect::<Result<Vec<_>, _>>()?;
+        if width > 1 {
+            openinfer_core::stage::identify(&mut calls, groups)?
         }
-        values.extend(outputs.iter().map(|(_, value, info)| (*value, Known { rank, part, info: info.clone() })));
-        let wire = outputs.iter().map(|(_, value, info)| (*value, info.into())).collect();
-        // under the lock: whoever sees the value sends after this
-        self.send(rank, ToRank::Call { part, items: call.items, inputs: wire_inputs, outputs: wire }, blobs);
+        let digest = calls[0].outputs[0].digest;
+        let at = u64::from_le_bytes(digest[..8].try_into().unwrap()) as usize % (ranks.len() / width) * width;
+        let members = &ranks[at..at + width];
+        for (&rank, call) in members.iter().zip(&calls) {
+            self.check_room(part, rank, call)?;
+        }
+        // The same registration order on every socket is essential to deduplication.
+        let mut values = lock(&self.values);
+        let n = calls[0].outputs.len();
+        let shared = if width > 1 { lock(&self.calls).get(&(part, digest)).copied() } else { None };
+        let id = shared.unwrap_or_else(|| self.next.fetch_add(1 + (width * n) as u64, Ordering::Relaxed));
+        let outputs = signatures[0]
+            .output_names()
+            .zip(&calls[0].outputs)
+            .enumerate()
+            .map(|(i, (name, info))| {
+                let ids = (0..width).map(|pos| id + 1 + (pos * n + i) as u64).collect::<Vec<_>>();
+                (name.to_owned(), ids, info.clone())
+            })
+            .collect::<Vec<_>>();
+        if shared.is_some() {
+            for (_, ids, _) in &outputs {
+                for value in ids {
+                    values.get_mut(value).expect("held result").refs += 1;
+                }
+            }
+            return Ok(outputs);
+        }
+        if width > 1 {
+            lock(&self.calls).insert((part, digest), id);
+        }
+        for (pos, (&rank, call)) in members.iter().zip(calls).enumerate() {
+            let (mut wire_inputs, mut blobs, mut lent) = (Vec::new(), Vec::new(), HashSet::new());
+            for input in call.inputs {
+                wire_inputs.push(match input {
+                    CallData::Bytes(bytes) => {
+                        blobs.push(bytes);
+                        WireCallInput::Host
+                    }
+                    CallData::Value { value, from, bytes } => {
+                        let known = values.get(&value).ok_or("a handle was released during the call")?;
+                        if known.rank != rank {
+                            lent.insert((known.rank, value));
+                        }
+                        WireCallInput::Value { value, home: known.rank, info: (&known.info).into(), from, bytes }
+                    }
+                });
+            }
+            for (home, value) in lent {
+                self.send(home, ToRank::Lend { value }, vec![]);
+            }
+            let wire = outputs
+                .iter()
+                .zip(call.outputs)
+                .map(|((_, ids, _), info)| {
+                    values.insert(
+                        ids[pos],
+                        Known { rank, part, info: info.clone(), refs: 1, call: (width > 1).then_some((digest, id)) },
+                    );
+                    (ids[pos], (&info).into())
+                })
+                .collect();
+            self.send(rank, ToRank::Call { id, part, items: call.items, inputs: wire_inputs, outputs: wire }, blobs);
+        }
         Ok(outputs)
     }
 
@@ -305,7 +393,19 @@ impl Remote {
     pub fn release(&self, value: u64) {
         let dropped = {
             let mut values = lock(&self.values);
-            let Some(known) = values.remove(&value) else { return };
+            let Some(known) = values.get_mut(&value) else { return };
+            known.refs -= 1;
+            if known.refs != 0 {
+                return;
+            }
+            let known = values.remove(&value).unwrap();
+            if let Some((digest, first)) = known.call {
+                let mut calls = lock(&self.calls);
+                let key = (known.part, digest);
+                if calls.get(&key) == Some(&first) {
+                    calls.remove(&key);
+                }
+            }
             let dropped = lock(&self.links[known.rank].waiting.reads).remove(&value);
             self.send(known.rank, ToRank::Release { value }, Vec::new());
             dropped
@@ -363,6 +463,96 @@ impl Remote {
         candidates.min_by_key(|r| (std::cmp::Reverse(seen(r)), busy(r))).unwrap_or(&replicas[0])
     }
 
+    fn exchange(&self, rank: usize, id: u64, message: ToRank, blobs: Vec<Vec<u8>>) -> Result<Response, String> {
+        let link = self.links.get(rank).ok_or("invalid rank")?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        {
+            let mut replies = lock(&link.waiting.replies);
+            if let Some(reason) = self.state.failure.borrow().as_ref() {
+                return Err(reason.clone());
+            }
+            replies.insert(id, tx);
+            if let Err(e) = link.out.send((message, blobs)) {
+                replies.remove(&id);
+                return Err(format!("rank {rank}: {e}"));
+            }
+        }
+        rx.recv().map_err(|e| e.to_string())?
+    }
+
+    pub fn control(&self, rank: usize, op: Control) -> Result<Response, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.exchange(rank, id, ToRank::Control { id, op }, vec![])
+    }
+
+    pub fn submit_local(
+        &self,
+        mut s: Submit,
+        prompt: Vec<u32>,
+        inputs: Vec<(String, GivenInput)>,
+    ) -> Result<u64, String> {
+        let Some(Part::Engine { replicas, .. }) = self.parts.get(s.part) else { return Err("not an engine".into()) };
+        let replica = &replicas[0];
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (inputs, blobs, peers) = self.dispatch(replica, s.part, id, prompt, inputs)?;
+        s.id = id;
+        s.inputs = inputs;
+        s.peers = peers;
+        self.exchange(replica.rank, id, ToRank::Submit(Box::new(s)), blobs)?;
+        Ok(id)
+    }
+
+    // Registration validates and holds a member's inputs without waiting for their
+    // contents. Only expose the request to the scheduler once every peer has replied.
+    fn dispatch(
+        &self,
+        replica: &Replica,
+        part: usize,
+        request: u64,
+        prompt: Vec<u32>,
+        inputs: Vec<(String, GivenInput)>,
+    ) -> Result<Registration, String> {
+        let width = replica.members.len();
+        let mut shards = vec![vec![]; width];
+        for (name, input) in inputs {
+            match input {
+                GivenInput::PerRank(map) => {
+                    for (pos, value) in map {
+                        shards.get_mut(pos).ok_or("input rank outside replica")?.push((name.clone(), value));
+                    }
+                }
+                value => {
+                    for shard in &mut shards {
+                        shard.push((name.clone(), value.clone()))
+                    }
+                }
+            }
+        }
+        let mut peers = Vec::new();
+        let mut registered = Vec::new();
+        let result = (|| {
+            for (pos, shard) in shards.iter_mut().enumerate().skip(1) {
+                let rank = replica.members[pos];
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                let mut blobs = vec![];
+                let inputs = self.wire_inputs(rank, std::mem::take(shard), &mut blobs)?;
+                let op = Control::Register { part, request, len: prompt.len(), inputs };
+                let (v, _) = self.exchange(rank, id, ToRank::Control { id, op }, blobs)?;
+                registered.push(rank);
+                peers.push(serde_json::from_value(v).map_err(|e| e.to_string())?);
+            }
+            let mut blobs = vec![prompt.iter().flat_map(|t| t.to_le_bytes()).collect()];
+            let inputs = self.wire_inputs(replica.rank, std::mem::take(&mut shards[0]), &mut blobs)?;
+            Ok((inputs, blobs, peers))
+        })();
+        if result.is_err() {
+            for rank in registered {
+                let _ = self.control(rank, Control::ReleaseInputs { request });
+            }
+        }
+        result
+    }
+
     fn wire_inputs(
         &self,
         rank: usize,
@@ -374,6 +564,7 @@ impl Remote {
         let mut out = Vec::with_capacity(inputs.len());
         for (name, input) in inputs {
             let wire = match input {
+                GivenInput::PerRank(_) => return Err("nested per_rank".into()),
                 GivenInput::Host(t) => {
                     blobs.push(t.bytes);
                     WireInput::Host { dtype: t.dtype.name().into(), shape: t.shape }
@@ -404,13 +595,15 @@ impl Remote {
 
 impl Backend for Remote {
     fn healthy(&self) -> bool {
-        self.state.healthy.load(Ordering::SeqCst)
+        self.state.failure.borrow().is_none()
     }
 
     fn engine(&self, part: usize) -> EngineInfo {
         match &self.parts[part] {
             Part::Engine { info, .. } => *info,
-            Part::Stage { .. } => EngineInfo { sampling: false, max_top_logprobs: None, max_seq_len: 0 },
+            Part::Stage { .. } => {
+                EngineInfo { sampling: false, max_top_logprobs: None, max_seq_len: 0, default_call_limit: None }
+            }
         }
     }
 
@@ -434,15 +627,14 @@ impl Backend for Remote {
         let blocks = blocks(&s.prompt);
         let replica = self.pick(replicas, &blocks);
         let link = &self.links[replica.rank];
-        let mut blobs = vec![s.prompt.iter().flat_map(|t| t.to_le_bytes()).collect()];
-        let inputs = match self.wire_inputs(replica.rank, s.inputs, &mut blobs) {
-            Ok(inputs) => inputs,
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (inputs, blobs, peers) = match self.dispatch(replica, s.part, id, s.prompt, s.inputs) {
+            Ok(v) => v,
             Err(e) => {
                 (s.events)(Event::Error(e));
                 return true;
             }
         };
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let pending = replica.pending.clone();
         pending.fetch_add(1, Ordering::Relaxed);
         let sink: EventSink = Box::new(move |event| {
@@ -461,6 +653,8 @@ impl Backend for Remote {
         }
         lock(&replica.seen).add(blocks);
         let message = Submit {
+            manual: None,
+            peers,
             part: s.part,
             id,
             max_new_tokens: s.max_new_tokens,
@@ -507,6 +701,11 @@ fn listen(rank: usize, stream: UnixStream, waiting: &Waiting, state: &State, rea
     let why = loop {
         match read_frame::<FromRank>(&mut from) {
             Ok(Some((message, mut blobs))) => match message {
+                FromRank::Reply { id, result } => {
+                    if let Some(tx) = lock(&waiting.replies).remove(&id) {
+                        tx.send(result.map(|v| (v, blobs))).ok();
+                    }
+                }
                 FromRank::Ready { engines, stages } => {
                     if let Some(tx) = ready.take() {
                         tx.send(Ok((rank, engines, stages))).ok();
@@ -530,7 +729,7 @@ fn listen(rank: usize, stream: UnixStream, waiting: &Waiting, state: &State, rea
                     }
                 }
                 FromRank::Value { value } => {
-                    let data = blobs.pop().unwrap_or_default();
+                    let Some(data) = blobs.pop() else { break format!("missing data for value {value}") };
                     let mut reads = lock(&waiting.reads);
                     // one answer for each time it was asked for
                     let done = reads.get_mut(&value).and_then(Vec::pop);
@@ -573,7 +772,8 @@ mod tests {
         let (mut ours, mut theirs) = (Vec::new(), Vec::new());
         for _ in 0..2 {
             let (a, mut b) = UnixStream::pair().unwrap();
-            let info = EngineInfo { sampling: true, max_top_logprobs: None, max_seq_len: 100 };
+            let info =
+                EngineInfo { sampling: true, max_top_logprobs: None, max_seq_len: 100, default_call_limit: None };
             write_frame(&mut b, &FromRank::Ready { engines: vec![Some(info)], stages: vec![None] }, &[] as &[Vec<u8>])
                 .unwrap();
             let (tx, rx) = mpsc::channel();

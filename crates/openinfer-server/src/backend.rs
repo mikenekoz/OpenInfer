@@ -81,6 +81,7 @@ pub enum GivenInput {
     Host(HostTensor),
     /// Rows of values the program's stages made.
     Rows(Vec<GivenRows>),
+    PerRank(BTreeMap<usize, GivenInput>),
 }
 
 /// Rows `row .. row + len` of value `value` at tokens `token .. token + len`.
@@ -202,7 +203,12 @@ impl EngineHandle {
 
 pub(crate) fn engine_info<D: Device>(engine: &Engine<D>, max_seq_len: u32) -> EngineInfo {
     let caps = engine.capabilities();
-    EngineInfo { sampling: caps.sampling, max_top_logprobs: caps.max_top_logprobs, max_seq_len }
+    EngineInfo {
+        sampling: caps.sampling,
+        max_top_logprobs: caps.max_top_logprobs,
+        max_seq_len,
+        default_call_limit: engine.default_call_limit(),
+    }
 }
 
 impl Backend for EngineHandle {
@@ -269,6 +275,7 @@ fn run<D: Device>(mut requests: Requests<D>, inbox: Receiver<Command>, healthy: 
                 Command::Submit(s) => {
                     let host = |(name, input)| match input {
                         GivenInput::Host(t) => Ok((name, t.into())),
+                        GivenInput::PerRank(_) => Err("per-rank input needs a program".into()),
                         GivenInput::Rows(_) => Err(format!("input {name:?}: this server runs no stages")),
                     };
                     let mut s = *s;
@@ -329,6 +336,23 @@ impl<D: Device> Requests<D> {
     /// Hand a request to the engine, with `inputs` for its own `s.inputs`. If the engine refuses
     /// it, its events say so.
     pub fn submit(&mut self, s: Submission, inputs: BTreeMap<String, InputValue>) {
+        self.submit_group(s, inputs, None)
+    }
+
+    pub fn waiting_group(&self) -> impl Iterator<Item = (u64, Vec<ValueId>)> + '_ {
+        self.engine.waiting_group()
+    }
+    pub fn admit_group(&mut self, id: u64) -> bool {
+        self.now += 1;
+        self.engine.admit_group(id, self.now)
+    }
+
+    pub fn submit_group(
+        &mut self,
+        s: Submission,
+        inputs: BTreeMap<String, InputValue>,
+        group: Option<openinfer_core::engine::inputs::GroupInputs>,
+    ) {
         self.now += 1;
         let output = s.output.build(self.tokenizer.clone(), &s.prompt);
         let req = NewRequest {
@@ -340,7 +364,7 @@ impl<D: Device> Requests<D> {
             inputs,
             trace_id: Some(s.trace_id),
         };
-        match self.engine.submit_plan(req, s.checkpoint_hints, self.now, s.operations) {
+        match self.engine.submit_group(req, s.checkpoint_hints, self.now, s.operations, group) {
             Ok(id) => {
                 let l = Live {
                     output,

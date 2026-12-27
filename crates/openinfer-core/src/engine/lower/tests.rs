@@ -190,7 +190,11 @@ fn rejects_incompatible_bucket_dimensions() {
 
 #[test]
 fn reusing_an_interior_slice_keeps_the_full_readable_context() {
-    let middle = LowerRow { reuse_context: Some(4), pages: vec![&[UnitId(4), UnitId(8)]], ..row() };
+    let middle = LowerRow {
+        reuse_context: Some(ReuseContext { len: 4, rewrite_kv: false }),
+        pages: vec![&[UnitId(4), UnitId(8)]],
+        ..row()
+    };
     let step = lower(&layout(), &[middle], None).unwrap();
     let inputs: std::collections::HashMap<_, _> = step.inputs.into_iter().collect();
     assert_eq!(inputs[POSITIONS], I32(vec![1]));

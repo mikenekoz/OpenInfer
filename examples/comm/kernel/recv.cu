@@ -1,5 +1,5 @@
-// y, of any type and shape, comes from rank `peer` of the group, which calls send at the same point. Only the
-// framework puts this op into graphs (placement.py), where it is declared too.
+// y, of any type and shape, comes from rank `peer` of the group, which calls send at the same point.
+// Used with oi.Transfer(send=..., recv=...).
 #include "common.cuh"
 
 OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t*, int32_t, oi_tensor_t* out,

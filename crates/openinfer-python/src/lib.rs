@@ -73,6 +73,44 @@ fn check_ranks(archives: Vec<String>, groups: &str) -> PyResult<()> {
     openinfer_core::config::check_ranks(&ranks.iter().collect::<Vec<_>>(), &table).map_err(engine::value_err)
 }
 
+#[pyfunction]
+fn check_stage_ranks(archives: Vec<String>, groups: &str) -> PyResult<()> {
+    let table = serde_json::from_str(groups).map_err(engine::value_err)?;
+    let stages = archives
+        .iter()
+        .map(|a| openinfer_core::stage::resolve_stage(a))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(engine::value_err)?;
+    let graphs = stages.iter().map(|s| s.signature.graph()).collect::<Vec<_>>();
+    let mut inputs = std::collections::BTreeMap::new();
+    let mut has_items = false;
+    for (pos, s) in stages.iter().enumerate() {
+        let g = graphs[pos];
+        for (name, per_item) in s.signature.input_names() {
+            has_items |= per_item;
+            let t = g.inputs().find(|(n, _)| *n == name).unwrap().1;
+            if inputs.insert(name, &g.tensors()[t]).is_some_and(|other| other != &g.tensors()[t]) {
+                return Err(engine::value_err(format!("stage input {name:?} differs on rank {pos}")));
+            }
+        }
+        let outputs = |g: &openinfer_core::api::graph::Graph| {
+            g.outputs()
+                .iter()
+                .map(|(n, &i)| (n.clone(), g.tensors()[i].shape.clone(), g.tensors()[i].dtype))
+                .collect::<Vec<_>>()
+        };
+        if outputs(g) != outputs(graphs[0]) {
+            return Err(engine::value_err(format!(
+                "stage outputs on rank {pos} must match rank 0 in name, shape and dtype"
+            )));
+        }
+    }
+    if !has_items {
+        return Err(engine::value_err("no input has a first dimension of P"));
+    }
+    openinfer_core::api::comm::check_order(&graphs, &table).map_err(engine::value_err)
+}
+
 /// Every component registered in this build: a list of dicts (slot, extensible, name, doc, crate,
 /// defaults), sorted by slot, then name.
 #[pyfunction]
@@ -203,6 +241,7 @@ pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(program::run_program_rank, m)?)?;
         m.add("PROGRAM_VERSION", openinfer_server::program::PROGRAM_VERSION)?;
     }
+    m.add_function(wrap_pyfunction!(check_stage_ranks, m)?)?;
     m.add_function(wrap_pyfunction!(rank::resolve_stage, m)?)?;
     m.add_function(wrap_pyfunction!(rank::stage_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(bf16_from_f32, m)?)?;

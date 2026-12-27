@@ -256,6 +256,18 @@ oi.serve(run, lm=lm)
 
 用户定义入口名和调用顺序。框架先记录并校验整个请求，再执行。这里 `scan` 读完整段输入，框架只保留末尾至多 128 行。第二次调用沿用这些行的原位置，产生首个 token。若已满足停止条件，`loop` 不会再执行。每个复用位置的入口接收一个 `[T, ...]` 张量，每个请求所需的保留行数之和不能超过 `max_tokens`，重叠区间只算一次。
 
+### 入口的缓存策略
+
+`oi.generate` 对声明了 `chunkable=True` 的入口使用 `scan`，其余入口整段调用。默认情况下，`scan` 允许跨请求复用前缀，整段调用使用私有缓存。可以在入口上单独指定缓存行为。
+
+- `@oi.entry(prefix_cache=True)` 让整段调用也能跳过已缓存的前缀。比如输入有 10 个 token，命中前 8 个时，入口只执行一次，处理位置 8、9。完整输入仍须放得进 `max_tokens`。只有前缀计算与后续 token 无关、入口能从中间接着算并写全所需缓存时，才能这样声明。
+- `@oi.entry(chunkable=True, prefix_cache=False)` 允许分块，同一请求的各块继续使用自己的缓存。其他请求不会复用它。
+- `@oi.entry(positions="reuse", rewrite_kv=True)` 让上例中的 `refine` 通过 `step.paged(kv).write_slots` 原位更新所选位置，序列长度不变。框架从首次改写所在的页开始为请求保留私有页。省略 `rewrite_kv` 时写槽为 `-1`。
+
+每个入口独立声明分页写入。算子可以使用 `write_slots`，也可以通过 `block_table` 寻址并用 `out=[...]` 声明写入的缓存。仅读取块表不会发布前缀。
+
+如果两个入口写入等价的缓存，在直接接收首个采样结果的 `loop` 入口上声明 `prefix_cache=True`，生成的新页就能延续共享前缀。模型同时使用定长状态时，处理输入的入口需要 `ckpt_slots` 保存检查点。专用于 `loop` 的入口可只用 `out_slots` 更新当前状态，省去 `ckpt_slots`。`oi.KVManager(index=oi.NoIndex())` 会对整个 Engine 关闭前缀复用。
+
 ### 图像和视频
 
 以下片段展示 [Qwen 示例](examples/qwen3_5/Qwen3.5-4B.py) 处理一份媒体输入的路径。`vision` 是[示例模块](examples/qwen3_5/vision.py)，`layout` 由 `vision.prompt_layout(cfg, tokenizer)` 创建。媒体探测需要 Pillow 和 PyAV。
@@ -284,16 +296,25 @@ oi.serve(run, decode=oi.host(cut, out=describe, workers=2), vision=stage, lm=lm)
 
 ### 单机多 rank
 
-一个模型也可以占多张卡。给 `Engine` 一个建图函数，它会为每张卡各调用一次；通信用 `oi.all_reduce`、`oi.all_gather`，或者自己写通信算子：
+一个模型也可以占多张卡。给 `Engine` 一个建图函数，它会为每张卡各调用一次；通信算子和计算算子一样用 `oi.op` 加载（在 `OI_OP` 中声明 `"comm"`，示例实现见 [examples/comm/](examples/comm/collectives.py)），单卡分支由模型自行直接返回输入：
 
 ```python
+all_reduce = oi.op("kernel/all_reduce.cu")
+
+def reduce_tp(x, tp):
+    return x if tp.size == 1 else all_reduce(x, comm=tp)
+
 def build(groups):
     return oi.trace(Model(cfg, tp=groups["tp"]), oi.StepInputs(max_blocks=256))
 
 lm = oi.Engine(build, ckpt, ranks=[[0, 1]], groups={"tp": 2}, memory=20 << 30, max_seq_len=8192)
 ```
 
-只想把一部分层放到另一张卡时，不用写通信：`model.ranks = [0]`，再 `oi.split_layers(model.layers, 2)`，或者逐个写 `layer.ranks = [1]`。值跨卡时框架自动搬。
+本地调试用 `with lm.start(devices=[0, 1]) as e`。调用 `e.step()` 后，`e.info(rank=1)` 和 `e.last_outputs(rank=1)` 分别返回该 rank 的执行信息和命名输出。`rank` 按副本内的顺序编号。用 `oi.per_rank([x0, x1])` 传入各自的输入。多 rank Stage 的结果可以直接交给下游，也可以用 `h.on(1)` 选择一片。详见 [Stage 与跨 rank 传值](docs/stages.md)。
+
+[Pass-Q 示例](examples/pass_q/README.md) 用 `oi.stream("link", after=previous_output)` 在副流上传递 Q。框架根据数据依赖和显式等待安排事件与缓冲区复用。
+
+把一部分层放到另一张卡时，可以设置 `model.ranks = [0]`，再 `oi.split_layers(model.layers, 2)`，或者逐个写 `layer.ranks = [1]`。放置推导出跨卡搬运时，通过 `transfer=oi.Transfer(send="kernel/send.cu", recv="kernel/recv.cu")` 提供收发源码；无需跨卡自动搬运的模型可以省略 `transfer`。
 
 [Ring Attention](examples/ring_attention/ring.py) 使用两个用户入口分配和交换 token。即使最后一块只有一个 token，框架仍按计划执行指定的入口。
 
@@ -333,7 +354,7 @@ crates/
   openinfer-cuda-sys/   CUDA shim 的 FFI 声明
 python/openinfer/       Python 包
 backends/cuda/          算子 C ABI（kernel_abi.h）与 CUDA shim
-examples/               示例：Qwen3.5-4B 多模态、ring attention
+examples/               示例：Qwen3.5-4B 多模态、ring attention、Pass-Q 与共享通信算子
 docs/                   设计文档
 ```
 

@@ -7,10 +7,16 @@ Qwen3.5-4B.py puts the two together and serves them.
 """
 
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import openinfer as oi
+
+_COMM_DIR = str(Path(__file__).resolve().parent.parent / "comm")
+if _COMM_DIR not in sys.path:
+    sys.path.insert(0, _COMM_DIR)
+from collectives import all_reduce  # noqa: E402
 
 BF16, F32, I32 = oi.bf16, oi.f32, oi.i32
 
@@ -157,7 +163,7 @@ class Attention(oi.Module):
             h, self.norm, self.proj, self.q_norm, self.k_norm, self.o, positions, pages.block_table, step.cu_seqlens_q,
             step.seq_lens, pages.write_slots, out=[self.cache.k, self.cache.v], residual=int(self.tp.rank == 0),
             heads=self.heads, kv_heads=self.kv_heads, block=BLOCK, eps=c.eps, **c.rope)
-        return oi.all_reduce(h, self.tp)
+        return all_reduce(h, self.tp)
 
 
 class GatedDeltaNet(oi.Module):
@@ -196,7 +202,7 @@ class GatedDeltaNet(oi.Module):
             h, self.norm, self.proj, self.conv, self.a_log, self.dt_bias, self.o_norm, self.o, step.cu_seqlens_q,
             step.seq_lens, units.in_slots, units.out_slots, units.ckpt_slots, out=[self.cache.conv, self.cache.state],
             residual=int(self.tp.rank == 0), k_heads=self.k_heads, v_heads=self.v_heads, eps=self.cfg.eps)
-        return oi.all_reduce(h, self.tp)
+        return all_reduce(h, self.tp)
 
 
 class MLP(oi.Module):
@@ -211,7 +217,7 @@ class MLP(oi.Module):
 
     def forward(self, h):
         h = mlp(h, self.norm, self.gate_up, self.down, eps=self.eps, residual=int(self.tp.rank == 0))
-        return oi.all_reduce(h, self.tp)
+        return all_reduce(h, self.tp)
 
 
 class Layer(oi.Module):

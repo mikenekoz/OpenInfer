@@ -103,7 +103,7 @@ type Mutation = Box<dyn Fn(&mut Value)>;
 #[test]
 fn structural_errors() {
     let cases: Vec<(Mutation, &str)> = vec![
-        (Box::new(|v| v["version"] = json!(3)), "version 3"),
+        (Box::new(|v| v["version"] = json!(4)), "version 4"),
         (Box::new(|v| v["tensors"][3]["id"] = json!(9)), "in order"),
         (Box::new(|v| v["tensors"][0]["shape"] = json!(["X"])), "unknown symbol \"X\""),
         (Box::new(|v| v["tensors"][2]["name"] = json!("embed.weight")), "used twice"),
@@ -310,6 +310,57 @@ fn comm_ops_and_nodes() {
 }
 
 #[test]
+fn transfer_nodes_are_parsed_and_validated() {
+    let base = || {
+        json!({
+            "version": 2,
+            "ops": [
+                {"name": "user_send", "source": "/ops/send.cu", "inputs": ["bf16"], "outputs": ["bf16"],
+                 "attrs": [["peer", "i32"]], "comm": true},
+                {"name": "user_recv", "source": "/ops/recv.cu", "inputs": [], "outputs": ["bf16"],
+                 "attrs": [["peer", "i32"]], "comm": true},
+            ],
+            "tensors": [
+                {"kind": "input", "id": 0, "name": "x", "shape": ["T", 8], "dtype": "bf16"},
+                {"kind": "activation", "id": 1, "shape": [1], "dtype": "bf16"},
+                {"kind": "activation", "id": 2, "shape": ["T", 8], "dtype": "bf16"},
+            ],
+            "nodes": [
+                {"op": 0, "inputs": [0], "outputs": [1], "attrs": {"peer": 1}, "comm": "oi.ranks",
+                 "transfer": {"pair": 0, "direction": "send"}},
+                {"op": 1, "inputs": [], "outputs": [2], "attrs": {"peer": 1}, "comm": "oi.ranks",
+                 "transfer": {"pair": 1, "direction": "recv"}},
+            ],
+            "outputs": {"y": 2}
+        })
+    };
+    let g = parse(&base()).unwrap();
+    assert_eq!(g.nodes()[0].transfer, Some(Transfer { pair: 0, direction: TransferDirection::Send }));
+    assert_eq!(g.nodes()[1].transfer, Some(Transfer { pair: 1, direction: TransferDirection::Recv }));
+
+    // no comm declared
+    let mut no_comm = tiny();
+    no_comm["nodes"][0]["transfer"] = json!({"pair": 0, "direction": "send"});
+    assert!(err_of(&no_comm).contains("transfer node must declare comm"));
+
+    // negative peer
+    let mut neg_peer = base();
+    neg_peer["nodes"][0]["attrs"]["peer"] = json!(-1);
+    assert!(err_of(&neg_peer).contains("non-negative integer attribute \"peer\""));
+
+    // duplicate pair in one graph
+    let mut dup = base();
+    dup["nodes"][1]["transfer"]["pair"] = json!(0);
+    assert!(err_of(&dup).contains("transfer pair 0 appears more than once"));
+
+    // recv with an input
+    let mut bad_recv = base();
+    bad_recv["ops"][1]["inputs"] = json!(["bf16"]);
+    bad_recv["nodes"][1]["inputs"] = json!([0]);
+    assert!(err_of(&bad_recv).contains("transfer recv node must have 0 inputs"));
+}
+
+#[test]
 fn inputs_of_the_models_own() {
     let with = |input: serde_json::Value| {
         let mut v = json!({"version": 2, "ops": [], "nodes": [], "outputs": {"y": 0},
@@ -361,4 +412,43 @@ fn inputs_of_the_models_own() {
         let e = err_of(&with(input.clone()));
         assert!(e.contains(want), "{input}: expected {want:?} in: {e}");
     }
+}
+
+#[test]
+fn stream_and_after_fields_and_v2_defaults() {
+    // v2 graphs default to stream="main" and after=[]
+    let v2 = parse(&tiny()).unwrap();
+    for node in v2.nodes() {
+        assert_eq!(node.stream, MAIN_STREAM);
+        assert!(node.after.is_empty());
+    }
+
+    // v3 graphs accept stream and after (deduplicated and sorted)
+    let mut v3 = tiny();
+    v3["version"] = json!(3);
+    v3["nodes"][1]["stream"] = json!("link");
+    v3["nodes"][1]["after"] = json!([0]);
+    v3["nodes"][2]["after"] = json!([1, 0, 1]);
+    let g = parse(&v3).unwrap();
+    assert_eq!(g.nodes()[0].stream, "main");
+    assert_eq!(g.nodes()[0].after, Vec::<usize>::new());
+    assert_eq!(g.nodes()[1].stream, "link");
+    assert_eq!(g.nodes()[1].after, vec![0]);
+    assert_eq!(g.nodes()[2].stream, "main");
+    assert_eq!(g.nodes()[2].after, vec![0, 1]);
+
+    // empty stream name is rejected
+    let mut empty_stream = v3.clone();
+    empty_stream["nodes"][1]["stream"] = json!("");
+    assert!(err_of(&empty_stream).contains("stream name must not be empty"));
+
+    // self-edge is rejected
+    let mut self_after = v3.clone();
+    self_after["nodes"][1]["after"] = json!([1]);
+    assert!(err_of(&self_after).contains("after predecessor 1 must be earlier than node 1"));
+
+    // forward-edge is rejected
+    let mut forward_after = v3.clone();
+    forward_after["nodes"][0]["after"] = json!([2]);
+    assert!(err_of(&forward_after).contains("after predecessor 2 must be earlier than node 0"));
 }

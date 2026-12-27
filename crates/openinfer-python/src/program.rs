@@ -59,6 +59,36 @@ pub struct Front {
 }
 
 /// A stage call's output: name, number, shape, dtype.
+#[derive(FromPyObject)]
+enum Argument {
+    Shards(BTreeMap<usize, Input>),
+    One(Input),
+}
+
+fn given(inputs: BTreeMap<String, Argument>) -> PyResult<Vec<(String, GivenInput)>> {
+    let convert = |input| {
+        Ok::<_, PyErr>(match input {
+            Input::Host(a) => GivenInput::Host(host_tensor(a)?),
+            Input::Rows(r) => GivenInput::Rows(
+                r.into_iter().map(|(value, token, row, len)| GivenRows { value, token, row, len }).collect(),
+            ),
+        })
+    };
+    inputs
+        .into_iter()
+        .map(|(name, arg)| {
+            let value = match arg {
+                Argument::One(v) => convert(v)?,
+                Argument::Shards(m) => {
+                    GivenInput::PerRank(m.into_iter().map(|(r, v)| Ok((r, convert(v)?))).collect::<PyResult<_>>()?)
+                }
+            };
+            Ok((name, value))
+        })
+        .collect()
+}
+
+type ShardOutput = (String, Vec<u64>, Vec<i64>, &'static str);
 type CallOutput = (String, u64, Vec<i64>, &'static str);
 
 #[pymethods]
@@ -91,6 +121,79 @@ impl Front {
         Ok(out.into_iter().map(|(name, value, info)| (name, value, info.shape, info.dtype.name())).collect())
     }
 
+    fn call_shards(
+        &self,
+        py: Python<'_>,
+        part: usize,
+        shards: Vec<BTreeMap<String, StageInput>>,
+    ) -> PyResult<Vec<ShardOutput>> {
+        let shards = shards
+            .into_iter()
+            .map(|inputs| {
+                inputs
+                    .into_iter()
+                    .map(|(name, input)| {
+                        let arg = match input {
+                            StageInput::Host(a) => CallArg::Host(host_tensor(a)?),
+                            StageInput::Rows((value, first, rows)) => CallArg::Rows { value, first, rows },
+                        };
+                        Ok((name, arg))
+                    })
+                    .collect::<PyResult<_>>()
+            })
+            .collect::<PyResult<_>>()?;
+        let out = py.detach(|| self.remote.call_shards(part, shards)).map_err(value_err)?;
+        Ok(out.into_iter().map(|(name, values, info)| (name, values, info.shape, info.dtype.name())).collect())
+    }
+
+    fn control<'py>(
+        &self,
+        py: Python<'py>,
+        rank: usize,
+        command: &str,
+    ) -> PyResult<(String, Vec<Bound<'py, PyBytes>>)> {
+        let op = serde_json::from_str(command).map_err(value_err)?;
+        let (meta, data) = py.detach(|| self.remote.control(rank, op)).map_err(runtime_err)?;
+        Ok((meta.to_string(), data.iter().map(|b| PyBytes::new(py, b)).collect()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_local(
+        &self,
+        py: Python<'_>,
+        part: usize,
+        prompt: Vec<u32>,
+        max_new_tokens: u32,
+        stop_tokens: Vec<u32>,
+        priority: i32,
+        options: &str,
+        inputs: BTreeMap<String, Argument>,
+        checkpoint_hints: Vec<u32>,
+        plan_json: Option<&str>,
+    ) -> PyResult<u64> {
+        let inputs = given(inputs)?;
+        let s = openinfer_server::ipc::Submit {
+            part,
+            id: 0,
+            manual: Some(priority),
+            peers: vec![],
+            max_new_tokens,
+            stop_tokens,
+            sampling: serde_json::from_str(options).map_err(value_err)?,
+            checkpoint_hints,
+            operations: plan_json.map(serde_json::from_str).transpose().map_err(value_err)?,
+            stop: vec![],
+            think: None,
+            timeout_ms: 0,
+            trace_id: 0,
+            inputs: vec![],
+        };
+        py.detach(|| self.remote.submit_local(s, prompt, inputs)).map_err(value_err)
+    }
+
+    fn healthy(&self) -> bool {
+        self.remote.healthy()
+    }
     fn release(&self, value: u64) {
         self.remote.release(value);
     }
@@ -254,18 +357,11 @@ impl Request {
         &self,
         part: usize,
         prompt: Vec<u32>,
-        inputs: BTreeMap<String, Input>,
+        inputs: BTreeMap<String, Argument>,
         keep: Py<PyAny>,
         plan_json: &str,
     ) -> PyResult<()> {
-        let inputs = inputs.into_iter().map(|(name, input)| {
-            let rows = |(value, token, row, len)| GivenRows { value, token, row, len };
-            Ok(match input {
-                Input::Host(array) => (name, GivenInput::Host(host_tensor(array)?)),
-                Input::Rows(given) => (name, GivenInput::Rows(given.into_iter().map(rows).collect())),
-            })
-        });
-        let inputs = inputs.collect::<PyResult<_>>()?;
+        let inputs = given(inputs)?;
         if prompt.is_empty() {
             return Err(PyValueError::new_err("the prompt is empty"));
         }

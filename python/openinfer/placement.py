@@ -11,15 +11,39 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 from . import types as _t
 from .cache import CacheSpec
 from .graph import Entry, Graph, Module, ModuleList, Tensor, _state
+from .ops import resolve_source
 
-ALL = "oi.ranks"  # the group of every rank of an engine
-_KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+ALL = "oi.ranks"  # the group of every rank of a replica
+_SAMPLING_OUTPUTS = ("oi.next_ids", "oi.logprobs", "oi.top_logprobs.ids", "oi.top_logprobs.values")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class Transfer:
+    """User send and receive kernel sources for values that placement moves across ranks.
+
+    Relative paths are resolved relative to the file that creates `Transfer` (or the current
+    directory when there is none), just like `oi.op`. Only needed when placement actually
+    deduces cross-rank copies.
+    """
+
+    send: str
+    recv: str
+
+    def __init__(self, send: str | os.PathLike, recv: str | os.PathLike):
+        caller = sys._getframe(1)
+        for attr, given in (("send", send), ("recv", recv)):
+            path = resolve_source(os.fspath(given), caller)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"transfer {attr} source {path} does not exist")
+            object.__setattr__(self, attr, path)
 
 
 class Move(NamedTuple):
@@ -61,28 +85,49 @@ def broadcast(x: Tensor) -> Tensor:
     return x
 
 
-def place(graph: Graph, rank: int, size: int) -> tuple[Graph, list[Move]]:
+def _check_transfer(transfer: Transfer | None) -> None:
+    if transfer is not None and not isinstance(transfer, Transfer):
+        raise TypeError(f"transfer must be an oi.Transfer or None, got {transfer!r}")
+
+
+def place(
+    graph: Graph,
+    rank: int,
+    size: int,
+    transfer: Transfer | None = None,
+    *,
+    stage: bool = False,
+) -> tuple[Graph, list[Move]]:
     """The part of `graph` that rank `rank` of `size` runs, and the copies between all ranks. A graph in
     which nothing says where it runs comes back as it is: it all runs on all ranks."""
+    _check_transfer(transfer)
+    if stage and graph.cache is not None:
+        raise ValueError("a stage keeps nothing between calls: its graph cannot have caches")
     if all(r is None for r in graph.ranks):
         return graph, []
     caches: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {}
-    out, moves = _place(graph, rank, size, caches)
-    out.cache = _cache(graph.cache, out.data["tensors"], set(caches), rank)
+    out, moves = _place(graph, rank, size, caches, transfer=transfer, stage=stage)
+    out.cache = None if stage else _cache(graph.cache, out.data["tensors"], set(caches), rank)
     return out, moves
 
 
-def place_entries(entries: Sequence[Entry], rank: int, size: int) -> tuple[list[Entry], list[Move]]:
+def place_entries(
+    entries: Sequence[Entry],
+    rank: int,
+    size: int,
+    transfer: Transfer | None = None,
+) -> tuple[list[Entry], list[Move]]:
     """Place every entry of a model for `rank` of `size`, checking cache ownership across all
     entries and pruning the rank's cache spec only after collecting every entry's cache uses."""
+    _check_transfer(transfer)
     if all(r is None for e in entries for r in e.graph.ranks):
         return list(entries), []
     caches: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {}
     placed: list[Entry] = []
     moves: list[Move] = []
     for e in entries:
-        g, ms = _place(e.graph, rank, size, caches, frozenset(e.args))
-        placed.append(Entry(e.name, g, chunkable=e.chunkable, positions=e.positions, args=e.args))
+        g, ms = _place(e.graph, rank, size, caches, frozenset(e.args), transfer=transfer)
+        placed.append(replace(e, graph=g))
         moves.extend(ms)
     spec = next((e.graph.cache for e in entries if e.graph.cache is not None), None)
     tensors = [t for e in placed for t in e.graph.data["tensors"]]
@@ -98,21 +143,25 @@ def _place(
     size: int,
     caches: dict,
     entry_args: frozenset[str] = frozenset(),
+    *,
+    transfer: Transfer | None = None,
+    stage: bool = False,
 ) -> tuple[Graph, list[Move]]:
-    """`caches`: the cache entries that any rank uses, the ranks that do, and the modules; filled in. What one
-    entry of a model writes another may read."""
+    """Deduce cross-rank tensor moves first, then build the local graph for `rank`."""
     data, everyone = graph.data, tuple(range(size))
     tensors, nodes = data["tensors"], data["nodes"]
     where = lambda n: nodes[n]["scope"] or "the model"  # noqa: E731
+    what_kind = "stage" if stage else "engine"
     runs = []
     for n, ranks in enumerate(graph.ranks):
         if ranks is not None and (wrong := [r for r in ranks if r not in everyone]):
-            raise ValueError(f"{where(n)} is to run on rank {wrong[0]}, but the engine has {size} (counted from 0)")
+            raise ValueError(f"{where(n)} is to run on rank {wrong[0]}, but the {what_kind} has {size} (counted from 0)")
         runs.append(everyone if ranks is None else ranks)
     root = lambda t: tensors[t].get("of", t)  # noqa: E731  (a view is part of another tensor)
 
+    # Step 1: deduce cross-rank moves (deduplicated by root tensor) and check cache ownership.
     made = {t: n for n, node in enumerate(nodes) for t in node["outputs"] if tensors[t]["kind"] == "activation"}
-    moves: dict[tuple[int, int, int], int] = {}  # (tensor, from, to) -> the first node that needs it there
+    raw_moves: dict[tuple[int, int, int], tuple[int | None, str]] = {}
 
     def need(t: int, there: tuple[int, ...], what: str, n: int | None):
         t = root(t)
@@ -133,7 +182,7 @@ def _place(
                 "run in one place only: set `ranks` of the module it is in (of the model itself, for what is outside "
                 "the layers)")
         for pair in pairs:
-            moves.setdefault((t, *pair), n if n is not None else -1)
+            raw_moves.setdefault((t, *pair), (n, what))
 
     for n, node in enumerate(nodes):
         for t in {*node["inputs"], *node["outputs"]}:
@@ -145,12 +194,36 @@ def _place(
                                      f"same cache {key[1]!r}: a rank only has its own")
         for t in node["inputs"]:
             need(t, runs[n], where(n), n)
-    # Sampled tokens leave the replica on rank 0. An intermediate tensor
-    # stays on each rank for use by that rank's next entry.
-    intermediate = "oi.next_ids" not in data["outputs"] and "output" in data["outputs"]
-    for name, t in data["outputs"].items():
-        need(t, everyone if intermediate else (0,), f"output {name!r}", None)
 
+    intermediate = not stage and "oi.next_ids" not in data["outputs"] and "output" in data["outputs"]
+    if stage or intermediate:
+        for name, t in data["outputs"].items():
+            need(t, everyone, f"output {name!r}", None)
+    else:
+        # Sampled protocol outputs leave the replica on rank 0; extra debug outputs stay where they are produced.
+        for name, t in data["outputs"].items():
+            if name in _SAMPLING_OUTPUTS:
+                need(t, (0,), f"output {name!r}", None)
+
+    ordered = sorted(
+        ((made[t], t, source, target, consumer) for (t, source, target), consumer in raw_moves.items()),
+        key=lambda item: item[:4],
+    )
+    if ordered and transfer is None:
+        prod, t, source, target, (_, what_cons) = ordered[0]
+        shape = ", ".join(map(str, tensors[t]["shape"]))
+        dtype = tensors[t]["dtype"]
+        raise ValueError(
+            f"moving tensor {t} ({dtype} [{shape}]) from {where(prod)} on rank {source} "
+            f"to {what_cons} on rank {target} requires transfer=oi.Transfer(send=..., recv=...)"
+        )
+    copies = [
+        Move(source, target, where(prod), "an output" if n_cons is None else where(n_cons),
+             tensors[t]["shape"], tensors[t]["dtype"])
+        for prod, t, source, target, (n_cons, _) in ordered
+    ]
+
+    # Step 2: build the local graph for `rank`.
     part = _Part()
     new: dict[int, int] = {}
 
@@ -162,47 +235,125 @@ def _place(
             new[t] = part.tensor(info)
         return new[t]
 
-    for t, info in enumerate(tensors):
-        # Rank 0 builds the whole step. Keep the same sampling controls across entries
-        # even when different ranks run their sampling heads.
-        if info["kind"] == "input" and (
-            rank == 0 or info["name"].startswith(("oi.cache.", "oi.sample.")) or info["name"] in entry_args
-        ):
-            local(t)
-    lengths = next((t for t, info in enumerate(tensors) if info.get("name") == "oi.seq_lens"), None)
-    lengths = part.tensor({"kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"}) \
-        if lengths is None else local(lengths)
+    outputs = {}
+    if not stage:
+        for t, info in enumerate(tensors):
+            # Rank 0 builds the step's system inputs (`oi.*`), while unused user `step.input`
+            # declarations are pruned. Keep the same sampling/cache controls and inter-entry args
+            # across entries even when different ranks run their sampling heads.
+            if info["kind"] == "input" and (
+                (rank == 0 and info["name"].startswith("oi."))
+                or info["name"].startswith(("oi.cache.", "oi.sample."))
+                or info["name"] in entry_args
+            ):
+                local(t)
+        if "oi.next_ids" in data["outputs"]:
+            seq_t = next((t for t, info in enumerate(tensors) if info.get("name") == "oi.seq_lens"), None)
+            lengths = (
+                part.tensor({"kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"})
+                if seq_t is None
+                else local(seq_t)
+            )
+            if rank != 0:
+                outputs["oi.next_ids"] = lengths
 
-    after: dict[int, list[tuple[int, int, int]]] = {}
-    for t, source, target in sorted(moves):
-        after.setdefault(made[t], []).append((t, source, target))
+    by_producer: dict[int, list[tuple[int, int, int, int]]] = {}
+    for pair, (prod, t, source, target, _) in enumerate(ordered):
+        by_producer.setdefault(prod, []).append((pair, t, source, target))
+
+    old_to_new: dict[int, int] = {}
+    stream_of: list[str] = []
+    # covered[s][src_s] = highest new node index on src_s already guaranteed before the next node
+    # on stream s via same-stream order or prior kept `after` edges.
+    covered: dict[str, dict[str, int]] = {}
     for n, node in enumerate(nodes):
+        prod_stream = node.get("stream", "main")
         if rank in runs[n]:
-            part.node(data["ops"][node["op"]], {**node, "inputs": [local(t) for t in node["inputs"]],
-                                               "outputs": [local(t) for t in node["outputs"]]})
-        for t, source, target in after.get(n, []):
+            cov = covered.setdefault(prod_stream, {})
+            by_stream: dict[str, int] = {}
+            for old_pred in node.get("after", []):
+                if old_pred not in old_to_new:
+                    raise ValueError(
+                        f"{where(n)} runs on rank {rank} and waits via after for {where(old_pred)} "
+                        f"(on ranks {list(runs[old_pred])}), which does not run on rank {rank}"
+                    )
+                new_pred = old_to_new[old_pred]
+                src_s = stream_of[new_pred]
+                if cov.get(src_s, -1) >= new_pred:
+                    continue
+                if new_pred > by_stream.get(src_s, -1):
+                    by_stream[src_s] = new_pred
+            new_after = sorted(by_stream.values())
+            placed_node = {
+                **node,
+                "inputs": [local(t) for t in node["inputs"]],
+                "outputs": [local(t) for t in node["outputs"]],
+            }
+            if new_after:
+                placed_node["after"] = new_after
+            else:
+                placed_node.pop("after", None)
+            new_idx = len(part.nodes)
+            part.node(data["ops"][node["op"]], placed_node)
+            old_to_new[n] = new_idx
+            stream_of.append(prod_stream)
+            cov[prod_stream] = new_idx
+            for src_s, pred_idx in by_stream.items():
+                cov[src_s] = max(cov.get(src_s, -1), pred_idx)
+        for pair, t, source, target in by_producer.get(n, []):
             shown = {"scope": node["scope"], "stage": node["stage"], "comm": ALL}
+            if prod_stream != "main":
+                shown["stream"] = prod_stream
             dtype = tensors[t]["dtype"]
             if rank == source:
                 # an op has an output: this one is never written
                 nothing = part.tensor({"kind": "activation", "shape": [1], "dtype": dtype})
-                part.node(_exchange("send", dtype), {**shown, "inputs": [local(t)], "outputs": [nothing],
-                                                     "attrs": {"peer": target}})
+                part.node(
+                    _exchange("send", dtype, transfer),
+                    {
+                        **shown,
+                        "inputs": [local(t)],
+                        "outputs": [nothing],
+                        "attrs": {"peer": target},
+                        "transfer": {"pair": pair, "direction": "send"},
+                    },
+                )
             elif rank == target:
-                part.node(_exchange("recv", dtype), {**shown, "inputs": [], "outputs": [local(t)],
-                                                     "attrs": {"peer": source}})
-    # Only rank 0 exports sampling results. Intermediate rows stay on every rank.
-    outputs = (
-        {k: local(t) for k, t in data["outputs"].items()}
-        if rank == 0 or intermediate
-        else {"oi.next_ids" if "oi.next_ids" in data["outputs"] else "oi.seq_lens": lengths}
-    )
+                part.node(
+                    _exchange("recv", dtype, transfer),
+                    {
+                        **shown,
+                        "inputs": [],
+                        "outputs": [local(t)],
+                        "attrs": {"peer": source},
+                        "transfer": {"pair": pair, "direction": "recv"},
+                    },
+                )
+
+            if rank in (source, target):
+                stream_of.append(prod_stream)
+                covered.setdefault(prod_stream, {})[prod_stream] = len(part.nodes) - 1
+
+    def resides_here(t: int) -> bool:
+        r_t = root(t)
+        if r_t in made:
+            return rank in runs[made[r_t]]
+        readers = {r for n, node in enumerate(nodes) if any(root(i) == r_t for i in node["inputs"]) for r in runs[n]}
+        return rank in readers if readers else True
+
+    if stage or intermediate:
+        outputs = {k: local(t) for k, t in data["outputs"].items()}
+    else:
+        for k, t in data["outputs"].items():
+            if k in _SAMPLING_OUTPUTS:
+                if rank == 0:
+                    outputs[k] = local(t)
+            elif resides_here(t):
+                outputs[k] = local(t)
 
     used = {info["name"] for info in part.tensors if info["kind"] == "weight"}
     out = Graph({"version": data["version"], "ops": part.ops, "tensors": part.tensors, "nodes": part.nodes,
                  "outputs": outputs}, None, {k: p for k, p in graph.params.items() if k in used})
-    copies = [Move(source, target, where(made[t]), "an output" if n < 0 else where(n), tensors[t]["shape"],
-                   tensors[t]["dtype"]) for (t, source, target), n in sorted(moves.items())]
     return out, copies
 
 
@@ -227,12 +378,19 @@ class _Part:
         self.nodes.append({**node, "op": self._numbers[key]})
 
 
-def _exchange(which: str, dtype: str) -> dict:
-    """The op that sends or receives a tensor of `dtype`. The Rust side knows them by name, to pair them up
-    when it checks that no rank waits for good."""
-    return {"name": f"oi.{which}.{dtype}", "source": os.path.join(_KERNELS, f"{which}.cu"), "link": [],
-            "inputs": [dtype] if which == "send" else [], "outputs": [dtype], "inplace": [], "comm": True,
-            "attrs": _t.Attrs(peer=_t.i32).to_json()}
+def _exchange(which: str, dtype: str, transfer: Transfer) -> dict:
+    """The op declaration for sending or receiving a tensor of `dtype` using the user's `Transfer` sources."""
+    source = transfer.send if which == "send" else transfer.recv
+    return {
+        "name": f"oi.{which}.{dtype}",
+        "source": source,
+        "link": [],
+        "inputs": [dtype] if which == "send" else [],
+        "outputs": [dtype],
+        "inplace": [],
+        "comm": True,
+        "attrs": _t.Attrs(peer=_t.i32).to_json(),
+    }
 
 
 def _cache(spec: CacheSpec | None, tensors: list[dict], used: set[tuple], rank: int) -> CacheSpec | None:

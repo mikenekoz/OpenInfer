@@ -26,7 +26,12 @@ import sys
 
 import openinfer as oi
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "qwen3_5"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _rel in ("../comm", "../qwen3_5"):
+    _p = os.path.abspath(os.path.join(_HERE, _rel))
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from collectives import all_gather, all_reduce, shift  # noqa: E402
 from qwen3_5 import (  # noqa: E402
     BF16, BLOCK, HF, MLP, Attention, Config, embedding, head, norm, sample_tokens)
 
@@ -74,11 +79,11 @@ class RingAttention(oi.Module):
         if tokens.apart:
             for hop in range(cp.size):
                 _, positions, offsets, _, _ = tokens.of[(cp.rank - hop) % cp.size]  # whose queries are here
-                state = oi.shift(look(state, q, offsets, positions), cp)
+                state = shift(look(state, q, offsets, positions), cp)
                 if hop < cp.size - 1:
-                    q = oi.shift(q, cp)
+                    q = shift(q, cp)
         else:
-            state = oi.all_gather(look(state, q, tokens.offsets, tokens.positions), cp)
+            state = all_gather(look(state, q, tokens.offsets, tokens.positions), cp)
         return finish(h, state, gate, w.o)
 
 
@@ -116,7 +121,7 @@ class Model(oi.Module):
             h = layer(h, tokens)
         logits = head(h, tokens.sampled, self.norm, self.embed_tokens, eps=self.eps)
         if tokens.apart:  # each row's are zero but on the rank that has its last token
-            logits = oi.all_reduce(logits, self.cp)
+            logits = all_reduce(logits, self.cp)
         return sample_tokens(logits, step)
 
 

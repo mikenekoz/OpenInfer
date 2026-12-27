@@ -3,7 +3,9 @@
 use openinfer_api::graph::{Bindings, Graph, GraphError, TensorId, TensorKind};
 use openinfer_api::memory::DEFAULT_ALIGN;
 
-use super::layout::{layout, Buffer};
+use crate::exec::{clock_le, clock_max_into, clock_min_into, Clock, Schedule};
+
+use super::layout::{layout, layout_with, Buffer};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
@@ -64,6 +66,21 @@ pub fn shared_size(plans: &[ActivationPlan]) -> u64 {
 /// reading counts as reading it); graph outputs stay alive to `n + 1`. A workspace is alive
 /// only while its node runs.
 pub fn plan_activations(graph: &Graph, max: &Bindings, workspace_bytes: &[u64]) -> Result<ActivationPlan, PlanError> {
+    let schedule = Schedule::new(graph);
+    plan_activations_with_schedule(graph, max, workspace_bytes, &schedule)
+}
+
+/// Plan `graph` using a pre-computed [`Schedule`]. Single-stream graphs run the interval planner;
+/// multi-stream graphs compare per-stream vector clocks across all streams.
+pub fn plan_activations_with_schedule(
+    graph: &Graph,
+    max: &Bindings,
+    workspace_bytes: &[u64],
+    schedule: &Schedule,
+) -> Result<ActivationPlan, PlanError> {
+    if schedule.is_multi_stream() {
+        return plan_multi_stream(graph, max, workspace_bytes, schedule);
+    }
     let (tensors, nodes) = (graph.tensors(), graph.nodes());
     let n = nodes.len();
     if !workspace_bytes.is_empty() && workspace_bytes.len() != n {
@@ -141,6 +158,122 @@ pub fn plan_activations(graph: &Graph, max: &Bindings, workspace_bytes: &[u64]) 
     }
 
     let l = layout(&buffers);
+    let slot = |b: usize| Slot { offset: l.offsets[b], capacity: buffers[b].size };
+    let tensor_slots = (0..tensors.len()).map(|id| is_activation(id).then(|| slot(buffer_of[id]))).collect();
+    let mut workspaces = vec![None; n];
+    for (i, &ws) in workspace_bytes.iter().enumerate() {
+        if ws > 0 {
+            workspaces[i] = Some(slot(workspace_base + i));
+        }
+    }
+    Ok(ActivationPlan { size: l.size, lower_bound: l.lower_bound, tensors: tensor_slots, workspaces, inplace })
+}
+
+fn plan_multi_stream(
+    graph: &Graph,
+    max: &Bindings,
+    workspace_bytes: &[u64],
+    schedule: &Schedule,
+) -> Result<ActivationPlan, PlanError> {
+    let (tensors, nodes) = (graph.tensors(), graph.nodes());
+    let n = nodes.len();
+    if !workspace_bytes.is_empty() && workspace_bytes.len() != n {
+        return Err(PlanError::Workspaces { expected: n, got: workspace_bytes.len() });
+    }
+
+    let max_shapes = graph.max_shapes(max)?;
+    let mut bytes = vec![0u64; tensors.len()];
+    for (id, t) in tensors.iter().enumerate() {
+        if matches!(t.kind, TensorKind::Activation { .. }) {
+            let numel: i64 = max_shapes[id].iter().product();
+            bytes[id] = t.dtype.storage_bytes(numel as u64).ok_or(PlanError::TooLarge { id, numel })?;
+        }
+    }
+
+    let is_activation = |id: TensorId| matches!(tensors[id].kind, TensorKind::Activation { .. });
+    let mut first = vec![0usize; tensors.len()];
+    let mut last = vec![0usize; tensors.len()];
+    let mut act_begin: Vec<Clock> = vec![Vec::new(); tensors.len()];
+    let mut act_end: Vec<Clock> = vec![Vec::new(); tensors.len()];
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); tensors.len()];
+    let mut is_output = vec![false; tensors.len()];
+
+    for (id, t) in tensors.iter().enumerate() {
+        if let TensorKind::Activation { producer } = t.kind {
+            first[id] = producer + 1;
+            last[id] = producer + 1;
+            act_begin[id] = schedule.begin[producer].clone();
+            act_end[id] = schedule.done[producer].clone();
+        }
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        for &id in &node.inputs {
+            let r = graph.root(id);
+            if is_activation(r) {
+                last[r] = last[r].max(i + 1);
+                clock_max_into(&mut act_end[r], &schedule.done[i]);
+                if readers[r].last() != Some(&i) {
+                    readers[r].push(i);
+                }
+            }
+        }
+    }
+    let output_done = schedule.output_done();
+    for &id in graph.outputs().values() {
+        let r = graph.root(id);
+        if is_activation(r) {
+            last[r] = n + 1;
+            is_output[r] = true;
+            clock_max_into(&mut act_end[r], &output_done);
+        }
+    }
+
+    // In-place (`over`): no other input slot of this node may read the root or an alias,
+    // the tensor cannot be a graph output (nor root of an output view), and every other
+    // reader across all streams must complete before this node begins.
+    let mut group: Vec<TensorId> = (0..tensors.len()).collect();
+    let mut inplace = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        for &(o, k) in &graph.ops()[node.op].inplace {
+            let (output, input) = (node.outputs[o], node.inputs[k]);
+            let no_alias = node.inputs.iter().enumerate().all(|(j, &other)| j == k || graph.root(other) != input);
+            let readers_done = !is_output[input]
+                && readers[input].iter().all(|&u| u == i || clock_le(&schedule.done[u], &schedule.begin[i]));
+            if is_activation(input) && is_activation(output) && no_alias && readers_done {
+                group[output] = find(&mut group, input);
+                inplace.push(InplacePair { node: i, output, input });
+            }
+        }
+    }
+
+    // One buffer per activation group (whole inplace chain) and one per workspace.
+    let mut buffers: Vec<Buffer> = Vec::new();
+    let mut spans: Vec<(Clock, Clock)> = Vec::new();
+    let mut buffer_of = vec![usize::MAX; tensors.len()];
+    for id in (0..tensors.len()).filter(|&id| is_activation(id)) {
+        let g = find(&mut group, id);
+        if buffer_of[g] == usize::MAX {
+            buffer_of[g] = buffers.len();
+            buffers.push(Buffer { size: 0, align: DEFAULT_ALIGN, first: first[id], last: last[id] });
+            spans.push((act_begin[id].clone(), act_end[id].clone()));
+        }
+        let idx = buffer_of[g];
+        let b = &mut buffers[idx];
+        b.size = b.size.max(bytes[id]);
+        b.first = b.first.min(first[id]);
+        b.last = b.last.max(last[id]);
+        let (sb, se) = &mut spans[idx];
+        clock_min_into(sb, &act_begin[id]);
+        clock_max_into(se, &act_end[id]);
+        buffer_of[id] = idx;
+    }
+    let workspace_base = buffers.len();
+    for (i, &ws) in workspace_bytes.iter().enumerate() {
+        buffers.push(Buffer { size: ws, align: DEFAULT_ALIGN, first: i + 1, last: i + 1 });
+        spans.push((schedule.begin[i].clone(), schedule.done[i].clone()));
+    }
+
+    let l = layout_with(&buffers, |a, b| !(clock_le(&spans[a].1, &spans[b].0) || clock_le(&spans[b].1, &spans[a].0)));
     let slot = |b: usize| Slot { offset: l.offsets[b], capacity: buffers[b].size };
     let tensor_slots = (0..tensors.len()).map(|id| is_activation(id).then(|| slot(buffer_of[id]))).collect();
     let mut workspaces = vec![None; n];

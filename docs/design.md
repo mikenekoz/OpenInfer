@@ -6,9 +6,17 @@
 
 1. 用户在 CUDA 源文件中用 `OI_OP` 和 `OI_ATTRS` 声明算子。Python 的 [ops.py](../python/openinfer/ops.py) 解析声明并检查调用。[算子 ABI](../backends/cuda/include/openinfer/kernel_abi.h) 约定了形状、步长、工作区、执行流和 CUDA Graph 捕获期间的限制。
 2. [graph.py](../python/openinfer/graph.py) 追踪 `Module`，收集参数、缓存和节点。用同一模型作为 `root` 追踪子模块可保留统一名称。[weights.py](../python/openinfer/weights.py) 合并权重加载规则，跨图同名参数必须引用同一个对象。
-3. [engine.py](../python/openinfer/engine.py) 为副本内的各 rank 建图，[placement.py](../python/openinfer/placement.py) 按模块放置裁剪图并插入搬运。[配置组件](../python/openinfer/config.py) 描述调度、缓存和执行策略，Rust 校验配置并构造相应组件。
+3. [engine.py](../python/openinfer/engine.py) 为副本内的各 rank 建图，[placement.py](../python/openinfer/placement.py) 按模块放置裁剪图。需要跨 rank 搬运时，由用户通过 `transfer=oi.Transfer(send=..., recv=...)` 提供收发源码。[配置组件](../python/openinfer/config.py) 描述调度、缓存和执行策略，Rust 校验配置并构造相应组件。
 4. [build.rs](../crates/openinfer-core/src/engine/build.rs) 编译算子、建立通信组、规划并加载权重、分配临时空间和缓存池，绑定执行器。一个 Engine 内各入口的图共享权重、激活区和缓存池，各有输入区。
 5. [程序与 Stage](stages.md) 负责请求编排及跨 rank 传值。Engine 内部由 [sched.rs](../crates/openinfer-core/src/engine/sched.rs) 选择批次，[core.rs](../crates/openinfer-core/src/engine/core.rs) 管理请求进度，[lower.rs](../crates/openinfer-core/src/engine/lower.rs) 生成输入，[device.rs](../crates/openinfer-core/src/engine/device.rs) 提交计算。
+
+## 通信与执行流
+
+用户用 `oi.op` 定义通信算子，调用时指定 `comm=group`。框架校验参与顺序、创建通信器，将通信器和流交给算子。集合通信和点对点收发的 CUDA 源码在[示例目录](../examples/comm/)中。自动放置产生的收发还会校验配对编号、方向、对端、类型和形状。
+
+图 v3 支持 `with oi.stream("link", after=x)`。默认流为 `main`。退出作用域恢复之前的流，后续节点按数据依赖执行。`after` 指向本 rank 较早产生的张量，适用于约束显存复用时机。v2 图仍可读取。每个执行器共用一份[调度结果](../crates/openinfer-core/src/exec/schedule.rs)，其中包含流内顺序、张量依赖、缓存读写冲突和通信顺序。激活与工作区只有在一方最后一次使用先于另一方开始时才能复用。直接执行和 CUDA Graph 捕获都用事件进行分流、等待和汇合。副本中任一成员使用多流时，GPU 追踪以完整步骤为单位。
+
+[Pass-Q 示例](../examples/pass_q/)在主流计算局部 Attention，在副流传递查询和请求编号。显式依赖使第三轮的查询能复用第一轮的空间。示例提供单流和完整 Attention 的数值对照。
 
 ## 入口和请求计划
 
@@ -19,7 +27,13 @@
 
 ## 缓存和状态
 
-只有允许分块且能写入全部必要缓存组的 `scan` 才使用共享前缀。整段 `call` 的输出可能依赖后续位置，始终使用请求私有页。另一个入口启动的生成循环不向原入口发布新页。位置复用调用保留已提交上下文，分页写槽为 `-1`，局部定长状态使用私有槽。
+用户在 `@oi.entry` 上分别声明分块能力和缓存策略。`positions="append"` 的入口默认在 `scan` 时允许共享前缀，在整段 `call` 时使用私有缓存。`prefix_cache=False` 关闭跨请求的读取和发布。`prefix_cache=True` 表示入口可以跳过已缓存的前缀，后续输入不会影响此前的计算，且入口会写入全部必要缓存组。整段调用一次处理剩余输入，完整输入仍受 `max_tokens` 限制。
+
+解析模型时，框架按入口分别检查分页组的 `write_slots` 和算子声明的缓存输出。仅读取 `block_table` 不代表写入。显式开启共享的入口缺少必要的分页写入时，构建 Engine 就会报错。对共享定长状态，使用 `out_slots` 更新当前状态、但没有 `ckpt_slots` 保存检查点的采样入口只能用于 `loop`。框架从图中推导这一限制并记录在归档中，Python 和 Rust 在执行前都会检查调用方式。
+
+共享前缀按首个入口区分。输入后直接执行同一入口的 `loop` 时，生成的完整页可以继续发布。若循环使用另一入口，用户需在循环入口上显式指定 `prefix_cache=True`，保证写入的缓存与首个入口等价。包含中间调用的计划只发布输入阶段允许共享的部分。
+
+`positions="reuse"` 保留已提交的上下文长度，局部定长状态使用私有槽，分页写槽默认为 `-1`。`rewrite_kv=True` 提供所选位置对应的可写槽。调度器在请求准入前就知道最早的改写位置。只有在该位置之前结束的完整页和状态检查点可以共享，后面的页由当前请求独占。例如每页 4 个 token，从位置 5 开始改写时，只有位置 0 到 3 所在的页可以共享。
 
 [CacheGroup](../python/openinfer/cache.py) 声明一组共享分配规则和生命周期的缓存。分页组按 token 块存储，可指定滑动窗口。状态组按序列存储定长数据。每层注册自己的条目，每个条目包含有形状、类型和对齐要求的分量。[布局实现](../crates/openinfer-api/src/cache.rs) 支持按层和分量排列或按单元排列，算子按实际步长寻址。
 

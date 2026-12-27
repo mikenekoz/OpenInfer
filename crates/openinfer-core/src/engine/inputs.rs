@@ -255,11 +255,41 @@ pub struct RequestInputs {
     values: Vec<Option<Given>>,
     /// Tokens the per-token values cover: the submitted prompt.
     prompt: usize,
+    pub(crate) group: Option<GroupInputs>,
+}
+
+/// Prefix contributions, never device addresses. The tail uses exactly the
+/// same encoding as a later prompt spelling out the repeated values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InputSummary {
+    pub holds_values: bool,
+    namespace: Option<[u8; 32]>,
+    spans: Vec<(Pos, [u8; 32])>,
+    tail: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInputs {
+    pub request: u64,
+    pub peers: Vec<InputSummary>,
+}
+
+fn combine(local: Option<[u8; 32]>, peers: impl Iterator<Item = Option<[u8; 32]>>) -> Option<[u8; 32]> {
+    let mut hash = Sha256::new_with_prefix(b"openinfer.inputs.by_rank.v1");
+    let mut any = false;
+    for (pos, digest) in std::iter::once(local).chain(peers).enumerate() {
+        if let Some(digest) = digest {
+            hash.update(pos.to_le_bytes());
+            hash.update(digest);
+            any = true;
+        }
+    }
+    any.then(|| hash.finalize().into())
 }
 
 impl RequestInputs {
     /// Of a model without inputs of its own.
-    pub const NONE: RequestInputs = RequestInputs { values: Vec::new(), prompt: 0 };
+    pub const NONE: RequestInputs = RequestInputs { values: Vec::new(), prompt: 0, group: None };
 
     /// Check `given` against `inputs` and, for rows, `store`. The message names the input that does
     /// not fit. Holds nothing yet.
@@ -301,7 +331,7 @@ impl RequestInputs {
             let known: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
             return Err(format!("the model has no input {name:?} (its own inputs: {known:?})"));
         }
-        Ok(Self { values, prompt })
+        Ok(Self { values, prompt, group: None })
     }
 
     /// The values it reads, once for every use.
@@ -337,6 +367,11 @@ impl RequestInputs {
     /// The namespace of the request's prefix keys: `base`, unless a value per request differs from
     /// its default.
     pub fn namespace(&self, inputs: &[ModelInput], base: NamespaceKey) -> NamespaceKey {
+        if let Some(group) = &self.group {
+            return combine(self.local_namespace(inputs), group.peers.iter().map(|p| p.namespace))
+                .map(|d| NamespaceKey(Sha256::new_with_prefix(base.0).chain_update(d).finalize().into()))
+                .unwrap_or(base);
+        }
         let mut values = ValueHash::new(b"openinfer.prefix.request.v1\0");
         values.hash.update(base.0);
         for (input, given) in self.given(inputs).filter(|(i, _)| !i.per_token) {
@@ -347,9 +382,29 @@ impl RequestInputs {
         values.finish().map_or(base, NamespaceKey)
     }
 
+    fn local_namespace(&self, inputs: &[ModelInput]) -> Option<[u8; 32]> {
+        let mut values = ValueHash::new(b"openinfer.rank.request.v1");
+        for (input, given) in self.given(inputs).filter(|(i, _)| !i.per_token) {
+            if let Given::Host(bytes) = given {
+                values.add(input, bytes, 0, 1);
+            }
+        }
+        values.finish()
+    }
+    pub fn summary(&self, inputs: &[ModelInput]) -> InputSummary {
+        let n = self.prompt as Pos;
+        InputSummary {
+            holds_values: self.held().next().is_some(),
+            namespace: self.local_namespace(inputs),
+            spans: self.spans(inputs, 0..n).into_iter().map(|s| (s.start, s.digest)).collect(),
+            tail: self.spans(inputs, n..n + 1).first().map(|s| s.digest),
+        }
+    }
     /// The spans that tell `tokens` with these values from the same tokens with others.
     pub fn spans(&self, inputs: &[ModelInput], tokens: Range<Pos>) -> Vec<ExtraSpan> {
-        if self.given(inputs).all(|(i, _)| !i.per_token) {
+        if self.given(inputs).all(|(i, _)| !i.per_token)
+            && self.group.as_ref().is_none_or(|g| g.peers.iter().all(|p| p.spans.is_empty() && p.tail.is_none()))
+        {
             return Vec::new();
         }
         let span = |t: Pos| {
@@ -370,7 +425,20 @@ impl RequestInputs {
                     }
                 }
             }
-            let digest = values.finish()?;
+            let local = values.finish();
+            let digest = match &self.group {
+                None => local,
+                Some(g) => combine(
+                    local,
+                    g.peers.iter().map(|p| {
+                        if (t as usize) < self.prompt {
+                            p.spans.binary_search_by_key(&t, |s| s.0).ok().map(|i| p.spans[i].1)
+                        } else {
+                            p.tail
+                        }
+                    }),
+                ),
+            }?;
             Some(ExtraSpan { start: t, end: t + 1, modality: 0, atomic: false, digest })
         };
         tokens.filter_map(span).collect()

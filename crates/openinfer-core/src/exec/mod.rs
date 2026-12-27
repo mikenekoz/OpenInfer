@@ -38,6 +38,10 @@
 //!
 //! Lives on the device thread (`!Send`, like the streams and op instances it holds).
 
+mod schedule;
+
+pub use schedule::{clock_le, clock_max_into, clock_min_into, Clock, Schedule};
+
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -52,7 +56,7 @@ use crate::comm::CommGroups;
 use crate::device::{
     ArenaError, BackendError, CaptureStatus, CudaGraph, DeviceArena, Event, HostArena, Stream, GRAPHS_RECORD_WORK,
 };
-use crate::memory::{plan_activations, ActivationPlan, PlanError};
+use crate::memory::{plan_activations_with_schedule, ActivationPlan, PlanError};
 use crate::ops::{OpDef, OpError, OpInstance};
 use crate::weights::{WeightError, WeightStore};
 
@@ -170,6 +174,7 @@ pub struct Shared {
 pub struct ExecPlan {
     graph: Graph,
     cfg: ExecConfig,
+    schedule: Schedule,
     instances: Vec<OpInstance>,
     ws_bytes: Vec<u64>,
     plan: ActivationPlan,
@@ -254,7 +259,13 @@ impl ExecPlan {
             ws_bytes.push(inst.workspace_bytes(&max_inputs));
             instances.push(inst);
         }
-        let plan = plan_activations(&graph, &cfg.max, &ws_bytes)?;
+        let schedule = Schedule::new(&graph);
+        if schedule.is_multi_stream() && cfg.detail_groups.is_some() {
+            return Err(ExecError::Config(
+                "detail_groups is not supported for multi-stream graphs; use Step timing".into(),
+            ));
+        }
+        let plan = plan_activations_with_schedule(&graph, &cfg.max, &ws_bytes, &schedule)?;
 
         let (mut inputs, mut input_slot_bytes) = (Vec::new(), 0u64);
         for (name, id) in graph.inputs() {
@@ -288,6 +299,7 @@ impl ExecPlan {
         Ok(Self {
             graph,
             cfg,
+            schedule,
             instances,
             ws_bytes,
             plan,
@@ -310,6 +322,27 @@ impl ExecPlan {
 
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    pub fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
+    pub fn is_multi_stream(&self) -> bool {
+        self.schedule.is_multi_stream()
+    }
+
+    /// Ordered, deduplicated CUDA Graph buckets in the exact order [`Executor::bind`] captures them.
+    pub fn ordered_buckets(&self) -> Vec<Bindings> {
+        let mut buckets = self.cfg.graph_buckets.clone();
+        buckets.sort_by_key(key);
+        buckets.dedup();
+        buckets
+    }
+
+    /// Whether [`Executor::bind`] captures a second stamped graph per bucket.
+    pub fn has_stamped_capture(&self) -> bool {
+        self.cfg.detail_groups.as_deref().is_some_and(|starts| starts.len() > 1)
     }
 
     /// Bytes of activations and workspaces.
@@ -426,6 +459,20 @@ pub struct Executor {
     instances: Vec<OpInstance>,
     workspaces: Vec<Option<DeviceRegion>>,
     stream: Rc<Stream>,
+    /// Secondary streams (`1..num_streams`), indexed by `stream_id - 1`.
+    aux_streams: Vec<Stream>,
+    /// Non-timing event recorded on `stream` after input copies; secondary streams wait on it.
+    entry_event: Option<Event>,
+    /// Non-timing events shared by cross-stream consumers of each producer node.
+    node_events: Vec<Event>,
+    /// Non-timing tail event for each secondary stream (indexed by `stream_id - 1`).
+    tail_events: Vec<Event>,
+    /// Per-node stream id (`0` = `stream`, `s > 0` = `aux_streams[s - 1]`).
+    node_stream: Vec<usize>,
+    /// Per-node event indices in `node_events` to wait on before launching.
+    node_waits: Vec<Vec<usize>>,
+    /// Per-node event index in `node_events` to record after launching.
+    node_record: Vec<Option<usize>>,
     loc: Vec<Loc>,
     weights: Arc<WeightStore>,
     _activations: Option<DeviceRegion>,
@@ -511,6 +558,7 @@ impl Executor {
         let ExecPlan {
             graph,
             cfg,
+            schedule,
             instances,
             ws_bytes,
             plan,
@@ -599,12 +647,27 @@ impl Executor {
         unsafe { stream.stamp(dev_stamps)? };
         stream.synchronize()?;
 
+        let num_aux = schedule.stream_count() - 1;
+        let device = stream.device();
+        let aux_streams = (0..num_aux).map(|_| Stream::new(device)).collect::<Result<Vec<_>, _>>()?;
+        let entry_event = (num_aux > 0).then(|| Event::new(false)).transpose()?;
+        let node_events = (0..schedule.node_events).map(|_| Event::new(false)).collect::<Result<Vec<_>, _>>()?;
+        let tail_events = (0..num_aux).map(|_| Event::new(false)).collect::<Result<Vec<_>, _>>()?;
+        let Schedule { node_stream, wait_events: node_waits, record_event: node_record, .. } = schedule;
+
         let mut exec = Self {
             graph,
             plan,
             instances,
             workspaces,
             stream,
+            aux_streams,
+            entry_event,
+            node_events,
+            tail_events,
+            node_stream,
+            node_waits,
+            node_record,
             loc,
             weights,
             _activations: activations,
@@ -660,17 +723,21 @@ impl Executor {
 
             let capture = |inner: &[usize]| -> Result<CudaGraph, ExecError> {
                 self.stream.begin_capture()?;
-                let captured = self.enqueue(&launches, inner, || match self.stream.capture_status() {
-                    Ok(CaptureStatus::Invalidated) => Err("oi_run did something that cannot be captured: it may only \
-                        enqueue work on its stream (no synchronization, allocation or blocking copy)"
-                        .into()),
-                    _ => Ok(()),
+                let captured = self.enqueue(&launches, inner, |stream| {
+                    match stream.capture_status().map_err(|e| e.to_string())? {
+                        CaptureStatus::Active => Ok(()),
+                        CaptureStatus::Invalidated => Err("oi_run did something that cannot be captured".into()),
+                        CaptureStatus::None => Err("launch stream did not join the capture".into()),
+                    }
                 });
-                if let Err((n, why)) = captured {
-                    let _ = self.stream.end_capture(); // leave capture mode; the graph is unusable
-                    return Err(node_error(n, why));
-                }
-                self.stream.end_capture().map_err(|e| fail(e.to_string()))
+                // Always leave capture mode. A failed launch takes precedence
+                // over the resulting invalidated-graph error.
+                let graph = self.stream.end_capture();
+                captured.map_err(|(node, why)| match node {
+                    Some(n) => node_error(n, why),
+                    None => fail(why),
+                })?;
+                graph.map_err(|e| fail(e.to_string()))
             };
             // the plain graph, then, prepared for the same shapes, the one with the inner stamps
             let graph = capture(&[])?;
@@ -720,21 +787,40 @@ impl Executor {
             .collect()
     }
 
-    /// Enqueue the launches in order. Inner stamp `2 + j` goes right before node `inner[j]`, the
-    /// start of detail group `j + 1`. `after` runs after each launch (capturing checks that the
-    /// capture still holds). Fails with the node and why.
+    fn stream_of(&self, s: usize) -> &Stream {
+        if s == 0 {
+            &self.stream
+        } else {
+            &self.aux_streams[s - 1]
+        }
+    }
+
+    /// Enqueue the launches in order across streams, including entry fan-out and tail join.
+    /// Inner stamp `2 + j` goes right before node `inner[j]`, the start of detail group `j + 1`
+    /// (single-stream graphs only). Capture checks the actual launch stream.
     fn enqueue(
         &self,
         launches: &[Launch],
         inner: &[usize],
-        mut after: impl FnMut() -> Result<(), String>,
-    ) -> Result<(), (usize, String)> {
+        mut after: impl FnMut(&Stream) -> Result<(), String>,
+    ) -> Result<(), (Option<usize>, String)> {
+        if let Some(entry) = &self.entry_event {
+            entry.record(&self.stream).map_err(|e| (None, e.to_string()))?;
+            for aux in &self.aux_streams {
+                aux.wait(entry).map_err(|e| (None, e.to_string()))?;
+            }
+        }
         let mut next = 0;
         for l in launches {
             if inner.get(next) == Some(&l.node) {
                 unsafe { self.stream.stamp(self.dev_stamps + 8 * (2 + next) as u64) }
-                    .map_err(|e| (l.node, e.to_string()))?;
+                    .map_err(|e| (Some(l.node), e.to_string()))?;
                 next += 1;
+            }
+            let s = self.node_stream[l.node];
+            let stream = self.stream_of(s);
+            for &ev in &self.node_waits[l.node] {
+                stream.wait(&self.node_events[ev]).map_err(|e| (Some(l.node), e.to_string()))?;
             }
             // addresses come from the plan, shapes were checked against it
             unsafe {
@@ -742,19 +828,47 @@ impl Executor {
                     &l.inputs,
                     &mut l.outputs.clone(),
                     self.workspaces[l.node].as_ref(),
-                    &self.stream,
+                    stream,
                 )
             }
-            .map_err(|e| (l.node, e.to_string()))?;
-            after().map_err(|why| (l.node, why))?;
+            .map_err(|e| (Some(l.node), e.to_string()))?;
+            after(stream).map_err(|why| (Some(l.node), why))?;
+            if let Some(ev) = self.node_record[l.node] {
+                self.node_events[ev].record(stream).map_err(|e| (Some(l.node), e.to_string()))?;
+            }
+        }
+        for (aux, tail) in self.aux_streams.iter().zip(&self.tail_events) {
+            tail.record(aux).map_err(|e| (None, e.to_string()))?;
+            self.stream.wait(tail).map_err(|e| (None, e.to_string()))?;
         }
         Ok(())
     }
 
-    /// Launch node by node (eager steps, and replaying a bucket where graphs record nothing).
     fn run(&self, launches: &[Launch], inner: &[usize]) -> Result<(), ExecError> {
-        self.enqueue(launches, inner, || Ok(()))
-            .map_err(|(n, message)| ExecError::Node { node: self.graph.describe_node(n), message })
+        self.enqueue(launches, inner, |_| Ok(())).map_err(|(node, message)| match node {
+            Some(n) => ExecError::Node { node: self.graph.describe_node(n), message },
+            None => ExecError::Config(message),
+        })
+    }
+
+    /// Wait for every stream before releasing the backing allocations, even
+    /// when a launch failed before it could enqueue the final event.
+    pub fn drain(&self) -> Result<(), BackendError> {
+        let mut result = Ok(());
+        for stream in &self.aux_streams {
+            result = result.and(stream.synchronize());
+        }
+        result.and(self.stream.synchronize())
+    }
+
+    /// Whether this executor uses any secondary streams besides the main stream.
+    pub fn is_multi_stream(&self) -> bool {
+        !self.aux_streams.is_empty()
+    }
+
+    /// Secondary streams owned by this executor (empty for single-stream graphs).
+    pub fn aux_streams(&self) -> &[Stream] {
+        &self.aux_streams
     }
 
     pub fn graph(&self) -> &Graph {
@@ -1134,10 +1248,13 @@ impl StepInputs<'_> {
         let graph = match exec.launch(self.slot, &self.step, &self.shapes, &contents, stamps) {
             Ok(graph) => graph,
             Err(e) => {
-                // work may already be queued with this slot: stop rather than run on in a state
-                // nobody has checked
+                // work may already be queued with this slot (or on secondary streams): drain and
+                // stop rather than run on in a state nobody has checked
                 exec.stopped = Some(e.to_string());
-                return Err(e);
+                return Err(match exec.drain() {
+                    Ok(()) => e,
+                    Err(sync) => ExecError::Config(format!("{e} (draining streams: {sync})")),
+                });
             }
         };
         let seq = exec.seq;
@@ -1222,11 +1339,10 @@ impl StepOutputs<'_> {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        // Steps may still be in flight (submitted, never finished). Wait for them before the
-        // fields go: the op instances' oi_destroy would free state queued kernels still use,
-        // and the staging buffers may be the last handles to pinned memory a copy still
-        // writes. Drop::drop runs before any field is dropped.
-        if let Err(e) = self.stream.synchronize() {
+        // Steps may still be in flight (submitted, never finished) on main or secondary streams.
+        // Drain every stream before the fields go: buckets (CUDA graphs) drop before op instances
+        // and communicators, and staging/arena memory must outlive all queued GPU work.
+        if let Err(e) = self.drain() {
             eprintln!("openinfer: failed to wait for in-flight steps while dropping the executor: {e}");
         }
     }

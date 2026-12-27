@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use openinfer_api::cache::CacheSpec;
+use openinfer_api::cache::{CacheSpec, GroupKind};
 use openinfer_api::comm::{check_order, GroupTable};
 use openinfer_api::graph::{Graph, Sym, TensorKind};
 use openinfer_api::registry::{self, ConfigError, Env, Registry, Slot};
@@ -36,8 +36,8 @@ use serde_json::Value;
 use crate::engine::components::{
     default_executor, default_kv, default_scheduler, message, ExecutorSlot, KvSlot, SchedulerSlot,
 };
-use crate::engine::device::check_graph;
-use crate::engine::lower::NEXT_IDS;
+use crate::engine::device::{check_graph, page_writes};
+use crate::engine::lower::{cache_input, NEXT_IDS};
 use crate::engine::DeviceCapabilities;
 use crate::trace::CaptureSpec;
 
@@ -83,6 +83,15 @@ pub struct EntrySource {
     pub chunkable: bool,
     #[serde(default)]
     pub positions: Positions,
+    /// Override the default sharing policy of the prompt or loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_cache: Option<bool>,
+    /// Derived on resolution for the Python planner. A loop never writes prompt checkpoints.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loop_only: bool,
+    /// Supply private writable slots when revisiting existing positions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrite_kv: bool,
     /// Extra `step.input` names for intermediate tensors passed from earlier entries.
     #[serde(default)]
     pub args: Vec<String>,
@@ -141,6 +150,8 @@ pub struct Entry {
     pub graph: Graph,
     pub chunkable: bool,
     pub positions: Positions,
+    pub prefix_cache: Option<bool>,
+    pub rewrite_kv: bool,
     pub args: Vec<String>,
 }
 
@@ -148,6 +159,41 @@ impl Entry {
     /// Whether this entry produces sampled token ids (`oi.next_ids`).
     pub fn samples(&self) -> bool {
         self.graph.outputs().contains_key(NEXT_IDS)
+    }
+
+    /// Check the entry's own cache bindings before any request can launch upstream work.
+    fn prefix_loop_only(&self, cache: &CacheSpec, locals: &[&str]) -> Result<bool, ConfigError> {
+        if self.prefix_cache != Some(true) {
+            return Ok(false);
+        }
+        let inputs: HashSet<_> = self.graph.inputs().map(|(name, _)| name).collect();
+        let writes = page_writes(&self.graph, cache.groups());
+        let mut loop_only = false;
+        for group in cache.groups() {
+            let name = &group.name;
+            let missing = |binding: &str| {
+                at(
+                    "model.entries",
+                    format!("entry {:?}: prefix_cache requires {binding} for group {name:?}", self.name),
+                )
+            };
+            match group.kind {
+                GroupKind::Paged { .. } if !writes.contains(name.as_str()) => {
+                    return Err(missing("a cache write"));
+                }
+                GroupKind::State { .. }
+                    if !locals.contains(&name.as_str())
+                        && !inputs.contains(cache_input(name, "ckpt_slots").as_str()) =>
+                {
+                    if !self.samples() || !inputs.contains(cache_input(name, "out_slots").as_str()) {
+                        return Err(missing("ckpt_slots"));
+                    }
+                    loop_only = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(loop_only)
     }
 }
 
@@ -266,6 +312,12 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
             }
         }
         match entry_src.positions {
+            Positions::Append if entry_src.rewrite_kv => {
+                return Err(at(&path, "rewrite_kv requires positions='reuse'"));
+            }
+            Positions::Reuse if entry_src.prefix_cache.is_some() => {
+                return Err(at(&path, "prefix_cache applies to entries with positions='append'"));
+            }
             Positions::Reuse if entry_src.args.len() != 1 => {
                 return Err(at(&args_path, "a position-reusing entry requires one intermediate tensor"));
             }
@@ -301,6 +353,8 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
             graph,
             chunkable: entry_src.chunkable,
             positions: entry_src.positions,
+            prefix_cache: entry_src.prefix_cache,
+            rewrite_kv: entry_src.rewrite_kv,
             args: entry_src.args.clone(),
         });
     }
@@ -333,15 +387,18 @@ pub fn resolve_with(registry: &Registry, text: &str) -> Result<Resolved, ConfigE
         .flat_map(|e| e.graph.inputs())
         .filter_map(|(name, _)| name.strip_prefix("oi.cache.")?.strip_suffix(".out_slots"))
         .collect();
-    for entry in entries.iter().filter(|e| e.positions == Positions::Append && e.chunkable) {
+    for entry in entries.iter().filter(|e| e.positions == Positions::Append && e.prefix_cache.unwrap_or(e.chunkable)) {
         for group in &locals {
             let slots = format!("oi.cache.{group}.out_slots");
             if entry.graph.inputs().any(|(name, _)| name == slots) {
                 return Err(at("model.entries", format!(
-                    "entry {:?} writes local state {group:?} during a scan; use separate groups for prefix and local state",
+                    "entry {:?} writes local state {group:?} while sharing prefixes; use separate groups for prefix and local state",
                     entry.name)));
             }
         }
+    }
+    for (source, entry) in archive.model.entries.iter_mut().zip(&entries) {
+        source.loop_only = entry.prefix_loop_only(&cache, &locals)?;
     }
     let mut env = Env::new(&entries[0].graph, &cache, e.max_seq_len, e.max_tokens, e.max_rows, e.memory);
     env.additional_graphs = &others;
@@ -383,6 +440,20 @@ pub fn check_ranks(ranks: &[&Resolved], table: &GroupTable) -> Result<(), String
         };
         graph.inputs().map(one).collect()
     };
+    let mut declared = BTreeMap::new();
+    for rank in ranks {
+        for entry in &rank.model.entries {
+            for (name, id) in entry.graph.inputs() {
+                let t = &entry.graph.tensors()[id];
+                if matches!(t.kind, TensorKind::Input { fill: Some(_), .. })
+                    && !entry.args.iter().any(|n| n == name)
+                    && declared.insert(name, t).is_some_and(|old| old != t)
+                {
+                    return Err(format!("input {name:?} has different declarations across ranks or entries"));
+                }
+            }
+        }
+    }
     let want = cache(first);
     let first_inputs: Vec<BTreeMap<String, String>> = first.model.graphs().map(graph_inputs).collect();
     for (r, other) in others.iter().enumerate().map(|(r, o)| (r + 1, o)) {
@@ -403,7 +474,13 @@ pub fn check_ranks(ranks: &[&Resolved], table: &GroupTable) -> Result<(), String
             if a.name != b.name {
                 return Err(format!("entry {i} is {:?} on rank 0 and {:?} on rank {r}", a.name, b.name));
             }
-            if a.chunkable != b.chunkable || a.positions != b.positions || a.args != b.args {
+            if a.chunkable != b.chunkable
+                || a.positions != b.positions
+                || a.args != b.args
+                || a.prefix_cache != b.prefix_cache
+                || first.archive.model.entries[i].loop_only != other.archive.model.entries[i].loop_only
+                || a.rewrite_kv != b.rewrite_kv
+            {
                 return Err(format!("entry {:?} has different metadata on rank 0 and rank {r}", a.name));
             }
             if a.samples() != b.samples() {
@@ -411,6 +488,9 @@ pub fn check_ranks(ranks: &[&Resolved], table: &GroupTable) -> Result<(), String
             }
             let given = &first_inputs[i];
             for (name, what) in graph_inputs(&b.graph) {
+                if declared.contains_key(name.as_str()) && !b.args.contains(&name) {
+                    continue;
+                }
                 match given.get(&name) {
                     Some(there) if *there == what => {}
                     Some(there) => {

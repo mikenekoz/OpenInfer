@@ -83,6 +83,7 @@ fn archive(checkpoint: &Path, index: Value) -> String {
                 "tensors": [
                     {"id": 0, "kind": "input", "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
                     {"id": 1, "kind": "input", "name": "oi.cache.kv.block_table", "shape": ["B", 8], "dtype": "i32"},
+                    {"id": 2, "kind": "input", "name": "oi.cache.kv.write_slots", "shape": ["T"], "dtype": "i32"},
                 ],
             },
             }],

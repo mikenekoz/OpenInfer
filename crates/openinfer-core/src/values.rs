@@ -78,6 +78,8 @@ struct Pool {
     blocked: bool,
     /// While one of these is wanted and not there, nothing else gets memory.
     reserved: Vec<ValueId>,
+    /// Only the group leader may end a retry, even for a shard with no local holders.
+    group_retry: bool,
 }
 
 /// Counts since the store was made.
@@ -106,7 +108,13 @@ impl Values {
 
     pub fn add_pool(&mut self, region: DeviceRegion) -> PoolId {
         let units = u32::try_from(region.len() / UNIT).unwrap_or(u32::MAX);
-        self.pools.push(Pool { region, store: BlockStore::new(units, false), blocked: false, reserved: Vec::new() });
+        self.pools.push(Pool {
+            region,
+            store: BlockStore::new(units, false),
+            blocked: false,
+            reserved: Vec::new(),
+            group_retry: false,
+        });
         PoolId(self.pools.len() - 1)
     }
 
@@ -186,8 +194,8 @@ impl Values {
     pub fn allocate(&mut self, ids: &[ValueId]) -> bool {
         let Some(pool) = ids.first().map(|id| self.entries[id].pool) else { return true };
         let entries = &self.entries;
-        let reserved = &mut self.pools[pool].reserved;
-        if !reserved.iter().any(|id| entries.get(id).is_some_and(|e| e.holders > 0 && !e.ready)) {
+        let Pool { reserved, group_retry, .. } = &mut self.pools[pool];
+        if !*group_retry && !reserved.iter().any(|id| entries.get(id).is_some_and(|e| e.holders > 0 && !e.ready)) {
             reserved.clear();
         }
         if !reserved.is_empty() && !ids.iter().any(|id| reserved.contains(id)) {
@@ -230,6 +238,16 @@ impl Values {
         true
     }
 
+    /// Undo a successful allocation before publication, retaining the digest and callers.
+    pub(crate) fn unallocate(&mut self, ids: &[ValueId]) {
+        for id in ids {
+            let e = self.entries.get_mut(id).expect("held while prepared");
+            for unit in std::mem::take(&mut e.units) {
+                self.pools[e.pool].store.release(unit).expect("allocated");
+            }
+        }
+    }
+
     /// The data of `id` is in its memory, or will be when the work queued on the rank's stream
     /// has run.
     pub fn fill(&mut self, id: ValueId) {
@@ -239,7 +257,8 @@ impl Values {
 
     /// The pools something did not fit in since this was last asked.
     pub(crate) fn take_blocked(&mut self) -> Vec<PoolId> {
-        let blocked = |(i, p): (usize, &mut Pool)| std::mem::take(&mut p.blocked).then_some(PoolId(i));
+        let blocked =
+            |(i, p): (usize, &mut Pool)| (std::mem::take(&mut p.blocked) && !p.group_retry).then_some(PoolId(i));
         self.pools.iter_mut().enumerate().filter_map(blocked).collect()
     }
 
@@ -253,6 +272,11 @@ impl Values {
         let new = self.pools[pool.0].reserved != ids;
         self.pools[pool.0].reserved = ids;
         new
+    }
+
+    pub(crate) fn group_reserve(&mut self, pool: PoolId, ids: Vec<ValueId>) {
+        self.pools[pool.0].group_retry = !ids.is_empty();
+        self.reserve(pool, ids);
     }
 
     pub(crate) fn pool_of(&self, id: ValueId) -> Option<PoolId> {
@@ -294,9 +318,18 @@ impl Values {
         self.remove(id);
     }
 
+    /// After a member votes to cancel, a new equal call must acquire its own
+    /// output. The original may still be required by another member.
+    pub(crate) fn detach(&mut self, id: ValueId) {
+        let digest = self.entries[&id].info.digest;
+        if self.by_digest.get(&digest) == Some(&id) {
+            self.by_digest.remove(&digest);
+        }
+    }
+
     fn remove(&mut self, id: ValueId) {
+        self.detach(id);
         let e = self.entries.remove(&id).expect("listed");
-        self.by_digest.remove(&e.info.digest);
         for unit in e.units {
             self.pools[e.pool].store.release(unit).expect("allocated once");
         }
@@ -356,6 +389,50 @@ mod tests {
         assert!(new && v.allocate(&[id]));
         v.fill(id);
         id
+    }
+
+    #[test]
+    fn group_retry_survives_local_release_and_import() {
+        let (mut v, pool) = values(1);
+        let a = filled(&mut v, pool, 1, 1);
+        let (b, _) = v.open(pool, info(2, UNIT));
+        v.release(b).unwrap(); // another member still needs this batch
+        v.unfill(a);
+        v.group_reserve(pool, vec![b]);
+        assert!(!v.allocate(&[a]));
+        assert!(v.take_blocked().is_empty()); // local waiters cannot redirect the retry
+        assert!(v.allocate(&[b]));
+        v.fill(b);
+        v.group_reserve(pool, vec![]);
+        assert!(v.allocate(&[a]));
+    }
+
+    #[test]
+    fn new_call_during_a_cancel_vote_survives_discard() {
+        let (mut v, pool) = values(1);
+        let (old, _) = v.open(pool, info(1, UNIT));
+        v.release(old).unwrap();
+        v.detach(old);
+        let (new, missing) = v.open(pool, info(1, UNIT));
+        assert!(missing);
+        v.drop_unfilled(old);
+        assert_eq!(v.open(pool, info(1, UNIT)), (new, false));
+    }
+
+    #[test]
+    fn abort_a_reservation_keeps_values_and_their_holds() {
+        let (mut v, pool) = values(2);
+        let (a, _) = v.open(pool, info(1, UNIT));
+        let (b, _) = v.open(pool, info(2, UNIT));
+        assert!(v.allocate(&[a, b]));
+        v.unallocate(&[a, b]);
+        assert_eq!(v.open(pool, info(1, UNIT)), (a, false));
+        v.release(a).unwrap();
+        assert!(v.is_held(a) && !v.is_ready(a).unwrap());
+        assert!(v.allocate(&[b, a]));
+        v.fill(a);
+        v.fill(b);
+        assert!(v.is_ready(a).unwrap() && v.is_ready(b).unwrap());
     }
 
     #[test]

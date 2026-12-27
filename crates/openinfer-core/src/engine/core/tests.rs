@@ -20,6 +20,7 @@ use crate::engine::lower::{
     cache_input, HostInput, CU_SEQLENS_Q, POSITIONS, SAMPLE_INDICES, SEED, SEQ_LENS, TEMPERATURE, TOKEN_IDS,
     TOP_LOGPROBS,
 };
+use crate::engine::plan::EntryPolicy;
 use crate::engine::{HostTensor, PlacedRows};
 use crate::exec::Base;
 use crate::values::{PoolId, ValueId, ValueInfo, UNIT};
@@ -61,6 +62,7 @@ struct RefState {
 }
 
 struct RefDevice {
+    policies: HashMap<usize, EntryPolicy>,
     seen: Vec<(usize, Vec<i32>, Vec<i32>)>,
     retained: HashMap<u32, i32>,
     caps: DeviceCapabilities,
@@ -75,6 +77,10 @@ struct RefDevice {
 }
 
 impl Device for RefDevice {
+    fn entry_policy(&self, entry: usize) -> EntryPolicy {
+        self.policies.get(&entry).copied().unwrap_or_default()
+    }
+
     fn gpu_timing(&self) -> GpuDetail {
         self.gpu
     }
@@ -140,6 +146,7 @@ impl Device for RefDevice {
         let table = i32s(&cache_input("kv", "block_table")).unwrap();
         let slots = i32s(&cache_input("kv", "write_slots")).unwrap();
         let positions = i32s(POSITIONS).unwrap();
+        let rewrite = self.entry_policy(step.entry).rewrite_kv;
         if step.entry != 0 {
             self.seen.push((step.entry, positions.to_vec(), sample.to_vec()));
             for transfer in &step.transfers {
@@ -150,7 +157,7 @@ impl Device for RefDevice {
                         self.retained.insert(slot, tokens[t]);
                     } else {
                         assert_eq!(self.retained[&slot], tokens[t]);
-                        assert_eq!(slots[t], -1);
+                        assert_eq!(slots[t] >= 0, rewrite);
                     }
                 }
             }
@@ -159,7 +166,7 @@ impl Device for RefDevice {
         let width = table.len() / lens.len();
         for (t, &slot) in slots.iter().enumerate() {
             if slot >= 0 {
-                self.kv[slot as usize] = tokens[t] as u32;
+                self.kv[slot as usize] = tokens[t] as u32 + u32::from(rewrite);
             }
         }
         let rows = lens.len();
@@ -297,6 +304,7 @@ fn test_engine(
         namespace: NamespaceKey([1; 32]),
     };
     let device = RefDevice {
+        policies: HashMap::new(),
         seen: vec![],
         retained: HashMap::new(),
         caps,
@@ -1633,7 +1641,7 @@ fn scan_samples_once_regardless_of_chunk_size() {
 }
 
 #[test]
-fn whole_prompt_calls_never_exchange_pages_for_a_shared_prefix() {
+fn whole_prompt_calls_keep_private_pages_by_default() {
     let mut e = engine(true, 32, 12, true);
     let prompts = [prompt(1, 10), [prompt(1, 8), prompt(2, 2)].concat()];
     let ids = prompts.each_ref().map(|p| {
@@ -1654,4 +1662,95 @@ fn whole_prompt_calls_never_exchange_pages_for_a_shared_prefix() {
     assert_eq!(e.requests[&ids[0]].sealed, vec![0]);
     e.step(4).unwrap();
     assert_no_leaks(&mut e);
+}
+
+#[test]
+fn prefix_cache_is_independent_of_chunking() {
+    for (op, share) in [(Op::Call, true), (Op::Scan, false)] {
+        let mut e = engine(true, 32, 12, true);
+        e.device_mut().policies.insert(4, EntryPolicy { prefix_cache: Some(share), ..Default::default() });
+        let ops = vec![
+            Operation { entry: 4, op, start: 0, end: 10, source: None },
+            Operation { entry: 4, op: Op::Loop, start: 0, end: 0, source: Some(0) },
+        ];
+        for (suffix, cached) in [(2, 0), (3, if share { 8 } else { 0 })] {
+            let p = [prompt(1, 8), prompt(suffix, 2)].concat();
+            let id = e.submit_plan(request(&p, 1), vec![8], 0, Some(ops.clone())).unwrap();
+            let out = e.step(1).unwrap();
+            assert_eq!(out[0].req, id);
+            assert_eq!(out[0].cached_tokens, Some(cached));
+            assert_eq!(out[0].token, Some(oracle(&p, true)));
+            assert_eq!(e.device().seen.last().unwrap().1, (cached as i32..10).collect::<Vec<_>>());
+        }
+        assert_eq!(e.stats().checkpoints_reserved, u64::from(share));
+        assert_no_leaks(&mut e);
+    }
+}
+
+#[test]
+fn writable_reuse_keeps_the_recomputed_pages_private() {
+    let mut e = engine(false, 40, 0, true);
+    e.device_mut().policies.insert(2, EntryPolicy { rewrite_kv: true, ..Default::default() });
+    let p = prompt(7, 14);
+    let mut read = three_entries(14, 1);
+    read[1].entry = 5;
+    let warm = e.submit_plan(request(&p, 1), vec![], 0, Some(read.clone())).unwrap();
+    assert_eq!(run(&mut e, &[warm]), vec![expected(&p, 1, false)]);
+
+    // Rewrite a middle slice spanning two previously cached pages. Only page 0 is shareable.
+    let mut rewrite = three_entries(14, 9);
+    rewrite[1].end = 9;
+    let ids = [0, 1].map(|_| e.submit_plan(request(&p, 2), vec![], 2, Some(rewrite.clone())).unwrap());
+    assert!(e.step(3).unwrap().is_empty());
+    let [a, b] = ids.map(|id| &e.requests[&id]);
+    assert_eq!(a.cached_tokens, Some(4));
+    assert_eq!(a.pages[0][0], b.pages[0][0]);
+    for page in [1, 2] {
+        assert_ne!(a.pages[0][page], b.pages[0][page]);
+    }
+    let mut changed = p.clone();
+    changed[5..9].iter_mut().for_each(|t| *t += 1);
+    assert_eq!(run(&mut e, &ids), vec![expected(&changed, 2, false); 2]);
+
+    // A later reader still sees the original values, including the two rewritten pages.
+    let reader = e.submit_plan(request(&p, 1), vec![], 5, Some(read)).unwrap();
+    e.step(6).unwrap();
+    assert_eq!(e.requests[&reader].cached_tokens, Some(12));
+    assert_eq!(run(&mut e, &[reader]), vec![expected(&p, 1, false)]);
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn rewrite_boundary_limits_state_checkpoints_too() {
+    let mut e = engine(true, 32, 12, true);
+    e.device_mut().policies.insert(2, EntryPolicy { rewrite_kv: true, ..Default::default() });
+    let id = e.submit_plan(request(&prompt(3, 20), 2), vec![16], 0, Some(three_entries(20, 10))).unwrap();
+    e.step(1).unwrap();
+    assert_eq!(e.device().states[0].writes, vec![8]);
+    e.cancel(id, 2).unwrap();
+    assert_no_leaks(&mut e);
+}
+
+#[test]
+fn a_distinct_loop_must_opt_in_to_extending_the_prompt_prefix() {
+    for policy in [None, Some(true)] {
+        let mut e = engine(false, 32, 0, true);
+        e.device_mut().policies.insert(3, EntryPolicy { prefix_cache: policy, ..Default::default() });
+        let mut p = prompt(1, 6);
+        let submit = |e: &mut Engine<RefDevice>, tokens: &[u32], n| {
+            let ops = vec![
+                Operation { entry: 4, op: Op::Scan, start: 0, end: tokens.len() as u32, source: None },
+                Operation { entry: 3, op: Op::Loop, start: 0, end: 0, source: Some(0) },
+            ];
+            e.submit_plan(request(tokens, n), vec![], 0, Some(ops)).unwrap()
+        };
+        let warm = submit(&mut e, &p, 3);
+        p.extend(run(&mut e, &[warm]).pop().unwrap());
+        let next = submit(&mut e, &p, 1);
+        let out = e.step(2).unwrap();
+        assert_eq!(out[0].req, next);
+        assert_eq!(out[0].cached_tokens, Some(if policy == Some(true) { 8 } else { 4 }));
+        assert_eq!(out[0].token, Some(oracle(&p, false)));
+        assert_no_leaks(&mut e);
+    }
 }

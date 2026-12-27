@@ -553,6 +553,14 @@ async fn generate(
             format!("the prompt has {} tokens; the limit is {max_seq}", prompt.len()),
         ));
     }
+    if let (None, Some(limit)) = (&operations, engine.default_call_limit) {
+        if prompt.len() > limit as usize {
+            return Err(ApiError::invalid(
+                param,
+                format!("the prompt has {} tokens, exceeding max_tokens={limit} for a single call", prompt.len()),
+            ));
+        }
+    }
     let room = (max_seq - prompt.len()) as u32;
     let max_new = params.max_tokens.unwrap_or(room);
     if max_new == 0 || max_new > room {

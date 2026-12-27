@@ -75,6 +75,13 @@ pub struct StateLayout {
     pub name: String,
 }
 
+/// A call over existing positions reads the full context, even for a middle slice.
+#[derive(Clone, Copy, Debug)]
+pub struct ReuseContext {
+    pub len: Pos,
+    pub rewrite_kv: bool,
+}
+
 /// One request's part of a step, with its units resolved.
 #[derive(Clone, Debug)]
 pub struct LowerRow<'a> {
@@ -82,8 +89,7 @@ pub struct LowerRow<'a> {
     pub tokens: &'a [u32],
     /// Tokens of the request before them.
     pub start: Pos,
-    /// Reused positions can see the committed prefix, but may not write its pages.
-    pub reuse_context: Option<Pos>,
+    pub reuse_context: Option<ReuseContext>,
     pub sample: bool,
     pub sampling: &'a Sampling,
     pub inputs: &'a RequestInputs,
@@ -105,9 +111,17 @@ pub enum HostInput {
     Own(InputContent),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RowSpec {
+    pub request: u64,
+    pub start: Pos,
+    pub len: Pos,
+}
+
 /// A lowered step with its shape bindings and typed framework inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lowered {
+    pub rows: Vec<RowSpec>,
     pub entry: usize,
     pub transfers: Vec<super::plan::Transfer>,
     pub bindings: Bindings,
@@ -147,7 +161,7 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
         positions.extend((row.start..row.seq_len()).map(|pos| pos as i32));
         let end = token_ids.len() as i32;
         cu_seqlens_q.push(end);
-        seq_lens[i] = row.reuse_context.unwrap_or_else(|| row.seq_len()) as i32;
+        seq_lens[i] = row.reuse_context.map_or_else(|| row.seq_len(), |c| c.len) as i32;
         if row.sample {
             sample_indices[i] = end - 1;
         }
@@ -189,7 +203,7 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
             for (k, unit) in pages.iter().enumerate() {
                 block_table[i * width + k] = unit.0 as i32;
             }
-            if row.reuse_context.is_some() {
+            if row.reuse_context.is_some_and(|c| !c.rewrite_kv) {
                 write_slots.resize(write_slots.len() + row.tokens.len(), -1);
                 continue;
             }
@@ -233,11 +247,47 @@ pub fn lower(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) -
     }
 
     Ok(Lowered {
+        rows: vec![],
         entry: 0,
         transfers: vec![],
         bindings: Bindings { t: Some(t as i64), b: Some(b as i64), p: None },
         inputs,
     })
+}
+
+impl Lowered {
+    /// Rebuild this rank's user inputs. System tensors and retained rows were
+    /// already described by the leader, padding consumes no requests.
+    pub fn pack_local<'a>(
+        &mut self,
+        defs: &[ModelInput],
+        get: impl Fn(u64) -> Option<&'a RequestInputs>,
+    ) -> Result<(), String> {
+        let mut at = 0;
+        let rows = self
+            .rows
+            .iter()
+            .map(|r| {
+                let start = at;
+                at += r.len as usize;
+                let input = get(r.request).ok_or_else(|| format!("no inputs for request {}", r.request))?;
+                Ok::<_, String>((start, r.start as usize..(r.start + r.len) as usize, input))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (i, def) in defs.iter().enumerate() {
+            let per_token = def.per_token();
+            let count = if per_token { self.bindings.t } else { self.bindings.b }.expect("engine") as usize;
+            let data = def.pack(
+                i,
+                count,
+                rows.iter()
+                    .enumerate()
+                    .map(|(b, (offset, range, given))| (if per_token { *offset } else { b }, range.clone(), *given)),
+            );
+            self.inputs.push((def.name.clone(), HostInput::Own(data)));
+        }
+        Ok(())
+    }
 }
 
 impl LowerRow<'_> {
@@ -277,7 +327,7 @@ fn step_shape(layout: &Layout, rows: &[LowerRow<'_>], pad_to: Option<Bindings>) 
                 });
             }
         }
-        let len = row.reuse_context.unwrap_or(len);
+        let len = row.reuse_context.map_or(len, |c| c.len);
         for (group, pages) in layout.paged.iter().zip(&row.pages) {
             let have = pages.len();
             if have != len.div_ceil(group.block_size) as usize {

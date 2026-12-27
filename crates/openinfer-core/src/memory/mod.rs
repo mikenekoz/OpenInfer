@@ -12,5 +12,7 @@
 mod layout;
 mod plan;
 
-pub use layout::{layout, Buffer, Layout};
-pub use plan::{plan_activations, shared_size, ActivationPlan, InplacePair, PlanError, Slot};
+pub use layout::{layout, layout_with, Buffer, Layout};
+pub use plan::{
+    plan_activations, plan_activations_with_schedule, shared_size, ActivationPlan, InplacePair, PlanError, Slot,
+};

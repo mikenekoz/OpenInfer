@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use openinfer_api::cache::Group;
 use openinfer_api::dtype::DType;
 use openinfer_api::graph::{Bindings, Expr, Graph, Sym, TensorId, TensorKind};
 use openinfer_api::trace::{self, intern_site, IntoArg, Site, SiteKind, Tag, Tracer, Track};
@@ -261,6 +262,8 @@ pub struct ExecutorDevice {
     model_inputs: Vec<ModelInput>,
     /// By name, including any bucket padding.
     last_outputs: BTreeMap<String, HostTensor>,
+    debug_intermediate: bool,
+    pub last_step: Option<(usize, i64, i64, bool)>,
     tracer: Tracer,
     /// The named track of the GPU spans.
     gpu_track: Tag,
@@ -269,15 +272,36 @@ pub struct ExecutorDevice {
     steps: u64,
     /// Step, or the layer / op detail prepared at startup.
     gpu_timing: GpuDetail,
+    /// Whether this engine's replica uses multi-stream graphs (Layer/Op timing downgraded to Step).
+    multi_stream: bool,
     /// `gpu.graph B=<b>` sites, by `b`.
     graph_sites: Vec<Option<&'static Site>>,
+}
+
+/// A kernel can address its cache outputs through the block table instead of write slots.
+/// Merely reading the table does not imply a write.
+pub(crate) fn page_writes<'a>(graph: &'a Graph, groups: &'a [Group]) -> HashSet<&'a str> {
+    let slots = graph.inputs().filter_map(|(name, _)| name.strip_prefix("oi.cache.")?.strip_suffix(".write_slots"));
+    let outputs = graph.nodes().iter().flat_map(|n| &n.outputs).filter_map(|&id| match &graph.tensors()[id].kind {
+        TensorKind::Cache { group, .. } => Some(group.as_str()),
+        _ => None,
+    });
+    // Placement retains the block table on a rank with no local layers in this group.
+    let remote = groups
+        .iter()
+        .filter(|g| matches!(g.entries.as_slice(), [e] if e.name == "oi.none"))
+        .filter(|g| graph_block_table_width(graph, &g.name).is_some())
+        .map(|g| g.name.as_str());
+    slots.chain(outputs).chain(remote).collect()
 }
 
 /// An entry graph's executor, and what goes in and out by name.
 struct Runner {
     arg: Option<(String, u64)>,
-    chunkable: bool,
+    policy: super::plan::EntryPolicy,
     reuse: bool,
+    loop_only: bool,
+    page_writes: HashSet<String>,
     exec: Executor,
     input_names: Vec<String>,
     debug_outputs: Vec<(String, DType)>,
@@ -296,7 +320,19 @@ impl Runner {
             .filter(|(name, _)| !matches!(name.as_str(), NEXT_IDS | LOGPROBS | TOP_IDS | TOP_VALUES))
             .map(|(name, &id)| (name.clone(), graph.tensors()[id].dtype))
             .collect();
-        Self { exec, input_names, debug_outputs, samples, detail, arg: None, chunkable: true, reuse: false }
+        let groups = exec.caches().map_or(&[][..], |pools| pools.spec().groups());
+        Self {
+            page_writes: page_writes(graph, groups).into_iter().map(str::to_owned).collect(),
+            exec,
+            input_names,
+            debug_outputs,
+            samples,
+            detail,
+            arg: None,
+            policy: super::plan::EntryPolicy::default(),
+            reuse: false,
+            loop_only: false,
+        }
     }
 }
 
@@ -367,6 +403,7 @@ impl ExecutorDevice {
             return Err(EngineError::Config("an engine needs at least one sampling entry".into()));
         };
         let gpu_track = tracer.tag("gpu stream 0");
+        let multi_stream = runners.iter().any(|r| r.exec.is_multi_stream());
         Ok(Self {
             runners,
             retained: None,
@@ -375,13 +412,20 @@ impl ExecutorDevice {
             capabilities,
             model_inputs,
             last_outputs: BTreeMap::new(),
+            debug_intermediate: false,
+            last_step: None,
             tracer,
             gpu_track,
             clock: None,
             steps: 0,
             gpu_timing,
+            multi_stream,
             graph_sites: Vec::new(),
         })
+    }
+
+    pub(super) fn set_multi_stream(&mut self, multi_stream: bool) {
+        self.multi_stream = multi_stream;
     }
 
     pub(super) fn configure_entries(
@@ -391,8 +435,13 @@ impl ExecutorDevice {
     ) -> Result<(), EngineError> {
         self.retained = retained;
         for (runner, spec) in self.runners.iter_mut().zip(entries) {
-            runner.chunkable = spec.chunkable;
+            runner.policy = super::plan::EntryPolicy {
+                chunkable: spec.chunkable,
+                prefix_cache: spec.prefix_cache,
+                rewrite_kv: spec.rewrite_kv,
+            };
             runner.reuse = spec.positions == crate::config::Positions::Reuse;
+            runner.loop_only = spec.loop_only;
             if !runner.samples {
                 runner.debug_outputs.clear();
             }
@@ -505,6 +554,9 @@ impl ExecutorDevice {
     }
 
     /// Extra graph outputs from the last run. Empty before the first run.
+    pub fn debug_intermediate(&mut self) {
+        self.debug_intermediate = true;
+    }
     pub fn last_outputs(&self) -> &BTreeMap<String, HostTensor> {
         &self.last_outputs
     }
@@ -673,18 +725,17 @@ impl Device for ExecutorDevice {
         self.runners.iter().find_map(|r| graph_block_table_width(r.exec.graph(), group))
     }
 
+    fn entry_policy(&self, entry: usize) -> super::plan::EntryPolicy {
+        self.runners[entry].policy
+    }
+
     fn writes_prefix(&self, entry: usize, layout: &super::lower::Layout) -> bool {
-        let inputs = &self.runners[entry].input_names;
-        // Some kernels address pages directly from the block table. If the
-        // model declares write slots, require them on the publishing entry.
-        layout.paged.iter().all(|p| {
-            let slots = cache_input(&p.name, "write_slots");
-            inputs.contains(&slots)
-                || (!self.has_input(&slots) && inputs.contains(&cache_input(&p.name, "block_table")))
-        }) && layout
-            .state
-            .iter()
-            .all(|s| self.local_state(&s.name) || inputs.contains(&cache_input(&s.name, "ckpt_slots")))
+        let r = &self.runners[entry];
+        layout.paged.iter().all(|p| r.page_writes.contains(&p.name))
+            && layout
+                .state
+                .iter()
+                .all(|s| self.local_state(&s.name) || r.input_names.contains(&cache_input(&s.name, "ckpt_slots")))
     }
 
     fn local_state(&self, name: &str) -> bool {
@@ -708,8 +759,11 @@ impl Device for ExecutorDevice {
         if r.samples != sample {
             return Err(bad("wrong result type for operation"));
         }
-        if op.op == Op::Scan && !r.chunkable {
+        if op.op == Op::Scan && !r.policy.chunkable {
             return Err(bad("scan requires a chunkable entry"));
+        }
+        if r.loop_only && op.op != Op::Loop {
+            return Err(bad("a shared prompt needs ckpt_slots, this entry can only run as a loop"));
         }
         let reuse = op.op == Op::Call && source.is_some();
         if reuse != r.reuse || reuse != r.arg.is_some() {
@@ -745,6 +799,10 @@ impl Device for ExecutorDevice {
         self.gpu_timing
     }
 
+    fn multi_stream(&self) -> bool {
+        self.multi_stream
+    }
+
     fn prepare_trace(&mut self) -> Result<(), EngineError> {
         if !self.tracer.enabled(&trace::GPU) {
             return Ok(());
@@ -771,15 +829,28 @@ impl Device for ExecutorDevice {
     fn run(&mut self, step: &Lowered) -> Result<StepResult, EngineError> {
         let err = |e: crate::exec::ExecError| EngineError::Device(e.to_string());
         let stream = self.runner(step.entry)?.exec.stream().clone();
-        // A failed launch may already have queued some kernels. Drain the stream before
-        // returning their leased pages and checkpoint destinations to the engine.
-        let launch_err = |e| match stream.synchronize() {
+        // A failed launch may already have queued kernels on main or secondary streams. Drain
+        // every stream before returning leased pages and checkpoint destinations to the engine.
+        let launch_err = |exec: &Executor, e| match exec.drain() {
             Ok(()) => err(e),
             Err(sync) => EngineError::Device(format!("{e} (synchronizing the failed step: {sync})")),
         };
         if let Some(mut tell) = self.others.take() {
             let _s = trace_span!(self.tracer, trace::EXEC, "exec.tell");
-            let told = self.portable(step).and_then(|step| tell(&step));
+            let told = if step.rows.is_empty() {
+                self.portable(step).and_then(|step| tell(&step))
+            } else {
+                // Only framework inputs go on the wire. User copies can point at
+                // device addresses, and followers supply their own values.
+                let shared = Lowered {
+                    entry: step.entry,
+                    bindings: step.bindings,
+                    transfers: step.transfers.clone(),
+                    rows: step.rows.clone(),
+                    inputs: step.inputs.iter().filter(|(_, v)| !matches!(v, HostInput::Own(_))).cloned().collect(),
+                };
+                tell(&shared)
+            };
             self.others = Some(tell);
             told?;
         }
@@ -837,16 +908,34 @@ impl Device for ExecutorDevice {
                 Some(layout) => inputs.submit_stamped(layout),
                 None => inputs.submit(),
             }
-            .map_err(launch_err)?
+            .map_err(err)?
         };
         if let Some(storage) = &self.retained {
-            if let Err(error) = storage.save(step, exec, &ticket) {
-                let _ = stream.synchronize();
-                return Err(error);
-            }
+            storage.save(step, exec, &ticket).map_err(|error| match exec.drain() {
+                Ok(()) => error,
+                Err(sync) => EngineError::Device(format!("{error} (draining streams: {sync})")),
+            })?;
         }
+        let snapshot = if self.debug_intermediate && !samples {
+            let (src, desc) = exec.device_output(&ticket, "output").map_err(|e| launch_err(exec, e))?;
+            let graph = exec.graph();
+            let dtype = graph.tensors()[graph.outputs()[OUTPUT]].dtype;
+            let len = desc.iter().product::<i64>() as usize * dtype.element_bytes().unwrap() as usize;
+            let mut bytes = self.last_outputs.remove(OUTPUT).map(|h| h.bytes).unwrap_or_default();
+            bytes.resize(len, 0);
+            stream.synchronize().map_err(|e| EngineError::Device(e.to_string()))?;
+            // SAFETY: The producer completed and this entry owns the shared region until finish.
+            unsafe { backend::memcpy(bytes.as_mut_ptr() as u64, src, bytes.len() as u64) }
+                .map_err(|e| EngineError::Device(e.to_string()))?;
+            Some(HostTensor { shape: desc, dtype, bytes })
+        } else {
+            None
+        };
         let wait = trace_span!(self.tracer, trace::EXEC, "exec.wait");
-        let out = exec.finish(ticket).map_err(launch_err)?;
+        let out = match exec.finish(ticket) {
+            Ok(out) => out,
+            Err(e) => return Err(launch_err(exec, e)),
+        };
         if step.transfers.iter().any(|t| t.save) {
             stream.synchronize().map_err(|e| EngineError::Device(e.to_string()))?;
         }
@@ -855,7 +944,7 @@ impl Device for ExecutorDevice {
         if let (Some(clock), Some(stamps)) = (clock, out.stamps()) {
             let track = Track::Named(self.gpu_track);
             let detail = detail.filter(|_| layout == Some(Stamps::Detail));
-            let b = usize::try_from(step.bindings.b.unwrap_or(0)).unwrap_or(0);
+            let b = usize::try_from(step.bindings.b.unwrap()).unwrap();
             let shape = if out.used_graph() {
                 if self.graph_sites.len() <= b {
                     self.graph_sites.resize(b + 1, None);
@@ -877,6 +966,10 @@ impl Device for ExecutorDevice {
             });
             out.shape(name).map_err(err)?.clone_into(&mut host.shape);
             out.bytes(name).map_err(err)?.clone_into(&mut host.bytes);
+        }
+        self.last_step = Some((step.entry, step.bindings.t.unwrap(), step.bindings.b.unwrap(), out.used_graph()));
+        if let Some(snapshot) = snapshot {
+            self.last_outputs.insert("output".into(), snapshot);
         }
         if !samples {
             return Ok(StepResult::default());
@@ -923,15 +1016,17 @@ fn emit_gpu_step(
     let last = stamps.len() - 2; // the stamp after the graph
     let step = n.into_arg();
     span(&GPU_H2D, 0, 1, &[step]);
-    let args = [step, bindings.t.unwrap_or(0).into_arg(), bindings.b.unwrap_or(0).into_arg()];
+    let args = [step, bindings.t.unwrap().into_arg(), bindings.b.unwrap().into_arg()];
     span(shape, 1, last, &args);
     if let Some(plan) = detail {
         for (g, stage) in plan.stages.iter().enumerate() {
             let (first, end) = stage.groups;
             span(stage.site, 1 + first, 1 + end, &[step, g.into_arg(), stage.stage.into_arg()]);
             // node spans exist at op detail only
-            for (node, &(site, op, scope)) in (first..).zip(plan.nodes.get(first..end).unwrap_or_default()) {
-                span(site, 1 + node, 2 + node, &[node.into_arg(), op.into_arg(), scope.into_arg()]);
+            if !plan.nodes.is_empty() {
+                for (node, &(site, op, scope)) in (first..).zip(&plan.nodes[first..end]) {
+                    span(site, 1 + node, 2 + node, &[node.into_arg(), op.into_arg(), scope.into_arg()]);
+                }
             }
         }
     }

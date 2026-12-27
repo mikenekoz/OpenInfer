@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::graph::{Graph, TensorId};
+use crate::graph::{Graph, TensorId, Transfer, TransferDirection};
 use crate::ops::AttrValue;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -118,10 +118,11 @@ pub fn check_order(graphs: &[&Graph], table: &GroupTable) -> Result<(), GroupErr
     let calls = |g: &Graph| -> Vec<usize> { (0..g.nodes().len()).filter(|&n| g.nodes()[n].comm.is_some()).collect() };
     let calls: Vec<Vec<usize>> = graphs.iter().map(|g| calls(g)).collect();
     let mut at = vec![0; graphs.len()];
+    let mut completed_pairs: HashSet<(String, u32)> = HashSet::new();
     let next = |at: &[usize], r: usize| calls[r].get(at[r]).copied();
     let what = |at: &[usize], r: usize| match next(at, r) {
         Some(n) => {
-            let group = graphs[r].nodes()[n].comm.as_deref().unwrap_or_default();
+            let group = graphs[r].nodes()[n].comm.as_deref().unwrap();
             format!("rank {r} is at {} in group {group:?}", graphs[r].describe_node(n))
         }
         None => format!("rank {r} is done"),
@@ -130,29 +131,78 @@ pub fn check_order(graphs: &[&Graph], table: &GroupTable) -> Result<(), GroupErr
         let mut progress = false;
         for r in 0..graphs.len() {
             let Some(n) = next(&at, r) else { continue };
-            let group = graphs[r].nodes()[n].comm.as_deref().unwrap_or_default();
+            let group = graphs[r].nodes()[n].comm.as_deref().unwrap();
             let Some((_, list, position)) = table.of_rank(r as u32).find(|g| g.0 == group) else {
                 let message = format!("{} uses it, but rank {r} is in no list of it", graphs[r].describe_node(n));
                 return Err(GroupError::Group { name: group.into(), message });
             };
-            // the framework's own copies are between two ranks of the list, not all of it
-            if let Some((sends, peer)) = exchange(graphs[r], n) {
+            // placement-generated point-to-point copies carry `transfer = {pair, direction}`
+            if let Some((tr, peer)) = exchange(graphs[r], n) {
                 let Some(&o) = usize::try_from(peer).ok().and_then(|p| list.get(p)) else {
                     return Err(GroupError::Order(format!("{}: there is no rank {peer} in the group", what(&at, r))));
                 };
                 let o = o as usize;
+                if o == r {
+                    return Err(GroupError::Order(format!("{}: cannot transfer with itself", what(&at, r))));
+                }
                 let Some(m) = next(&at, o) else { continue };
-                if graphs[o].nodes()[m].comm.as_deref() != Some(group)
-                    || exchange(graphs[o], m) != Some((!sends, i64::from(position)))
-                {
+                let Some((other_tr, other_peer)) = exchange(graphs[o], m) else { continue };
+                let other_group = graphs[o].nodes()[m].comm.as_deref().unwrap();
+                if other_group != group {
+                    if tr.pair == other_tr.pair {
+                        let (a, b) = (what(&at, r), what(&at, o));
+                        return Err(GroupError::Order(format!(
+                            "{a}, {b}: transfer pair {} uses different groups ({group:?} vs {other_group:?})",
+                            tr.pair
+                        )));
+                    }
                     continue;
                 }
+                if other_peer != i64::from(position) {
+                    if tr.pair == other_tr.pair {
+                        let (a, b) = (what(&at, r), what(&at, o));
+                        return Err(GroupError::Order(format!(
+                            "{a}, {b}: transfer pair {} peer mismatch (peer {other_peer}, expected {position})",
+                            tr.pair
+                        )));
+                    }
+                    continue;
+                }
+                if tr.direction == other_tr.direction {
+                    if tr.pair == other_tr.pair {
+                        let (a, b) = (what(&at, r), what(&at, o));
+                        let dir = match tr.direction {
+                            TransferDirection::Send => "send",
+                            TransferDirection::Recv => "recv",
+                        };
+                        return Err(GroupError::Order(format!(
+                            "{a}, {b}: transfer pair {} has direction {dir:?} on both ranks",
+                            tr.pair
+                        )));
+                    }
+                    continue;
+                }
+                if tr.pair != other_tr.pair {
+                    let (a, b) = (what(&at, r), what(&at, o));
+                    return Err(GroupError::Order(format!(
+                        "{a}, {b}: transfer pair {} cannot meet transfer pair {}",
+                        tr.pair, other_tr.pair
+                    )));
+                }
+                let sends = tr.direction == TransferDirection::Send;
                 let (from, to) = if sends { ((r, n), (o, m)) } else { ((o, m), (r, n)) };
                 let sent = tensors(graphs[from.0], &graphs[from.0].nodes()[from.1].inputs);
                 let taken = tensors(graphs[to.0], &graphs[to.0].nodes()[to.1].outputs);
                 if sent != taken {
                     let (a, b) = (what(&at, from.0), what(&at, to.0));
                     return Err(GroupError::Order(format!("{a}, {b}: one sends {sent:?}, the other takes {taken:?}")));
+                }
+                if !completed_pairs.insert((group.to_owned(), tr.pair)) {
+                    let (a, b) = (what(&at, from.0), what(&at, to.0));
+                    return Err(GroupError::Order(format!(
+                        "{a}, {b}: transfer pair {} is used more than once",
+                        tr.pair
+                    )));
                 }
                 at[r] += 1;
                 at[o] += 1;
@@ -183,18 +233,14 @@ pub fn check_order(graphs: &[&Graph], table: &GroupTable) -> Result<(), GroupErr
     Err(GroupError::Order(format!("the ranks would wait for each other for good: {}", ranks.join("; "))))
 }
 
-/// Whether node `n` is one half of a copy from rank to rank, which the framework puts into graphs: if it
-/// sends, and to or from which position in the group.
-fn exchange(g: &Graph, n: usize) -> Option<(bool, i64)> {
+/// Whether node `n` is one half of a placement-generated copy from rank to rank: its `(pair, direction)`
+/// metadata and the peer position in the group from `attrs.peer`.
+fn exchange(g: &Graph, n: usize) -> Option<(Transfer, i64)> {
     let node = &g.nodes()[n];
-    let name = &g.ops()[node.op].name;
-    let sends = name.starts_with("oi.send.");
-    if !sends && !name.starts_with("oi.recv.") {
-        return None;
-    }
+    let tr = node.transfer?;
     let peer = node.attrs.iter().find(|(k, _)| k == "peer")?;
     match peer.1 {
-        AttrValue::Int(peer) => Some((sends, peer)),
+        AttrValue::Int(peer) => Some((tr, peer)),
         _ => None,
     }
 }
@@ -280,44 +326,113 @@ mod tests {
         entries.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()
     }
 
-    /// A graph of copies, as (sends, peer, width).
-    fn copies(copies: &[(bool, i64, i64)]) -> Graph {
+    /// A graph of copies, as (pair, sends, peer, width, group).
+    fn copies_in(copies: &[(u32, bool, i64, i64, &str)]) -> Graph {
+        // Arbitrary user op names: no `oi.send.` / `oi.recv.` special-casing.
         let ops = json!([
-            {"name": "oi.send.f32", "source": "s.cu", "inputs": ["f32"], "outputs": ["f32"], "attrs": [["peer", "i32"]], "comm": true},
-            {"name": "oi.recv.f32", "source": "r.cu", "inputs": [], "outputs": ["f32"], "attrs": [["peer", "i32"]], "comm": true},
+            {"name": "send_op", "source": "s.cu", "inputs": ["f32"], "outputs": ["f32"], "attrs": [["peer", "i32"]], "comm": true},
+            {"name": "recv_op", "source": "r.cu", "inputs": [], "outputs": ["f32"], "attrs": [["peer", "i32"]], "comm": true},
         ]);
         let (mut tensors, mut nodes) = (Vec::new(), Vec::new());
-        for (i, &(sends, peer, width)) in copies.iter().enumerate() {
+        for (i, &(pair, sends, peer, width, group)) in copies.iter().enumerate() {
             let made = if sends { json!([1]) } else { json!(["T", width]) };
             tensors.push(
                 json!({"id": 2 * i, "kind": "input", "name": format!("x{i}"), "dtype": "f32", "shape": ["T", width]}),
             );
             tensors.push(json!({"id": 2 * i + 1, "kind": "activation", "dtype": "f32", "shape": made}));
             let inputs = if sends { vec![2 * i] } else { vec![] };
-            nodes.push(json!({"op": usize::from(!sends), "inputs": inputs, "outputs": [2 * i + 1], "attrs": {"peer": peer}, "comm": "oi.ranks"}));
+            let dir = if sends { "send" } else { "recv" };
+            nodes.push(json!({
+                "op": usize::from(!sends),
+                "inputs": inputs,
+                "outputs": [2 * i + 1],
+                "attrs": {"peer": peer},
+                "comm": group,
+                "transfer": {"pair": pair, "direction": dir},
+            }));
         }
         let graph = json!({"version": 2, "ops": ops, "tensors": tensors, "nodes": nodes, "outputs": {}});
         Graph::from_json(&graph.to_string()).unwrap()
     }
 
+    fn copies(copies: &[(u32, bool, i64, i64)]) -> Graph {
+        let with_group: Vec<_> =
+            copies.iter().map(|&(pair, sends, peer, w)| (pair, sends, peer, w, "oi.ranks")).collect();
+        copies_in(&with_group)
+    }
+
     #[test]
     fn copies_must_meet() {
-        let table = GroupTable::new(3, groups(&[("oi.ranks", vec![vec![0, 1, 2]])])).unwrap();
-        let check = |ranks: [&[(bool, i64, i64)]; 3]| {
+        let table =
+            GroupTable::new(3, groups(&[("oi.ranks", vec![vec![0, 1, 2]]), ("alt", vec![vec![0, 1, 2]])])).unwrap();
+        let check = |ranks: [&[(u32, bool, i64, i64)]; 3]| {
             let graphs = ranks.map(copies);
             check_order(&graphs.each_ref(), &table).map_err(|e| e.to_string())
         };
         // only the two ranks of a copy take part in it
-        check([&[(true, 1, 4), (false, 2, 8)], &[(false, 0, 4)], &[(true, 0, 8)]]).unwrap();
-        // both send first
-        let e = check([&[(true, 1, 4), (false, 1, 4)], &[(true, 0, 4), (false, 0, 4)], &[]]).unwrap_err();
+        check([&[(0, true, 1, 4), (1, false, 2, 8)], &[(0, false, 0, 4)], &[(1, true, 0, 8)]]).unwrap();
+        // both send first (different pairs, deadlock)
+        let e = check([&[(0, true, 1, 4), (1, false, 1, 4)], &[(1, true, 0, 4), (0, false, 0, 4)], &[]]).unwrap_err();
         assert!(e.contains("wait for each other"), "{e}");
-        let e = check([&[(true, 1, 4)], &[(false, 2, 4)], &[]]).unwrap_err();
+        // same pair, same direction (both send or both recv)
+        let e = check([&[(0, true, 1, 4)], &[(0, true, 0, 4)], &[]]).unwrap_err();
+        assert!(e.contains("transfer pair 0 has direction \"send\" on both ranks"), "{e}");
+        let e = check([&[(0, false, 1, 4)], &[(0, false, 0, 4)], &[]]).unwrap_err();
+        assert!(e.contains("transfer pair 0 has direction \"recv\" on both ranks"), "{e}");
+        // opposite directions facing each other, mismatched pair id
+        let e = check([&[(0, true, 1, 4)], &[(9, false, 0, 4)], &[]]).unwrap_err();
+        assert!(e.contains("transfer pair 0 cannot meet transfer pair 9"), "{e}");
+        // same pair id, wrong peer
+        let e = check([&[(0, true, 1, 4)], &[(0, false, 2, 4)], &[]]).unwrap_err();
+        assert!(e.contains("peer mismatch"), "{e}");
+        // different pairs waiting on third rank
+        let e = check([&[(0, true, 1, 4)], &[(1, false, 2, 4)], &[]]).unwrap_err();
         assert!(e.contains("wait for each other"), "{e}");
-        let e = check([&[(true, 1, 4)], &[(false, 0, 5)], &[]]).unwrap_err();
+        // mismatched tensor spec
+        let e = check([&[(0, true, 1, 4)], &[(0, false, 0, 5)], &[]]).unwrap_err();
         assert!(e.contains("one sends [\"f32 [T, 4]\"], the other takes [\"f32 [T, 5]\"]"), "{e}");
-        let e = check([&[(true, 7, 4)], &[], &[]]).unwrap_err();
+        // peer out of range
+        let e = check([&[(0, true, 7, 4)], &[], &[]]).unwrap_err();
         assert!(e.contains("no rank 7"), "{e}");
+        // self-transfer
+        let e = check([&[(0, true, 0, 4)], &[], &[]]).unwrap_err();
+        assert!(e.contains("cannot transfer with itself"), "{e}");
+        // reused pair id across two separate transfers
+        let four = GroupTable::new(4, groups(&[("oi.ranks", vec![vec![0, 1, 2, 3]])])).unwrap();
+        let graphs = [
+            copies(&[(0, true, 1, 4)]),
+            copies(&[(0, false, 0, 4)]),
+            copies(&[(0, true, 3, 4)]),
+            copies(&[(0, false, 2, 4)]),
+        ];
+        let e = check_order(&graphs.each_ref(), &four).unwrap_err().to_string();
+        assert!(e.contains("transfer pair 0 is used more than once"), "{e}");
+        // mismatched comm group for same pair
+        let g0 = copies_in(&[(0, true, 1, 4, "oi.ranks")]);
+        let g1 = copies_in(&[(0, false, 0, 4, "alt")]);
+        let g2 = copies_in(&[]);
+        let e = check_order(&[&g0, &g1, &g2], &table).unwrap_err().to_string();
+        assert!(e.contains("different groups"), "{e}");
+
+        // an op named `oi.send.f32` without `transfer` metadata is treated as a regular group collective
+        let legacy_named = Graph::from_json(
+            &json!({
+                "version": 2,
+                "ops": [{"name": "oi.send.f32", "source": "s.cu", "inputs": ["f32"], "outputs": ["f32"],
+                         "attrs": [["peer", "i32"]], "comm": true}],
+                "tensors": [
+                    {"id": 0, "kind": "input", "name": "x", "dtype": "f32", "shape": ["T", 4]},
+                    {"id": 1, "kind": "activation", "dtype": "f32", "shape": ["T", 4]},
+                ],
+                "nodes": [{"op": 0, "inputs": [0], "outputs": [1], "attrs": {"peer": 1}, "comm": "oi.ranks"}],
+                "outputs": {},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let empty = copies(&[]);
+        let e = check_order(&[&legacy_named, &legacy_named, &empty], &table).unwrap_err().to_string();
+        assert!(e.contains("rank 2 is done"), "{e}");
     }
 
     #[test]

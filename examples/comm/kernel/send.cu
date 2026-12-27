@@ -1,6 +1,5 @@
-// x, of any type and shape, goes to rank `peer` of the group, which calls recv at the same point. The output is
-// one element that is not written: every op has an output. Only the framework puts this op into graphs
-// (placement.py), where it is declared too.
+// x, of any type and shape, goes to rank `peer` of the group, which calls recv at the same point.
+// The output is one element that is not written: every op has an output. Used with oi.Transfer(send=..., recv=...).
 #include "common.cuh"
 
 OI_EXPORT int32_t oi_run(const oi_context_t* ctx, const oi_tensor_t* in, int32_t, oi_tensor_t*,

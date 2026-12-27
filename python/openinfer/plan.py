@@ -17,7 +17,8 @@ import json
 import operator
 import threading
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from .shards import PerRank, position, stage_inputs
 from typing import Any, Callable
 
 from . import _core
@@ -85,11 +86,14 @@ class StageSpec:
     front: Any
     infer_shapes: Callable[[str, dict[str, list[int]]], dict[str, tuple[list[int], str]]] = _default_stage_shapes
 
+    consumers: tuple = ()
+    shard_archives: tuple[str, ...] = ()
+
     @classmethod
-    def from_archive(cls, name: str, part: int, archive: dict, front, infer_shapes=None) -> "StageSpec":
-        graph = archive["model"]["graph"]
+    def from_archive(cls, name: str, part: int, archive: dict, front, infer_shapes=None, archives=None) -> "StageSpec":
+        members = archives or [archive]
         inputs: dict[str, StageInputSpec] = {}
-        for t in graph["tensors"]:
+        for t in (t for member in members for t in member["model"]["graph"]["tensors"]):
             if t["kind"] != "input" or t["name"].startswith("oi."):
                 continue
             shape = t["shape"]
@@ -110,7 +114,19 @@ class StageSpec:
             max_items=max_items,
             front=front,
             infer_shapes=_default_stage_shapes if infer_shapes is None else infer_shapes,
+            consumers=tuple(stage_inputs(a) for a in members),
+            shard_archives=tuple(map(json.dumps, members)) if len(members) > 1 else (),
         )
+
+    def shapes(self, inputs):
+        if not self.shard_archives:
+            return self.infer_shapes(self.archive_json, inputs)
+        items = next((shape[0] for k, shape in inputs.items() if self.inputs[k].per_item and shape), None)
+        # check_stage_ranks already established one output signature. Bind each rank's own inputs.
+        for archive, used in zip(self.shard_archives, self.consumers, strict=True):
+            local = {k: inputs[k] for k in used if k in inputs}
+            outputs = _core.stage_shapes(archive, local, items)
+        return outputs
 
 
 @dataclass(frozen=True)
@@ -145,6 +161,7 @@ class EntrySpec:
     index: int
     name: str
     chunkable: bool
+    loop_only: bool
     positions: str  # "append" | "reuse"
     args: tuple[EntryArgSpec, ...]
     has_next_ids: bool
@@ -166,8 +183,14 @@ class EngineSpec:
     max_seq_len: int
     max_tokens: int
 
+    consumers: tuple = ()
+
     @classmethod
     def from_archive(cls, name: str, part: int, archive: dict) -> "EngineSpec":
+        if isinstance(archive, list):
+            specs = [cls.from_archive(name, part, a) for a in archive]
+            return replace(specs[0], inputs={k: v for s in specs for k, v in s.inputs.items()},
+                           consumers=tuple(s.inputs for s in specs))
         model = archive["model"]
         raw_entries = model.get("entries")
         if not isinstance(raw_entries, list) or not raw_entries:
@@ -232,6 +255,7 @@ class EngineSpec:
                 index=index,
                 name=entry_name,
                 chunkable=chunkable,
+                loop_only=raw.get("loop_only", False),
                 positions=positions,
                 args=tuple(arg_specs),
                 has_next_ids=has_next_ids,
@@ -429,9 +453,11 @@ class StageRef(PlanValue):
         dtype: str,
         start: int = 0,
         base_rows: int | None = None,
+        width: int = 1, selected: int | None = None,
     ):
         self._plan = plan
         self._op_id = op_id
+        self._width, self._selected = width, selected
         self._stage_name = stage_name
         self._output_name = output_name
         self.shape = tuple(shape)
@@ -457,8 +483,16 @@ class StageRef(PlanValue):
             (e - s, *self.shape[1:]),
             self.dtype,
             start=self._start + s,
-            base_rows=self._base_rows,
+            base_rows=self._base_rows, width=self._width, selected=self._selected,
         )
+
+    def on(self, rank):
+        ref = self[:]
+        rank = position(rank, self._width)
+        ref._width = 1
+        if ref._selected is None:
+            ref._selected = rank
+        return ref
 
     def at(self, tokens) -> "PlanPlacement":
         """Place this stage ref's rows at `tokens` of a prompt (deferred until plan execution)."""
@@ -521,7 +555,6 @@ class EngineRef(PlanValue):
         self._has_output = entry.has_output
         self._has_next_ids = entry.has_next_ids and not is_slice
         if entry.has_output:
-            assert entry.output_rest is not None and entry.output_dtype is not None
             self.shape: tuple[int, ...] = (pos_end - pos_start, *entry.output_rest)
             self.dtype: str | None = entry.output_dtype
         else:
@@ -698,10 +731,11 @@ class EngineEntry:
 
 
 def generate(entry: EngineEntry, tokens, **inputs) -> Generation:
-    """Standard single-entry generation: scan the prompt and loop from its first sampled token."""
+    """Run the prompt with a scan or whole call, then loop from the first sampled token."""
     if not isinstance(entry, EngineEntry):
         raise TypeError(f"oi.generate expects an engine entry such as p.lm.forward, got {entry!r}")
-    return entry.loop(entry.scan(tokens, **inputs))
+    prompt = entry.scan if entry._entry.chunkable else entry
+    return entry.loop(prompt(tokens, **inputs))
 
 
 # ---------------------------------------------------------------------------
@@ -730,7 +764,7 @@ class _StageArg:
 class _StageOp:
     id: int
     spec: StageSpec
-    args: dict[str, _StageArg]
+    args: dict[tuple[int, str], _StageArg]
     deps: tuple[int, ...]
     outputs: dict[str, tuple[tuple[int, ...], str]]
 
@@ -759,6 +793,20 @@ class _EngineInput:
 
 # ---------------------------------------------------------------------------
 # Recording and validation
+
+
+def _at_position(value, pos, width):
+    if isinstance(value, PerRank):
+        value = value.at_position(pos, width)
+    if isinstance(value, StageRef):
+        if value._width not in (1, width):
+            raise ValueError(f"expected {width} shards, got {value._width}, select a shard with on(rank)")
+        return value.on(pos if value._width > 1 else 0)
+    if isinstance(value, PlanPlacement):
+        return PlanPlacement(_at_position(value.ref, pos, width), value.runs)
+    if isinstance(value, (list, tuple)) and any(isinstance(p, PlanPlacement) for p in value):
+        return [_at_position(p, pos, width) for p in value]
+    return value
 
 
 class RequestPlan:
@@ -816,66 +864,65 @@ class RequestPlan:
         if unknown := sorted(set(inputs) - set(spec.inputs)):
             raise ValueError(f"the stage has no input {unknown[0]!r} (its inputs: {sorted(spec.inputs)})")
 
-        parsed_args: dict[str, _StageArg] = {}
-        input_shapes: dict[str, list[int]] = {}
-        deps: list[int] = []
-
-        for name, value in inputs.items():
+        args_by_rank = {}
+        input_shapes = {}
+        deps = {}
+        consumers = spec.consumers or (spec.inputs,)
+        width = len(consumers)
+        for name, raw in inputs.items():
             in_spec = spec.inputs[name]
-            if isinstance(value, StageRef):
-                if value._plan is not self:
-                    raise ValueError(f"input {name!r}: this handle belongs to another request")
-                if not in_spec.per_item:
-                    raise ValueError(f"input {name!r} is one value per call: give it as an array, not a handle")
-                if value.dtype != in_spec.dtype:
-                    rest = ", ".join(str(d) for d in in_spec.rest)
-                    want = f"[items, {rest}]" if rest else "[items]"
-                    raise ValueError(
-                        f'input "{name}" is {in_spec.dtype} {want}, got {value.dtype} {list(value.shape)}'
-                    )
-                parsed_args[name] = _StageArg("stage_ref", in_spec.dtype, value)
-                input_shapes[name] = list(value.shape)
-                if value._op_id not in deps:
-                    deps.append(value._op_id)
-            elif isinstance(value, HostRef):
-                if value._plan is not self:
+            for pos, used in enumerate(consumers):
+                if name not in used:
+                    continue
+                value = _at_position(raw, pos, width)
+                if isinstance(value, PlanValue) and value._plan is not self:
                     raise ValueError(f"input {name!r}: value from {value._source} belongs to another request")
-                if not _host_dtype_compatible(value.dtype, in_spec.dtype):
-                    raise ValueError(
-                        f'input "{name}" is {in_spec.dtype}, got {value.dtype} {list(value.shape)} from {value._source}'
-                    )
-                parsed_args[name] = _StageArg("host_ref", in_spec.dtype, value)
-                input_shapes[name] = list(value.shape)
-                if value._op_id not in deps:
-                    deps.append(value._op_id)
-            elif isinstance(value, OpaqueHostRef):
-                if value._plan is not self:
-                    raise ValueError(f"input {name!r}: value from {value._source} belongs to another request")
-                raise value._no_out(f"passing it to stage {spec.name!r} input {name!r}")
-            elif isinstance(value, Handle):
-                raise ValueError(f"input {name!r}: this handle is from another program")
-            elif isinstance(value, (PlanPlacement, Placement)):
-                raise TypeError(f"input {name!r}: stage inputs take a handle or slice, not .at(...)")
-            elif isinstance(value, PlanValue):
-                if value._plan is not self:
-                    raise ValueError(f"input {name!r}: value from {value._source} belongs to another request")
-                raise TypeError(f"input {name!r}: cannot pass {value._source} to stage {spec.name!r}")
-            else:
-                arr = _as_checked_literal(name, value, in_spec.dtype)
-                parsed_args[name] = _StageArg("literal", in_spec.dtype, arr)
-                input_shapes[name] = list(arr.shape)
+                if isinstance(value, StageRef):
+                    if not in_spec.per_item:
+                        raise ValueError(f"input {name!r} is one value per call: give it as an array, not a handle")
+                    if value.dtype != in_spec.dtype:
+                        rest = ", ".join(str(d) for d in in_spec.rest)
+                        want = f"[items, {rest}]" if rest else "[items]"
+                        raise ValueError(
+                            f'input "{name}" is {in_spec.dtype} {want}, got {value.dtype} {list(value.shape)}'
+                        )
+                    kind = "stage_ref"
+                elif isinstance(value, HostRef):
+                    if not _host_dtype_compatible(value.dtype, in_spec.dtype):
+                        raise ValueError(
+                            f'input "{name}" is {in_spec.dtype}, got {value.dtype} {list(value.shape)} from {value._source}'
+                        )
+                    kind = "host_ref"
+                elif isinstance(value, OpaqueHostRef):
+                    raise value._no_out(f"passing it to stage {spec.name!r} input {name!r}")
+                elif isinstance(value, Handle):
+                    raise ValueError(f"input {name!r}: this handle is from another program")
+                elif isinstance(value, (PlanPlacement, Placement)):
+                    raise TypeError(f"input {name!r}: stage inputs take a handle or slice, not .at(...)")
+                elif isinstance(value, PlanValue):
+                    raise TypeError(f"input {name!r}: cannot pass {value._source} to stage {spec.name!r}")
+                else:
+                    value = _as_checked_literal(name, value, in_spec.dtype)
+                    kind = "literal"
 
-        inferred = spec.infer_shapes(spec.archive_json, input_shapes)
+                shape = list(value.shape)
+                if input_shapes.setdefault(name, shape) != shape:
+                    raise ValueError(f"all shards of stage input {name!r} need the same shape")
+                args_by_rank[pos, name] = _StageArg(kind, in_spec.dtype, value)
+                if kind != "literal":
+                    deps[value._op_id] = None
+
+        inferred = spec.shapes(input_shapes)
         if not isinstance(inferred, dict) or not inferred:
             raise RuntimeError(f"stage {spec.name!r}: shape inference returned no outputs")
         outputs = {out_name: (tuple(int(d) for d in shape), str(dtype)) for out_name, (shape, dtype) in inferred.items()}
 
         with self._lock:
             op_id = len(self._ops)
-            self._ops.append(_StageOp(op_id, spec, parsed_args, tuple(deps), outputs))
+            self._ops.append(_StageOp(op_id, spec, args_by_rank, tuple(deps), outputs))
 
         refs = {
-            out_name: StageRef(self, op_id, spec.name, out_name, shape, dtype)
+            out_name: StageRef(self, op_id, spec.name, out_name, shape, dtype, width=width)
             for out_name, (shape, dtype) in outputs.items()
         }
         return refs if len(refs) > 1 else next(iter(refs.values()))
@@ -981,18 +1028,6 @@ class RequestPlan:
             if op.op == "loop":
                 raise ValueError(f"engine {engine.name!r}: .loop() can only appear once, at the end of the plan")
 
-        # Validate DAG order and same-plan ownership for host/stage ops.
-        for expected_id, op in enumerate(ops):
-            if op.id != expected_id:
-                raise RuntimeError("internal error: non-sequential plan op id")
-            for dep in op.deps:
-                if not 0 <= dep < op.id:
-                    raise ValueError(f"invalid dependency {dep} for op {op.id}")
-            if isinstance(op, _StageOp):
-                for arg_name, arg in op.args.items():
-                    if arg.kind in ("host_ref", "stage_ref") and arg.value._plan is not self:
-                        raise ValueError(f"stage {op.spec.name!r} input {arg_name!r}: belongs to another request")
-
         # Identify the prompt append operation.
         append_ops = [op for op in engine_ops if op.op != "loop" and op.entry.positions == "append"]
         if not append_ops:
@@ -1000,9 +1035,10 @@ class RequestPlan:
         if len(append_ops) > 1:
             raise ValueError(f"engine {engine.name!r}: prompt tokens were provided more than once")
         prompt_op = append_ops[0]
+        if prompt_op.entry.loop_only:
+            raise ValueError(f"entry {prompt_op.entry.name!r} needs ckpt_slots to start a shared prompt")
         if prompt_op.index != 0:
             raise ValueError(f"engine {engine.name!r}: prompt entry {prompt_op.entry.name!r} must come before reuse calls")
-        assert prompt_op.tokens is not None
         tokens = prompt_op.tokens
         prompt_len = len(tokens)
         if prompt_len == 0:
@@ -1101,9 +1137,13 @@ class RequestPlan:
         if unknown := sorted(set(raw_inputs) - set(engine.inputs)):
             raise ValueError(f"the model has no input {unknown[0]!r} (its own inputs: {sorted(engine.inputs)})")
 
-        validated_inputs: dict[str, _EngineInput] = {}
+        validated_inputs: dict[tuple[int, str], _EngineInput] = {}
+        consumers = engine.consumers or (engine.inputs,)
         for name, value in raw_inputs.items():
-            validated_inputs[name] = _validate_engine_input(self, engine.inputs[name], value, prompt_len)
+            for pos, used in enumerate(consumers):
+                if name in used:
+                    local = _at_position(value, pos, len(consumers))
+                    validated_inputs[pos, name] = _validate_engine_input(self, engine.inputs[name], local, prompt_len)
 
         if engine_ops[-1].source != len(engine_ops) - 2:
             raise ValueError("loop must consume the immediately preceding sample")
@@ -1202,6 +1242,8 @@ def _check_step_input_refs(plan: RequestPlan, step_inputs: dict[str, Any]) -> No
         if isinstance(obj, PlanValue):
             if obj._plan is not plan:
                 raise ValueError(f"input {name!r}: value from {obj._source} belongs to another request")
+        elif isinstance(obj, PerRank):
+            walk(name, obj.values)
         elif isinstance(obj, PlanPlacement):
             if obj.ref._plan is not plan:
                 raise ValueError(f"input {name!r}: placement from {obj.ref._source} belongs to another request")
@@ -1369,7 +1411,7 @@ class ValidatedPlan:
         ops: tuple[_HostOp | _StageOp, ...],
         engine: EngineSpec,
         tokens: list[int],
-        inputs: dict[str, _EngineInput],
+        inputs: dict[tuple[int, str], _EngineInput],
         wire_ops: list[dict],
         plan_json: str,
         retention: dict[int, list[tuple[int, int]]],
@@ -1459,7 +1501,10 @@ class ValidatedPlan:
                         drop_host_deps(op.deps)
                     else:
                         arrays = _build_stage_arrays(op, host_results, stage_handles)
-                        raw = op.spec.front.call(op.spec.part, arrays)
+                        if len(arrays) == 1:
+                            raw = op.spec.front.call(op.spec.part, arrays[0])
+                        else:
+                            raw = op.spec.front.call_shards(op.spec.part, arrays)
                         handles = _wrap_stage_outputs(op, raw, call, make_handle, all_handles)
                         stage_handles[op.id] = handles
                         done_ops.add(op.id)
@@ -1500,22 +1545,23 @@ class ValidatedPlan:
             given_inputs: dict[str, Any] = {}
             keep: list[Any] = []
             seen_keep: set[int] = set()
-            for name, inp in self.inputs.items():
+            for (pos, name), inp in self.inputs.items():
+                dst, key = (given_inputs.setdefault(name, {}), pos) if len(self.engine.consumers) > 1 else (given_inputs, name)
                 if inp.kind == "literal":
-                    given_inputs[name] = _host_tensor(name, inp.value, inp.dtype)
+                    dst[key] = _host_tensor(name, inp.value, inp.dtype)
                 elif inp.kind == "host_ref":
                     arr = _extract_host_ref(inp.value, host_results)
-                    given_inputs[name] = _host_tensor(name, arr, inp.dtype)
+                    dst[key] = _host_tensor(name, arr, inp.dtype)
                 elif inp.kind == "placements":
                     rows_wire: list[tuple[int, int, int, int]] = []
                     for p in inp.value:
-                        handle = stage_handles[p.ref._op_id][p.ref._output_name]
+                        handle = stage_handles[p.ref._op_id][p.ref._output_name].on(p.ref._selected)
                         if id(handle) not in seen_keep:
                             seen_keep.add(id(handle))
                             keep.append(handle)
                         for token, row, length in p.runs:
                             rows_wire.append((handle._value, token, row, length))
-                    given_inputs[name] = rows_wire
+                    dst[key] = rows_wire
             host_results.clear()
             return self.engine.part, self.tokens, given_inputs, keep, self.plan_json
         except BaseException:
@@ -1579,7 +1625,6 @@ def _validate_host_array(host_name: str, key: str | None, value, expected_shape:
 def _validate_host_result(op: _HostOp, result):
     if op.out_mode == "none":
         return result
-    assert op.outputs is not None
     if op.out_mode == "single":
         shape, dtype = op.outputs[None]
         return _validate_host_array(op.spec.name, None, result, shape, dtype)
@@ -1599,8 +1644,9 @@ def _validate_host_result(op: _HostOp, result):
 
 
 def _build_stage_arrays(op: _StageOp, host_results: dict[int, Any], stage_handles: dict[int, dict[str, Any]]) -> dict:
-    arrays: dict[str, Any] = {}
-    for name, arg in op.args.items():
+    shards = [{} for _ in range(len(op.spec.consumers) or 1)]
+    for (pos, name), arg in op.args.items():
+        arrays = shards[pos]
         if arg.kind == "literal":
             arrays[name] = _host_tensor(name, arg.value, arg.dtype)
         elif arg.kind == "host_ref":
@@ -1608,9 +1654,22 @@ def _build_stage_arrays(op: _StageOp, host_results: dict[int, Any], stage_handle
             arrays[name] = _host_tensor(name, arr, arg.dtype)
         elif arg.kind == "stage_ref":
             ref: StageRef = arg.value
-            handle = stage_handles[ref._op_id][ref._output_name]
+            handle = stage_handles[ref._op_id][ref._output_name].on(ref._selected)
             arrays[name] = (handle._value, ref._start, len(ref))
-    return arrays
+    return shards
+
+
+class _Outputs:
+    def __init__(self, shards):
+        self.shards = shards
+        self.shape, self.dtype = shards[0].shape, shards[0].dtype
+
+    def on(self, rank):
+        return self.shards[rank]
+
+    def release(self):
+        for handle in self.shards:
+            handle.release()
 
 
 def _wrap_stage_outputs(
@@ -1622,9 +1681,10 @@ def _wrap_stage_outputs(
 ) -> dict[str, Any]:
     handles: dict[str, Any] = {}
     for out_name, value_id, shape, dtype in raw_outputs:
-        handle = make_handle(op.spec.front, call, value_id, shape, dtype)
-        all_handles.append(handle)
-        handles[out_name] = handle
+        ids = value_id if isinstance(value_id, list) else [value_id]
+        shards = [make_handle(op.spec.front, call, v, shape, dtype) for v in ids]
+        all_handles.extend(shards)
+        handles[out_name] = _Outputs(shards)
     if set(handles) != set(op.outputs):
         raise RuntimeError(
             f"stage {op.spec.name!r}: runtime outputs {sorted(handles)} differ from planned {sorted(op.outputs)}"

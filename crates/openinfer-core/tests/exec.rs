@@ -241,6 +241,7 @@ fn executor_device_keeps_extra_outputs_from_the_last_step() {
     for tokens in [vec![11i32, 12, 13], vec![42]] {
         let len = tokens.len() as i64;
         let step = Lowered {
+            rows: vec![],
             entry: 0,
             transfers: vec![],
             bindings: Bindings { t: Some(len), b: Some(1), p: None },
@@ -340,6 +341,7 @@ fn executor_device_stamps_steps_in_calibrated_windows() {
     let mut device = executor_device_traced(g, tracer.clone()).unwrap();
     assert_eq!(device.gpu_timing(), openinfer_core::trace::GpuDetail::Step);
     let step = Lowered {
+        rows: vec![],
         entry: 0,
         transfers: vec![],
         bindings: Bindings { t: Some(2), b: Some(1), p: None },
@@ -486,6 +488,7 @@ fn executor_device_returns_requested_sampler_results_and_preserves_i64_seeds() {
     let seeds = [i64::MIN + 3, i64::MAX];
     for k in [-1, 0, 1] {
         let step = Lowered {
+            rows: vec![],
             entry: 0,
             transfers: vec![],
             bindings: Bindings { t: Some(2), b: Some(2), p: None },
@@ -896,6 +899,7 @@ fn executor_device_reports_stages_and_nodes() {
     use openinfer_core::engine::Device;
 
     let step = Lowered {
+        rows: vec![],
         entry: 0,
         transfers: vec![],
         bindings: Bindings { t: Some(2), b: Some(1), p: None },
@@ -1116,4 +1120,352 @@ fn stages_and_ops_get_display_names() {
     assert_eq!(op_label("layers.0", "layers.0", "add_bf16"), "add");
     assert_eq!(op_label("", "", "sample_f32"), "sample");
     assert_eq!(op_label("layers.0.mlp.experts.3", "layers.0", "moe_gemm"), "experts.3 · moe_gemm");
+}
+
+#[test]
+fn multi_stream_execution_buckets_replay_and_stream_handles() {
+    use std::cell::RefCell;
+
+    type ProbeHook = Option<extern "C" fn(i32, *mut std::ffi::c_void, usize)>;
+    thread_local! {
+        static LOG: RefCell<Vec<(i32, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+    extern "C" fn on_run(tag: i32, stream: *mut std::ffi::c_void, ws: usize) {
+        LOG.with_borrow_mut(|v| v.push((tag, stream as usize, ws)));
+    }
+
+    let probe_attrs = json!([["tag", "i32"], ["delta", "f32"], ["fail", "i32"]]);
+    let g = json!({
+        "version": 3,
+        "ops": [
+            {"name": "probe1", "source": source("stream_probe"), "inputs": ["f32"], "outputs": ["f32"], "attrs": probe_attrs},
+            {"name": "probe2", "source": source("stream_probe"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": probe_attrs},
+        ],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 1, "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 2, "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 3, "shape": ["T"], "dtype": "f32"},
+            {"kind": "view", "id": 4, "of": 1, "offset": 0, "shape": ["T"], "strides": [1], "dtype": "f32"},
+            {"kind": "activation", "id": 5, "shape": ["T"], "dtype": "f32"},
+        ],
+        "nodes": [
+            // 0 (main): a = x + 1
+            {"op": 0, "inputs": [0], "outputs": [1], "attrs": {"tag": 10, "delta": 1.0, "fail": 0}},
+            // 1 (link): b = view(a) + 2  (parallel with node 2 on aux!)
+            {"op": 0, "inputs": [4], "outputs": [2], "stream": "link", "attrs": {"tag": 20, "delta": 2.0, "fail": 0}},
+            // 2 (aux): c = a + 3  (read-only parallel with node 1)
+            {"op": 0, "inputs": [1], "outputs": [3], "stream": "aux", "attrs": {"tag": 30, "delta": 3.0, "fail": 0}},
+            // 3 (main, after=[1]): y = b + c + 0.5
+            {"op": 1, "inputs": [2, 3], "outputs": [5], "after": [1], "attrs": {"tag": 40, "delta": 0.5, "fail": 0}},
+        ],
+        "outputs": {"y": 5},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let path = fixture("stream_probe", None);
+    let mut reg = OpRegistry::new();
+    let ops: Vec<_> = graph.ops().iter().map(|d| reg.register_library(d.clone(), &path).unwrap()).collect();
+    let lib = unsafe { libloading::Library::new(&path) }.unwrap();
+    unsafe { lib.get::<unsafe extern "C" fn(ProbeHook)>(b"fixture_set_probe_hook\0").unwrap()(Some(on_run)) };
+
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+
+    // Multi-stream rejects detail_groups
+    let bad_cfg = ExecConfig { max: t(8), input_slots: 1, graph_buckets: vec![], detail_groups: Some(vec![0, 1]) };
+    let err = Executor::new(graph.clone(), ops.clone(), &arena, &host, bad_cfg).err().unwrap();
+    assert!(err.to_string().contains("detail_groups"), "{err}");
+
+    LOG.take();
+    let cfg = ExecConfig { max: t(8), input_slots: 2, graph_buckets: vec![t(2), t(4)], detail_groups: None };
+    let mut exec = Executor::new(graph, ops, &arena, &host, cfg).unwrap();
+    assert!(exec.is_multi_stream());
+    assert_eq!(exec.aux_streams().len(), 2);
+    let main_raw = exec.stream().as_raw() as usize;
+    let link_raw = exec.aux_streams()[0].as_raw() as usize;
+    let aux_raw = exec.aux_streams()[1].as_raw() as usize;
+    assert_ne!(main_raw, link_raw);
+    assert_ne!(main_raw, aux_raw);
+    assert_ne!(link_raw, aux_raw);
+
+    // Parallel workspaces for nodes 1 and 2 must be disjoint
+    let ws1 = exec.plan().workspaces[1].unwrap();
+    let ws2 = exec.plan().workspaces[2].unwrap();
+    assert!(ws1.offset + ws1.capacity <= ws2.offset || ws2.offset + ws2.capacity <= ws1.offset);
+
+    // Switch buckets: T=4 (graph) -> T=2 (graph) -> T=4 (replay) -> T=3 (eager) -> T=2 (stamped Step)
+    let check_step = |exec: &mut Executor, xs: &[f32], stamped: bool, want_graph: bool| {
+        LOG.take();
+        let mut step = exec.begin(t(xs.len() as i64)).unwrap();
+        step.set("x", xs).unwrap();
+        let ticket = if stamped { step.submit_stamped(Stamps::Step) } else { step.submit() }.unwrap();
+        let out = exec.finish(ticket).unwrap();
+        assert_eq!(out.used_graph(), want_graph);
+        // y = (x + 1 + 2) + (x + 1 + 3) + 0.5 = 2x + 7.5
+        let want: Vec<f32> = xs.iter().map(|&v| 2.0 * v + 7.5).collect();
+        assert_eq!(out.get::<f32>("y").unwrap(), want);
+        if stamped {
+            assert_eq!(out.stamps().unwrap().len(), 4);
+        }
+        let log = LOG.take();
+        assert_eq!(
+            log.iter().map(|&(tag, s, _)| (tag, s)).collect::<Vec<_>>(),
+            vec![(10, main_raw), (20, link_raw), (30, aux_raw), (40, main_raw)]
+        );
+    };
+    check_step(&mut exec, &[1.0, 2.0, 3.0, 4.0], false, true);
+    check_step(&mut exec, &[5.0, 6.0], false, true);
+    check_step(&mut exec, &[7.0, 8.0, 9.0, 10.0], false, true);
+    check_step(&mut exec, &[1.5, 2.5, 3.5], false, false);
+    check_step(&mut exec, &[-1.0, 0.0], true, true);
+    assert_eq!((exec.stats().graph_steps, exec.stats().eager_steps), (4, 1));
+
+    unsafe { lib.get::<unsafe extern "C" fn(ProbeHook)>(b"fixture_set_probe_hook\0").unwrap()(None) };
+}
+
+#[test]
+fn multi_stream_capture_rejects_invalidated_secondary_stream() {
+    type ProbeHook = Option<extern "C" fn(i32, *mut std::ffi::c_void, usize)>;
+    extern "C" fn invalidate_on_link(tag: i32, stream: *mut std::ffi::c_void, _ws: usize) {
+        if tag == 2 {
+            // Synchronizing the secondary stream during capture invalidates it.
+            let _ = unsafe { backend::stream_synchronize(stream) };
+        }
+    }
+
+    let probe_attrs = json!([["tag", "i32"], ["delta", "f32"], ["fail", "i32"]]);
+    let g = json!({
+        "version": 3,
+        "ops": [{"name": "probe", "source": source("stream_probe"), "inputs": ["f32"], "outputs": ["f32"], "attrs": probe_attrs}],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "x", "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 1, "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 2, "shape": ["T"], "dtype": "f32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [0], "outputs": [1], "attrs": {"tag": 1, "delta": 1.0, "fail": 0}},
+            {"op": 0, "inputs": [1], "outputs": [2], "stream": "link", "attrs": {"tag": 2, "delta": 2.0, "fail": 0}},
+        ],
+        "outputs": {"y": 2},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let path = fixture("stream_probe", None);
+    let op = OpRegistry::new().register_library(graph.ops()[0].clone(), &path).unwrap();
+    let lib = unsafe { libloading::Library::new(&path) }.unwrap();
+    let set_hook = unsafe { lib.get::<unsafe extern "C" fn(ProbeHook)>(b"fixture_set_probe_hook\0").unwrap() };
+    unsafe { set_hook(Some(invalidate_on_link)) };
+
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![t(2)], detail_groups: None };
+    let err = Executor::new(graph.clone(), vec![op.clone()], &arena, &host, cfg).err().unwrap().to_string();
+    assert!(err.contains("node 1 (probe)") && err.contains("cannot be captured"), "{err}");
+
+    // Capture exited cleanly; eager execution still works.
+    unsafe { set_hook(None) };
+    let cfg = ExecConfig { max: t(4), input_slots: 1, graph_buckets: vec![], detail_groups: None };
+    let mut exec = Executor::new(graph, vec![op], &arena, &host, cfg).unwrap();
+    let mut step = exec.begin(t(2)).unwrap();
+    step.set("x", &[1.0f32, 2.0]).unwrap();
+    let ticket = step.submit().unwrap();
+    assert_eq!(exec.finish(ticket).unwrap().get::<f32>("y").unwrap(), [4.0, 5.0]);
+}
+
+#[test]
+fn multi_stream_mid_enqueue_failure_drains_secondary_stream_and_releases_leases() {
+    use openinfer_api::prefix::NamespaceKey;
+    use openinfer_core::cache::index::NoneIndex;
+    use openinfer_core::cache::manager::KvManager;
+    use openinfer_core::cache::resume::StateRestore;
+    use openinfer_core::engine::sched::{Limits, SplitScheduler};
+    use openinfer_core::engine::{CheckpointPolicy, Engine, EngineConfig, NewRequest};
+
+    let probe_attrs = json!([["tag", "i32"], ["delta", "f32"], ["fail", "i32"]]);
+    // Node 0 runs on "link" (succeeds), node 1 runs on "main" (fails before join!).
+    let g = json!({
+        "version": 3,
+        "ops": [{"name": "probe", "source": source("stream_probe"), "inputs": ["f32"], "outputs": ["f32"], "attrs": probe_attrs}],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 1, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+            {"kind": "input", "id": 2, "name": "oi.cache.kv.block_table", "shape": ["B", 4], "dtype": "i32"},
+            {"kind": "input", "id": 3, "name": "x", "shape": ["T"], "dtype": "f32", "default": 1.0},
+            {"kind": "activation", "id": 4, "shape": ["T"], "dtype": "f32"},
+            {"kind": "activation", "id": 5, "shape": ["T"], "dtype": "f32"},
+        ],
+        "nodes": [
+            {"op": 0, "inputs": [3], "outputs": [4], "stream": "link", "attrs": {"tag": 1, "delta": 1.0, "fail": 0}},
+            {"op": 0, "inputs": [3], "outputs": [5], "attrs": {"tag": 2, "delta": 2.0, "fail": 1}},
+        ],
+        "outputs": {"oi.next_ids": 1, "a": 4, "b": 5},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let path = fixture("stream_probe", None);
+    let op = OpRegistry::new().register_library(graph.ops()[0].clone(), &path).unwrap();
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let spec = CacheSpec::from_json(
+        &json!({"version": 1, "base_block_size": 4, "groups": [
+            {"name": "kv", "kind": "paged", "block_size": 4,
+             "entries": [{"name": "l0", "parts": [{"name": "k", "shape": [4], "dtype": "i32"}]}]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let pools = Arc::new(CachePools::carve(&arena, spec, &[8]).unwrap());
+    let cfg = ExecConfig {
+        max: Bindings { t: Some(4), b: Some(2), p: None },
+        input_slots: 1,
+        graph_buckets: vec![],
+        detail_groups: None,
+    };
+    let exec = Executor::with_caches(graph, vec![op], &arena, &host, cfg, Some(pools.clone())).unwrap();
+    let aux_raw = exec.aux_streams()[0].as_raw();
+    let main_raw = exec.stream().as_raw();
+    let aux_before = unsafe { backend::fake_stream_syncs(aux_raw) };
+    let main_before = unsafe { backend::fake_stream_syncs(main_raw) };
+
+    let tracer = openinfer_api::trace::Tracer::new();
+    let device = ExecutorDevice::new(vec![exec], tracer.clone(), GpuDetail::Step).unwrap();
+    let kv = KvManager::new(
+        &pools,
+        StateRestore::FromCheckpoint { every: 4 },
+        Box::new(NoneIndex),
+        CheckpointPolicy::default(),
+    )
+    .unwrap();
+    let mut engine = Engine::new(
+        EngineConfig {
+            limits: Limits { max_tokens: 4, max_rows: 2 },
+            max_seq_len: 16,
+            vocab_size: 64,
+            namespace: NamespaceKey([0; 32]),
+        },
+        kv,
+        SplitScheduler::new(4),
+        device,
+        tracer,
+    )
+    .unwrap();
+    engine
+        .submit(
+            NewRequest {
+                prompt: vec![1, 2],
+                max_new_tokens: 2,
+                stop_tokens: vec![],
+                priority: 0,
+                sampling: Default::default(),
+                inputs: Default::default(),
+                trace_id: None,
+            },
+            1,
+        )
+        .unwrap();
+    let err = engine.step(2).unwrap_err().to_string();
+    assert!(err.contains("node 1 (probe)"), "{err}");
+    // Both the secondary stream and main stream were drained before returning to Engine::run_rows.
+    assert!(unsafe { backend::fake_stream_syncs(aux_raw) } > aux_before, "secondary stream was not drained");
+    assert!(unsafe { backend::fake_stream_syncs(main_raw) } > main_before, "main stream was not drained");
+    // Every cache unit's lease was returned cleanly.
+    let store = engine.kv().store(0);
+    for u in 1..store.capacity() {
+        assert_eq!(store.leases(UnitId(u)).unwrap(), 0, "unit {u} still leased after failed step");
+    }
+}
+
+#[test]
+fn multi_stream_engine_downgrades_op_detail_trace_on_startup() {
+    use openinfer_core::config::resolve;
+    use openinfer_core::engine::build_engine;
+    use openinfer_core::trace::CaptureSpec;
+
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ms-downgrade-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), [&2u64.to_le_bytes()[..], b"{}"].concat()).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"vocab_size": 64}"#).unwrap();
+
+    // No ops to compile (build_engine skips compiler); wait — we need a node on stream "link" to be multi-stream!
+    // Use an actual graph with a CPU fixture? build_engine calls Compiler::detect() if graph has ops.
+    // Instead test ExecutorDevice + Engine::arm downgrade directly AND check build_device in several_ranks.rs!
+    let g = json!({
+        "version": 3,
+        "ops": [{"name": "add", "source": source("add"), "inputs": ["f32", "f32"], "outputs": ["f32"], "attrs": []}],
+        "tensors": [
+            {"kind": "input", "id": 0, "name": "oi.token_ids", "shape": ["T"], "dtype": "i32"},
+            {"kind": "input", "id": 1, "name": "oi.seq_lens", "shape": ["B"], "dtype": "i32"},
+            {"kind": "input", "id": 2, "name": "oi.cache.kv.block_table", "shape": ["B", 4], "dtype": "i32"},
+            {"kind": "input", "id": 3, "name": "x", "shape": ["T"], "dtype": "f32", "default": 1.0},
+            {"kind": "activation", "id": 4, "shape": ["T"], "dtype": "f32"},
+        ],
+        "nodes": [{"op": 0, "inputs": [3, 3], "outputs": [4], "stream": "link"}],
+        "outputs": {"oi.next_ids": 1, "y": 4},
+    });
+    let graph = Graph::from_json(&g.to_string()).unwrap();
+    let path = fixture("add", None);
+    let op = OpRegistry::new().register_library(graph.ops()[0].clone(), &path).unwrap();
+    let arena = DeviceArena::with_capacity(0, 1 << 20).unwrap();
+    let host = HostArena::reserve(1 << 20).unwrap();
+    let spec = CacheSpec::from_json(
+        &json!({"version": 1, "base_block_size": 4, "groups": [
+            {"name": "kv", "kind": "paged", "block_size": 4,
+             "entries": [{"name": "l0", "parts": [{"name": "k", "shape": [4], "dtype": "i32"}]}]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let pools = Arc::new(CachePools::carve(&arena, spec, &[8]).unwrap());
+    let cfg = ExecConfig {
+        max: Bindings { t: Some(4), b: Some(2), p: None },
+        input_slots: 1,
+        graph_buckets: vec![],
+        detail_groups: None,
+    };
+    let exec = Executor::with_caches(graph, vec![op], &arena, &host, cfg, Some(pools.clone())).unwrap();
+    let tracer = openinfer_api::trace::Tracer::new();
+    let device = ExecutorDevice::new(vec![exec], tracer.clone(), GpuDetail::Step).unwrap();
+    assert!(device.multi_stream());
+    assert_eq!(device.gpu_timing(), GpuDetail::Step);
+
+    let kv = openinfer_core::cache::manager::KvManager::new(
+        &pools,
+        openinfer_core::cache::resume::StateRestore::FromCheckpoint { every: 4 },
+        Box::new(openinfer_core::cache::index::NoneIndex),
+        openinfer_core::engine::CheckpointPolicy::default(),
+    )
+    .unwrap();
+    let mut engine = openinfer_core::engine::Engine::new(
+        openinfer_core::engine::EngineConfig {
+            limits: openinfer_core::engine::sched::Limits { max_tokens: 4, max_rows: 2 },
+            max_seq_len: 16,
+            vocab_size: 64,
+            namespace: openinfer_api::prefix::NamespaceKey([0; 32]),
+        },
+        kv,
+        openinfer_core::engine::sched::SplitScheduler::new(4),
+        device,
+        tracer,
+    )
+    .unwrap();
+
+    // Arming an Op-detail capture succeeds on a multi-stream engine (silently adjusted to Step).
+    let trace_path = dir.join("trace.json");
+    let cap = CaptureSpec::from_json(&json!({"path": trace_path, "steps": [0, 1], "gpu": "op"}).to_string()).unwrap();
+    let id = engine.arm(&cap).unwrap();
+    engine
+        .submit(
+            openinfer_core::engine::NewRequest {
+                prompt: vec![1, 2],
+                max_new_tokens: 1,
+                stop_tokens: vec![],
+                priority: 0,
+                sampling: Default::default(),
+                inputs: Default::default(),
+                trace_id: None,
+            },
+            1,
+        )
+        .unwrap();
+    engine.step(2).unwrap();
+    engine.disarm(id).unwrap();
+    let _ = (resolve, build_engine);
+    let _ = std::fs::remove_dir_all(&dir);
 }

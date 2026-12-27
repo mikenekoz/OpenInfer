@@ -14,6 +14,7 @@ import os
 import threading
 import types
 from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
 
 from . import dim as _dim
 from .cache import CacheEntry, CacheGroup, CachePart, CacheSpec
@@ -22,7 +23,8 @@ from .ops import check_sources
 from .types import ScalarType, bool_, check_dtype, f32, i8, i32, i64, u8
 from .weights import WeightExpr, WeightManifest, weight_manifest
 
-GRAPH_VERSION = 2
+GRAPH_VERSION = 3
+_MAIN_STREAM = "main"
 
 _state = threading.local()
 
@@ -142,29 +144,32 @@ class Parameter:
 # entries
 
 
+@dataclass(kw_only=True, slots=True)
 class _EntrySpec:
-    __slots__ = ("chunkable", "positions")
+    chunkable: bool = False
+    positions: str = "append"
+    prefix_cache: bool | None = None
+    rewrite_kv: bool = False
 
-    def __init__(self, chunkable: bool, positions: str):
-        self.chunkable = chunkable
-        self.positions = positions
 
-
-def entry(fn=None, *, chunkable: bool = False, positions: str = "append"):
+def entry(fn=None, *, chunkable: bool = False, positions: str = "append",
+          prefix_cache: bool | None = None, rewrite_kv: bool = False):
     """Mark a `Module` method as an engine entry (`def name(self, step, ...)`).
 
-    Records call constraints without tracing at decoration time:
-    - `chunkable`: whether an input range may be split across steps (`scan`).
-    - `positions`: `"append"` for new sequence positions, `"reuse"` to run at existing ones.
+    `chunkable` allows `scan` to split a prompt across steps. With `prefix_cache=True`,
+    even a whole call may start at the first uncached position. This requires prefix
+    results to be independent of later tokens. False keeps this entry's pages private.
+    By default a scan shares prefixes and a whole call keeps them private.
 
-    A reuse entry takes one intermediate tensor after `step`, annotated with
-    `oi.Input([oi.T, ...], dtype)`. An append entry takes only `step`.
+    `positions="append"` continues the sequence. `positions="reuse"` consumes an earlier
+    result at its original positions, taking one `oi.Input([oi.T, ...], dtype)` after
+    `step`. Use `rewrite_kv=True` to get writable paged slots for these positions.
     """
     if not isinstance(chunkable, bool):
         raise TypeError(f"entry: chunkable must be a bool, got {chunkable!r}")
     if positions not in ("append", "reuse"):
         raise ValueError(f"entry: positions must be 'append' or 'reuse', got {positions!r}")
-    spec = _EntrySpec(chunkable, positions)
+    spec = _EntrySpec(chunkable=chunkable, positions=positions, prefix_cache=prefix_cache, rewrite_kv=rewrite_kv)
 
     def mark(f):
         if not callable(f):
@@ -175,48 +180,27 @@ def entry(fn=None, *, chunkable: bool = False, positions: str = "append"):
     return mark if fn is None else mark(fn)
 
 
-class Entry:
+@dataclass(slots=True)
+class Entry(_EntrySpec):
     """A traced `@oi.entry` method of a `Module`."""
 
-    __slots__ = ("name", "graph", "chunkable", "positions", "args")
-
-    def __init__(
-        self,
-        name: str,
-        graph: "Graph",
-        *,
-        chunkable: bool = False,
-        positions: str = "append",
-        args: Sequence[str] = (),
-    ):
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"entry name must be a non-empty str, got {name!r}")
-        if not isinstance(graph, Graph):
-            raise TypeError(f"entry {name!r}: expected an oi.Graph, got {graph!r}")
-        if not isinstance(chunkable, bool):
-            raise TypeError(f"entry {name!r}: chunkable must be a bool, got {chunkable!r}")
-        if positions not in ("append", "reuse"):
-            raise ValueError(f"entry {name!r}: positions must be 'append' or 'reuse', got {positions!r}")
-        self.name = name
-        self.graph = graph
-        self.chunkable = chunkable
-        self.positions = positions
-        self.args = tuple(args)
+    name: str
+    graph: Graph
+    args: tuple[str, ...] = field(default=(), kw_only=True)
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "name": self.name,
             "graph": self.graph.data,
             "chunkable": self.chunkable,
             "positions": self.positions,
             "args": list(self.args),
         }
-
-    def __repr__(self) -> str:
-        return (
-            f"<Entry {self.name!r}: chunkable={self.chunkable}, positions={self.positions!r}, "
-            f"args={list(self.args)}, {self.graph!r}>"
-        )
+        if self.prefix_cache is not None:
+            data["prefix_cache"] = self.prefix_cache
+        if self.rewrite_kv is not False:
+            data["rewrite_kv"] = self.rewrite_kv
+        return data
 
 
 def _find_entries(module: "Module") -> list[tuple[str, Callable, _EntrySpec]]:
@@ -343,6 +327,67 @@ def scope(x: str | Module):
     return _Scope(x)
 
 
+class _Stream:
+    __slots__ = ("_name", "_after", "_builder")
+
+    def __init__(self, name: str, after: tuple[Tensor, ...]):
+        self._name = name
+        self._after = after
+        self._builder: _Builder | None = None
+
+    def __enter__(self):
+        b = _current()
+        if b is None:
+            if self._after:
+                raise RuntimeError("oi.stream(..., after=...) cannot be used outside oi.trace")
+            return
+        preds: list[int] = []
+        for t in self._after:
+            if t._builder is not b:
+                raise ValueError(f"stream after: tensor {t!r} belongs to another trace")
+            root = b.tensors[t._root]
+            if root["kind"] != "activation":
+                raise ValueError(
+                    f"stream after: tensor {t!r} is a {root['kind']}, expected an activation or a view of one"
+                )
+            pred = b.producer[t._root]
+            if pred not in preds:
+                preds.append(pred)
+        b.streams.append((self._name, tuple(preds)))
+        self._builder = b
+
+    def __exit__(self, *exc):
+        if self._builder is not None:
+            self._builder.streams.pop()
+            self._builder = None
+
+
+def stream(name: str, *, after: Tensor | Sequence[Tensor] | None = None):
+    """Push a logical execution stream inside `oi.trace`.
+
+    `name` is a non-empty stream name (default stream is `"main"`). `after`, if given, is an
+    activation tensor (or a view of one, or a sequence of them) produced earlier in this graph:
+    the first kept node on `name` in this scope on each rank waits for those producers without
+    extending tensor lifetimes. Does nothing outside `oi.trace` when `after` is None.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"stream name must be a str, got {name!r}")
+    if not name:
+        raise ValueError("stream name must be non-empty")
+    if after is None:
+        deps: tuple[Tensor, ...] = ()
+    elif isinstance(after, Tensor):
+        deps = (after,)
+    elif isinstance(after, (list, tuple)):
+        for item in after:
+            if not isinstance(item, Tensor):
+                raise TypeError(f"stream after expects a Tensor or sequence of Tensors, got {item!r}")
+        deps = tuple(after)
+    else:
+        raise TypeError(f"stream after expects a Tensor, sequence of Tensors, or None, got {after!r}")
+    return _Stream(name, deps)
+
+
 def _module_tree(root: Module) -> tuple[dict[int, set[str]], set[str], set[str]]:
     """Index every Module under `root`: `id -> {paths}`, container paths, and ModuleList paths.
     A container is the root or any module whose subtree contains a `ModuleList`."""
@@ -467,6 +512,8 @@ class _Builder:
         self.containers = containers
         self.module_lists = module_lists
         self.scopes: list[str] = [self.module_path(traced)]
+        self.streams: list[tuple[str, tuple[int, ...]]] = [(_MAIN_STREAM, ())]
+        self.producer: dict[int, int] = {}
         self.stage_cache: dict[str, str] = {}
         self.params: dict[int, Tensor] = {}
         self.used: dict[str, Parameter] = {}
@@ -568,6 +615,8 @@ class _Builder:
                     f"op {op['name']!r}: comm group {comm.name!r} was already used as {prev!r}, got {comm!r}"
                 )
         sc = self.scopes[-1]
+        st = self.streams[-1][0]
+        after = sorted({p for name, deps in self.streams if name == st for p in deps})
         node = {
             "op": idx,
             "inputs": [t.id for t in inputs],
@@ -575,11 +624,19 @@ class _Builder:
             "scope": sc,
             "stage": self.stage_of(sc),
         }
+        if st != _MAIN_STREAM:
+            node["stream"] = st
+        if after:
+            node["after"] = after
         if attrs:
             node["attrs"] = attrs
         if comm is not None:
             node["comm"] = comm.name
+        node_idx = len(self.nodes)
         self.nodes.append(node)
+        for t in outputs:
+            if self.tensors[t.id]["kind"] == "activation":
+                self.producer[t.id] = node_idx
         self.ranks.append(self.ranks_of(sc))
 
 
@@ -895,7 +952,7 @@ def trace_entries(
     for name, method, spec in declared:
         b = _Builder(names, entry_names, module_paths, containers, module_lists, module, ranks)
         graph, arg_names = _record(b, module, method, inputs, cache, entry_name=name, strict_args=True)
-        out.append(Entry(name, graph, chunkable=spec.chunkable, positions=spec.positions, args=arg_names))
+        out.append(Entry(name, graph, args=tuple(arg_names), **asdict(spec)))
 
     all_args: dict[str, str] = {}
     req_inputs: dict[str, str] = {}

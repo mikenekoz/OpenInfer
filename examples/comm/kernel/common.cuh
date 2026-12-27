@@ -1,4 +1,4 @@
-// Shared helpers of the framework's own ops, which communicate: sizes and dtypes.
+// Shared helpers for example NCCL communication ops: sizes and dtypes.
 #pragma once
 
 #include <cstdint>

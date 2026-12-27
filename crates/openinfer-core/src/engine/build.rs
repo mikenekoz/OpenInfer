@@ -21,8 +21,8 @@ use super::{Engine, EngineConfig, EngineError};
 use crate::cache::manager::KvManager;
 use crate::comm::{CommError, CommGroups, Job};
 use crate::config::{Model, Resolved};
-use crate::device::{self, DeviceArena, HostArena};
-use crate::exec::{ExecPlan, Executor, Shared};
+use crate::device::{self, DeviceArena, HostArena, GRAPHS_RECORD_WORK};
+use crate::exec::{ExecPlan, Executor, Schedule, Shared};
 use crate::graph::resolve_ops;
 use crate::ops::{Compiler, OpDef, OpError, OpRegistry};
 use crate::rank::Rank;
@@ -99,6 +99,10 @@ impl Follower {
         self.0.run(step).map(drop)
     }
 
+    pub fn device_mut(&mut self) -> &mut ExecutorDevice {
+        &mut self.0
+    }
+
     pub fn device(&self) -> &ExecutorDevice {
         &self.0
     }
@@ -145,7 +149,6 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
     }
     let spec = archive.engine;
     let (max_tokens, max_rows, max_seq_len) = (spec.max_tokens, spec.max_rows, spec.max_seq_len);
-    let gpu_timing = trace.as_ref().map_or(GpuDetail::Step, |t| t.gpu.max(GpuDetail::Step));
     let checkpoint = Checkpoint::open(&checkpoint).map_err(config_err)?;
     let mut op_registry = OpRegistry::new();
     let mut compiler: Option<Compiler> = None;
@@ -177,6 +180,10 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
         })?,
         None => CommGroups::default(),
     };
+    let local_multi_stream = compiled.iter().any(|(e, _)| Schedule::uses_multi_stream(&e.graph));
+    let requested_timing = trace.as_ref().map_or(GpuDetail::Step, |t| t.gpu.max(GpuDetail::Step));
+    let (any_multi_stream, gpu_timing) =
+        coordinate_gpu_timing(local_multi_stream, requested_timing, job.as_deref_mut())?;
     let comm_bytes = comms.bytes();
     let arena_bytes = spec.memory.checked_sub(comm_bytes).filter(|&b| b > 0).ok_or_else(|| {
         config_err(format!("engine.memory is {} bytes, the communicators alone take {comm_bytes}", spec.memory))
@@ -207,6 +214,9 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
         };
         let plan = slot.build(&mut ctx)?;
         plans.push(if entry.samples() { plan } else { plan.keep_outputs_on_device() });
+    }
+    if let Some(job) = &mut job {
+        check_capture_plan(&plans, job)?;
     }
     let stride = compiled
         .iter()
@@ -241,7 +251,7 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
         .or(activations.as_ref())
         .or(weights.region());
     let start = last_region.map_or(0, |r| r.ptr() + r.len());
-    let mut ctx = KvCtx { env, arena: &arena, spec: &cache, start, max_rows, max_seq_len, job };
+    let mut ctx = KvCtx { env, arena: &arena, spec: &cache, start, max_rows, max_seq_len, job: job.as_deref_mut() };
     let BuiltKv { kv, pools } = spec.kv.build(&mut ctx)?;
 
     let stream = rank.stream().map_err(device_err)?;
@@ -257,7 +267,11 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
     };
     let executors =
         plans.into_iter().zip(entry_inputs).map(|(plan, inputs)| bind(plan, inputs)).collect::<Result<Vec<_>, _>>()?;
+    if let Some(job) = &mut job {
+        job.rendezvous.barrier("executors ready").map_err(device_err)?;
+    }
     let mut device = ExecutorDevice::new(executors, tracer.clone(), gpu_timing).map_err(config_err)?;
+    device.set_multi_stream(any_multi_stream);
     device.configure_entries(&archive.model.entries, retained).map_err(config_err)?;
     let exec = device.executor();
     let cache_groups = pools
@@ -279,6 +293,51 @@ fn build_device(rank: &Rank, resolved: Resolved, mut job: Option<&mut Job>) -> R
     };
     let limits = Limits { max_tokens, max_rows };
     Ok(Built { device, kv, scheduler: spec.scheduler, tracer, limits, max_seq_len, report })
+}
+
+fn coordinate_gpu_timing(
+    local_multi_stream: bool,
+    requested: GpuDetail,
+    job: Option<&mut Job>,
+) -> Result<(bool, GpuDetail), BuildError> {
+    let any_multi_stream = match job {
+        Some(job) => job
+            .rendezvous
+            .all_gather("multi-stream", &[u8::from(local_multi_stream)])
+            .map_err(device_err)?
+            .iter()
+            .any(|b| b.first().copied() == Some(1)),
+        None => local_multi_stream,
+    };
+    let mut gpu_timing = requested.max(GpuDetail::Step);
+    if any_multi_stream && gpu_timing >= GpuDetail::Layer {
+        eprintln!("openinfer: multi-stream graph uses Step GPU timing instead of {gpu_timing:?}");
+        gpu_timing = GpuDetail::Step;
+    }
+    Ok((any_multi_stream, gpu_timing))
+}
+
+fn check_capture_plan(plans: &[ExecPlan], job: &mut Job) -> Result<(), BuildError> {
+    let capture_plan: Vec<_> = plans
+        .iter()
+        .map(|p| {
+            let buckets = p.ordered_buckets().into_iter().map(|b| (b.t, b.b, b.p)).collect::<Vec<_>>();
+            (buckets, p.has_stamped_capture(), GRAPHS_RECORD_WORK)
+        })
+        .collect();
+    let mine = serde_json::to_vec(&capture_plan).expect("plain data");
+    let my_rank = job.rendezvous.rank();
+    for (r, other) in job.rendezvous.all_gather("capture plan", &mine).map_err(device_err)?.iter().enumerate() {
+        if other != &mine {
+            return Err(config_err(format!(
+                "rank {r} ({}) has capture plan {}, rank {my_rank} has {}",
+                job.rendezvous.names()[r],
+                String::from_utf8_lossy(other),
+                String::from_utf8_lossy(&mine),
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn graph_vocab_size(graph: &Graph) -> Result<Option<u32>, BuildError> {
@@ -368,5 +427,48 @@ mod tests {
         assert_eq!(vocab_size(&[&read, &a], Path::new("no-checkpoint")).unwrap(), 17);
         let err = vocab_size(&[&a, &b], Path::new("no-checkpoint")).unwrap_err().to_string();
         assert!(err.contains("different logits"), "{err}");
+    }
+
+    #[test]
+    fn coordinate_gpu_timing_downgrades_entire_replica_when_any_rank_is_multi_stream() {
+        use std::collections::BTreeMap;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        use crate::comm::rendezvous::{Config, Rendezvous};
+        use openinfer_api::comm::GroupTable;
+
+        let make_cfg = |rank| Config {
+            rank,
+            world_size: 2,
+            token: "ms-timing".into(),
+            name: format!("rank {rank}"),
+            timeout: Duration::from_secs(10),
+        };
+        let groups = GroupTable::new(2, BTreeMap::new()).unwrap();
+
+        // Rank 0 single-stream, Rank 1 multi-stream -> BOTH downgrade Op to Step.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let g1 = groups.clone();
+        let r1 = std::thread::spawn(move || {
+            let mut job = Job { rendezvous: Rendezvous::join(&addr, make_cfg(1)).unwrap(), groups: g1 };
+            coordinate_gpu_timing(true, GpuDetail::Op, Some(&mut job)).unwrap()
+        });
+        let mut job0 = Job { rendezvous: Rendezvous::host(listener, make_cfg(0)).unwrap(), groups: groups.clone() };
+        assert_eq!(coordinate_gpu_timing(false, GpuDetail::Op, Some(&mut job0)).unwrap(), (true, GpuDetail::Step));
+        assert_eq!(r1.join().unwrap(), (true, GpuDetail::Step));
+
+        // Neither rank uses multi-stream -> BOTH keep Op.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let g1 = groups.clone();
+        let r1 = std::thread::spawn(move || {
+            let mut job = Job { rendezvous: Rendezvous::join(&addr, make_cfg(1)).unwrap(), groups: g1 };
+            coordinate_gpu_timing(false, GpuDetail::Op, Some(&mut job)).unwrap()
+        });
+        let mut job0 = Job { rendezvous: Rendezvous::host(listener, make_cfg(0)).unwrap(), groups };
+        assert_eq!(coordinate_gpu_timing(false, GpuDetail::Op, Some(&mut job0)).unwrap(), (false, GpuDetail::Op));
+        assert_eq!(r1.join().unwrap(), (false, GpuDetail::Op));
     }
 }

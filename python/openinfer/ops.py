@@ -468,16 +468,28 @@ def load(source: str | os.PathLike, types: dict, caller, name: str | None = None
     return Op(path, signature, types, name)
 
 
+_REMOVED_KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels") + os.sep
+
+
 def check_sources(graph: dict) -> None:
     """For a graph that was saved: that its ops still take and return what they did when it was traced. The
     kernels rely on it. What is inside them may have changed."""
     for op in graph["ops"]:
+        source = op["source"]
+        norm = source.replace("\\", "/")
+        if os.path.abspath(source).startswith(_REMOVED_KERNELS) or (
+            "/openinfer/kernels/" in norm and not os.path.isfile(source)
+        ):
+            raise ValueError(
+                f"{source}: built-in communication kernels were removed from openinfer; "
+                "migrate to oi.op(...) / oi.Transfer(...) and trace the model again"
+            )
         if (declared := op.get("declared")) is None:
             continue
-        with open(op["source"], encoding="utf-8") as f:
+        with open(source, encoding="utf-8") as f:
             now = read_signature(f.read())
         if str(now) != declared or now.attrs.to_json() != op["attrs"]:
-            raise ValueError(f"{op['source']}: its declaration was changed after the model was saved: trace and save "
+            raise ValueError(f"{source}: its declaration was changed after the model was saved: trace and save "
                              f"it again (it was `{declared}`, and is `{now}`)")
 
 
