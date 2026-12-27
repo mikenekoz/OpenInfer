@@ -6,7 +6,7 @@ OpenInfer is an LLM inference framework written in Rust, with a Python API for m
 
 It ships no built-in operators. You provide the model definition and CUDA kernels, and the runtime handles `nvcc` compilation, weight loading and layout transforms, static memory planning, paged KV caching with prefix reuse, continuous batching, CUDA Graph capture, and an OpenAI-compatible HTTP server.
 
-See [docs/design.md](docs/design.md) for architecture and design details (in Chinese).
+The Chinese [user guide and Python API reference](docs/guide.md) covers local inference, model implementation, and HTTP serving. Open the [offline HTML edition](docs/guide.html) in a browser to search the guide. See [docs/design.md](docs/design.md) for architecture and design details (in Chinese).
 
 ## Installation & Quick Start
 

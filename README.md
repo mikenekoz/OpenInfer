@@ -6,7 +6,7 @@ OpenInfer 是一个用 Rust 写的 LLM 推理框架，通过 Python 接口定义
 
 框架本身不内置算子。用户提供模型定义和 CUDA 算子，框架负责算子编译（`nvcc`）、权重加载与重排、静态显存规划、Paged KV Cache 与前缀复用、Continuous Batching、CUDA Graph 录制，以及 OpenAI 兼容的 HTTP 服务。
 
-架构与设计细节见 [docs/design.md](docs/design.md)。
+从[用户指南与 Python API](docs/guide.md)开始，跟着示例运行 Qwen3.5、接入模型或启动 HTTP 服务。[离线 HTML 版](docs/guide.html) 可直接在浏览器中打开，支持全文搜索。架构与设计细节见 [docs/design.md](docs/design.md)。
 
 ## 安装与运行
 
